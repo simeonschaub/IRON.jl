@@ -572,36 +572,16 @@ function make_plan(ops::AbstractVector{MatMulOp})
             layout.m, layout.k, layout.n, layout.rows, s.cols,
         )
     end
-    compiled = in_workdir() do workdir
-        try
-            compile(program; workdir)
-        catch
-            short = stack_shortfall(joinpath(workdir, "aiecc.log"))
-            short === nothing && rethrow()
-            error(
-                "IRON: the cores need $(short.needed) bytes of stack for the functions \
-                fused into this launch, and its tiles of $(layout.m) x $(layout.k) of $TA, \
-                $(layout.k) x $(layout.n) of $TB and $(layout.m) x $(layout.n) leave \
-                $(short.given) of a core's $CORE_MEMORY bytes"
-            )
-        end
+    compiled = compile_launch(program) do short
+        "the cores need $(short.needed) bytes of stack for the functions \
+        fused into this launch, and its tiles of $(layout.m) x $(layout.k) of $TA, \
+        $(layout.k) x $(layout.n) of $TB and $(layout.m) x $(layout.n) leave \
+        $(short.given) of a core's $CORE_MEMORY bytes"
     end
     return MatMulPlan(
         MatMulLayout(layout.m, layout.k, layout.n, layout.rows, stages, TA, TB), compiled,
         inputs, intermediates, arguments, outputs, ReentrantLock(),
     )
-end
-
-# What `aiecc` wrote to `log` about a core whose stack is too small: the stack it
-# was given and the one it needs, or `nothing`.
-function stack_shortfall(log::AbstractString)
-    isfile(log) || return nothing
-    for line in eachline(log)
-        found = match(r"stack_size = (\d+) is insufficient: this core needs (\d+) bytes", line)
-        found === nothing && continue
-        return (given = parse(Int, found.captures[1]), needed = parse(Int, found.captures[2]))
-    end
-    return nothing
 end
 
 # Copy the rows of `x` to (or, with `back`, from) `padded`, where block `i` of

@@ -8,6 +8,12 @@ import DLFP8Types, Microfloats
 using Random: Xoshiro
 using Test
 
+# The text of a generated module with its calls of functions of the cores'
+# runtime under the name they are generated with. The verifier of a context
+# here cannot resolve the callee of a `func.call` in a device (see
+# `IRON.EXTERNAL_CALL`), and every core has such a call.
+verifiable(mlir::AbstractString) = replace(mlir, "\"func.call\"" => "\"$(IRON.EXTERNAL_CALL)\"")
+
 const Buf = Tile{Int32, Tuple{1024}}
 
 # Whether an NPU is there to run on: the accelerator device of the driver, unless
@@ -50,6 +56,20 @@ end
 
 function narrows!(a::Tile{Int32, Tuple{64}}, o::Tile{Int8, Tuple{64}})
     vstore!(vsrs(Vec{64, Int8}, vload(Vec{64, Int32}, a, 1), Int32(2)), o, 1)
+    return nothing
+end
+
+# Copies the first half of a tile, by vectors and by elements, and fills the other.
+function copies_and_fills!(a::Tile{Int32, Tuple{1024}}, o::Tile{Int32, Tuple{1024}})
+    for i in 0:15
+        vstore!(vload(Vec{16, Int32}, a, 16 * i + 1), o, 16 * i + 1)
+    end
+    for i in 257:512
+        o[i] = a[i]
+    end
+    for i in 32:63
+        vstore!(zero(Vec{16, Int32}), o, 16 * i + 1)
+    end
     return nothing
 end
 
@@ -558,6 +578,23 @@ end
             @test !isfile(xclbin)
             @test !isfile(insts)
         end
+    end
+
+    @testset "builds of the toolchain that are needed" begin
+        jll, peano = IRON.mlir_aie_jll, IRON.AIE_LLVM_Toolchain_jll
+        @test IRON.check_toolchain(peano.artifact_dir) === nothing
+        for package in (jll, peano)
+            newer = (package => v"99.0.0+1",)
+            message = "$(nameof(package)) $(pkgversion(package)) is loaded and 99.0.0+1 is needed"
+            @test_throws message IRON.check_toolchain(peano.artifact_dir; builds = newer)
+        end
+        # The number of the build counts, and a Peano of the user's own has none.
+        exact = pkgversion(jll)
+        after = VersionNumber(exact.major, exact.minor, exact.patch, (), (exact.build[1] + 1,))
+        @test IRON.check_toolchain(peano.artifact_dir; builds = (jll => exact,)) === nothing
+        @test_throws "is needed" IRON.check_toolchain(peano.artifact_dir; builds = (jll => after,))
+        @test IRON.check_toolchain("/opt/llvm-aie"; builds = (peano => v"99",)) === nothing
+        @test_throws "is needed" IRON.check_toolchain("/opt/llvm-aie"; builds = (jll => v"99",))
     end
 
     @testset "external tools" begin
@@ -1501,6 +1538,43 @@ end
             (a, o) -> vstore!(vload(Vec{32, UInt16}, a, 1) >> 2, o, 1), Tuple{U16, U16}
         )
         @test !hasmethod(>>>, Tuple{Vec{32, Int16}, Int})
+        # Signed lanes convert to signed ones and unsigned to unsigned, at any number of lanes.
+        @test_throws "unsupported vector conversion from Int8 to UInt16" lower(
+            (a, o) -> vstore!(Vec{8, UInt16}(vload(Vec{8, Int8}, a, 1)), o, 1), Tuple{A8, U16}
+        )
+        @test_throws "unsupported vector conversion from Int8 to UInt16" lower(
+            (a, o) -> vstore!(Vec{16, UInt16}(vload(Vec{16, Int8}, a, 1)), o, 1), Tuple{A8, U16}
+        )
+        # A count outside of the width of a lane gives what it gives for an integer. A
+        # constant count costs no operation.
+        shifted(f) = lower((a, o) -> vstore!(f(vload(Vec{16, Int32}, a, 1), a[1]), o, 1), Tuple{A32, A32})
+        ir = shifted((x, n) -> x >> 40)
+        @test occursin("arith.shrsi", ir) && occursin("constant 31 : i32", ir) && !occursin("arith.cmpi", ir)
+        ir = shifted((x, n) -> x << 40)
+        @test !occursin("arith.shli", ir) && !occursin("arith.cmpi", ir)
+        ir = shifted((x, n) -> x << -1)
+        @test occursin("arith.shrsi", ir) && !occursin("arith.shli", ir) && !occursin("arith.cmpi", ir)
+        ir = shifted((x, n) -> x >> -2)
+        @test occursin("arith.shli", ir) && !occursin("arith.shrsi", ir) && !occursin("arith.cmpi", ir)
+        ir = shifted((x, n) -> x >> 3)
+        @test occursin("arith.shrsi", ir) && occursin("constant 3 : i32", ir) && !occursin("arith.cmpi", ir)
+        # A count of the data is compared before the shift, outside of the lanes.
+        for f in ((x, n) -> x >> n, (x, n) -> x << n)
+            ir = shifted(f)
+            @test occursin("arith.shrsi", ir) && occursin("arith.shli", ir)
+            @test occursin(r"arith\.cmpi[^\n]*: i32", ir) && !occursin(r"arith\.(cmpi|select|minsi|minui)[^\n]*vector", ir)
+        end
+        # One without a sign shifts one way only, so lanes without a sign shift left by it.
+        for (T, N) in ((UInt8, 64), (UInt16, 32), (UInt32, 16))
+            A = Tile{T, Tuple{N}}
+            ir = lower((a, o) -> vstore!(vload(Vec{length(a), eltype(a)}, a, 1) << a[1], o, 1), Tuple{A, A})
+            @test occursin("arith.shli", ir) && !occursin("arith.shr", ir)
+        end
+        ir = shifted((x, n) -> x >> (n % UInt32))
+        @test occursin("arith.shrsi", ir) && !occursin("arith.shli", ir)
+        @test_throws "make its count unsigned, as `n % UInt32` does" lower(
+            (a, o) -> vstore!(vload(Vec{32, UInt16}, a, 1) << (a[1] % Int32), o, 1), Tuple{U16, U16}
+        )
     end
 
     @testset "scalar selects and reinterpretation" begin
@@ -1575,12 +1649,41 @@ end
         @test_throws "outside 0:16" lower(window_too_far!, Tuple{Tile{Int32, Tuple{64}}})
     end
 
+    @testset "lanes of Float16 are moved and not computed" begin
+        H, F = Tile{Float16, Tuple{32}}, Tile{Float32, Tuple{32}}
+        V = Vec{16, Float16}
+        moved = string(lower((a, o) -> vstore!(vload(V, a, 17), o, 1), Tuple{H, H}))
+        @test occursin("vector<16xf16>", moved)
+        for kernel in (
+                (a, o) -> vstore!(vload(V, a, 1) + vload(V, a, 17), o, 1),
+                (a, o) -> vstore!(vload(V, a, 1) * vload(V, a, 17), o, 1),
+                (a, o) -> vstore!(max(vload(V, a, 1), vload(V, a, 17)), o, 1),
+                (a, o) -> vstore!(muladd(vload(V, a, 1), vload(V, a, 17), vload(V, o, 1)), o, 1),
+            )
+            @test_throws "has none of Float16. Use one of those two types" lower(kernel, Tuple{H, H})
+        end
+        @test_throws IRON.KernelError lower((a, o) -> vstore!(vload(V, a, 1) + vload(V, a, 17), o, 1), Tuple{H, H})
+        # To and from the other floats, and to integers.
+        @test_throws "a conversion of lanes does not compile for Vec{16, Float16}" lower(
+            (a, o) -> vstore!(Vec{16, Float32}(vload(V, a, 1)), o, 1), Tuple{H, F},
+        )
+        @test_throws "a conversion of lanes does not compile for Vec{16, Float16}" lower(
+            (a, o) -> vstore!(V(vload(Vec{16, Float32}, a, 1)), o, 1), Tuple{F, H},
+        )
+        @test_throws "a conversion of lanes does not compile for Vec{16, Float16}" lower(
+            (a, o) -> vstore!(Vec{16, Int16}(vload(V, a, 1)), o, 1), Tuple{H, Tile{Int16, Tuple{32}}},
+        )
+    end
+
     @testset "vector accesses stay in the tile" begin
         T16 = Tile{Int32, Tuple{16}}
         T48 = Tile{Int32, Tuple{4, 8}}
         @test_throws "covers elements 17 to 32, outside the tile's 16" lower(
             stores_past_end!, Tuple{T16, T16}
         )
+        # The error is the kernel's, and says where in it.
+        @test_throws IRON.KernelError lower(stores_past_end!, Tuple{T16, T16})
+        @test_throws r"outside the tile's 16.* at .*runtests\.jl:\d+" lower(stores_past_end!, Tuple{T16, T16})
         @test occursin("vector.load", lower(loads_last_columns!, Tuple{T48, T16}))
         @test_throws "covers elements -3 to 12" lower(loads_from_column_zero!, Tuple{T48, T16})
     end
@@ -1628,6 +1731,39 @@ end
             core = read(joinpath(dir, only(filter(startswith("peano-compat_"), readdir(dir)))), String)
             @test occursin("@llvm.aie2p.set.ctrl.reg(i32 0, i32 1)", core)
             @test occursin("@llvm.aie2p.set.ctrl.reg(i32 1, i32 9)", core)
+        end
+        # The loops of a kernel that copy or fill a tile stay loops, whether
+        # over vectors or elements: a core's `memcpy` and `memset` are slow.
+        mktempdir() do dir
+            T = Tile{Int32, Tuple{1024}}
+            fa, fo = ObjectFifo{T}("a"), ObjectFifo{T}("o")
+            rt = Runtime()
+            start!(rt, Worker(copies_and_fills!, [consumer(fa), producer(fo)]))
+            fill!(rt, producer(fa), 1)
+            drain!(rt, consumer(fo), 2)
+            redirect_stdio(; stdout = devnull, stderr = devnull) do
+                IRON.compile(Program(npu2, rt, [T, T]); workdir = dir, cache = false)
+            end
+            cores = filter(f -> startswith(f, "peano-opted_") && endswith(f, ".ll"), readdir(dir))
+            @test !isempty(cores)
+            @test !any(f -> occursin(r"call .*@(llvm\.)?mem(cpy|set|move)", read(joinpath(dir, f), String)), cores)
+        end
+        # A design for an NPU1 builds: its cores are AIE2.
+        mktempdir() do dir
+            T = Tile{Int32, Tuple{1024}}
+            fa, fo = ObjectFifo{T}("a"), ObjectFifo{T}("o")
+            rt = Runtime()
+            start!(rt, Worker(copies_and_fills!, [consumer(fa), producer(fo)]))
+            fill!(rt, producer(fa), 1)
+            drain!(rt, consumer(fo), 2)
+            program = Program(IRON.npu1, rt, [T, T])
+            @test !occursin("set.ctrl.reg", IRON.generate_mlir(program))
+            redirect_stdio(; stdout = devnull, stderr = devnull) do
+                IRON.compile(program; workdir = dir, cache = false)
+            end
+            cores = filter(f -> startswith(f, "peano-opted_") && endswith(f, ".ll"), readdir(dir))
+            @test !isempty(cores) && all(f -> occursin("target triple = \"aie2\"", read(joinpath(dir, f), String)), cores)
+            @test filesize(joinpath(dir, "design.xclbin")) > 0
         end
         scalar = lower(unsigned_scalars!, Tuple{Tile{UInt32, Tuple{4}}, Tile{Float32, Tuple{4}}})
         @test occursin("arith.cmpi ult", scalar)
@@ -1760,15 +1896,55 @@ end
         # allowed -- they parse as opaque and print back identically.
         mlir = generate_mlir(add_one_program())
         ctx = context()
-        mod = parse(IR.Module, mlir; context = ctx)
+        mod = parse(IR.Module, verifiable(mlir); context = ctx)
         @test IR.verify(IR.Operation(mod))
         @test occursin("aie.objectfifo", string(IR.Operation(mod)))
+    end
+
+    @testset "a build that is stored outlasts entries that were never read" begin
+        # In a process of its own, since the cache reads its folder and its
+        # budget once: a small budget, an entry that is only stored, a build,
+        # and then writes that go over the budget.
+        mktempdir() do dir
+            script = """
+            using IRON
+            using IRON: ObjCache
+            filler(i) = fill(UInt8(i), 256 * 1024)
+            ObjCache.put!("IRON/test", ObjCache.keyhash(1, "stored"), filler(0))
+            IRON.cached_build(() -> filler(1), "IRON/test", "built"; schema = 1)
+            for i in 2:40
+                ObjCache.put!("IRON/test", ObjCache.keyhash(1, "filler", i), filler(i))
+            end
+            held(fields...) = ObjCache.get("IRON/test", ObjCache.keyhash(1, fields...)) !== nothing
+            print(ObjCache.enabled(), " ", ObjCache.HAS_KV_API, " ", held("stored"), " ", held("built"), " ", held("filler", 40))
+            """
+            command = addenv(
+                `$(Base.julia_cmd()) --startup-file=no --project=$(Base.active_project()) -e $script`,
+                "JULIA_OBJCACHE_PATH" => dir, "JULIA_OBJCACHE_CAPACITY" => string(4 * 1024 * 1024),
+            )
+            errors = IOBuffer()
+            printed = read(pipeline(command; stderr = errors), String)
+            said = String(take!(errors))
+            if startswith(printed, "false")
+                # No store in this environment (`JULIA_OBJCACHE=0`, or a
+                # folder that cannot hold one): nothing to test.
+                @test_skip printed == "true false false true true"
+            elseif startswith(printed, "true true")
+                # Julia's own store queues its writes, so the read after a
+                # build may miss (see `cached_build`).
+                @test_skip printed == "true false false true true"
+            else
+                printed == "true false false true true" || println(stderr, said)
+                @test printed == "true false false true true"
+            end
+        end
     end
 
     include("dataflow.jl")
     include("sequences.jl")
     include("linalg.jl")
     include("conv.jl")
+    include("shapes.jl")
     include("npu.jl")
     include("wrap.jl")
 end

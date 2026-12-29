@@ -14,6 +14,16 @@ using NNlib: relu
 
 host_array(::Type{T}, dims...) where {T} = NPUArray{T, length(dims)}(nothing, zeros(T, dims...))
 
+# Keeps in the on-disk cache that the cores of `program` need `needed` bytes of stack and
+# have `given`, as a build that fails for it does.
+function keep_shortfall(program, needed, given)
+    key = IRON.design_key(generate_mlir(program), IRON.AIE_LLVM_Toolchain_jll.artifact_dir, String[])
+    IRON.ObjCache.put!(IRON.STACK_NAMESPACE, IRON.ObjCache.keyhash(1, key...), IRON.pack_shortfall(IRON.StackShortfall(needed, given)))
+    return nothing
+end
+# A function to fuse that no other run of the tests has: `keep_shortfall` is for good.
+unique_fusion() = Fused{Apply{Type{BFloat16}, Tuple{Apply{typeof(+), Tuple{Product, IRON.Literal{rand(Float32)}}}}}, 0}()
+
 shifted_relu(x, y) = max(x - y, zero(x))
 
 # One load of 16 Float32, the elementwise function, one store.
@@ -294,6 +304,11 @@ end
     odd = host_array(BFloat16, 33, 1024)
     Wo, Wn = host_array(BFloat16, 33, 512), host_array(BFloat16, 512, 33)
     @test launch_layout([MatMulOp(nothing, odd, Wo, h1, NPUArray[])])[2][1].c == (48, 1024)
+    # The error for cores with too little stack names the launch's tiles.
+    op = MatMulOp(unique_fusion(), host_array(BFloat16, 512, 1024), W1, x, NPUArray[])
+    layout, _ = launch_layout([op])
+    keep_shortfall(IRON.matmul_program(BFloat16, layout.stages; layout.m, layout.k, layout.n, layout.rows), 9000, 8000)
+    @test_throws "the cores need 9000 bytes of stack for the functions fused into this launch, and its tiles of $(layout.m) x $(layout.k) of BFloat16" IRON.make_plan([op])
     @test launch_layout([MatMulOp(nothing, odd, Wo, h1, NPUArray[]), MatMulOp(nothing, h2, Wn, odd, NPUArray[])]) === nothing
     @test launch_layout([ops[1], MatMulOp(nothing, host_array(Float32, 512, 512), W2, W2, NPUArray[])]) === nothing
     i8 = host_array(Int8, 64, 64)
@@ -1005,7 +1020,7 @@ end
             log = joinpath(dir, "aiecc.log")
             @test IRON.stack_shortfall(log) === nothing
             write(log, "a line\naie.mlir:59:11: error: stack_size = 7808 is insufficient: this core needs 8384 bytes; increase\n")
-            @test IRON.stack_shortfall(log) == (given = 7808, needed = 8384)
+            @test IRON.stack_shortfall(log) == IRON.StackShortfall(8384, 7808)
             write(log, "nothing of the kind\n")
             @test IRON.stack_shortfall(log) === nothing
         end

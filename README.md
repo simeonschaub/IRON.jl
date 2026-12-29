@@ -52,7 +52,8 @@ Generating MLIR needs nothing but Julia. Compiling and running additionally need
 the MLIR-AIE toolchain, an NPU and XRT -- but no Python. The toolchain is shipped
 as JLL artifacts and driven directly: `mlir_aie_jll` and `AIE_LLVM_Toolchain_jll` provide the
 `aiecc` compile driver and the AIE LLVM backend, and `XRT.jl` drives the device
-using `xrt_jll` and `xrt_cxxwrap_jll`.
+using `xrt_jll` and `xrt_cxxwrap_jll`. IRON needs `mlir_aie_jll` 1.5.0+3 and
+`AIE_LLVM_Toolchain_jll` 22.0.0+3 or later, and `compile` says so if one is older.
 Nothing to set up beyond having those installed:
 
 ```julia
@@ -120,7 +121,7 @@ A kernel is generic in its element type: `examples/matmul.jl` writes one
 | Julia | MLIR | multiply-accumulate on a core |
 |---|---|---|
 | `Int32` | `i32` | `arith.muli` / `arith.addi` |
-| `Float16` | `f16` | in f32, through compiler-rt calls -- see below |
+| `Float16` | `f16` | in f32, through compiler-rt calls -- see below; lanes of `Float16` are loaded, stored and moved, and nothing computes with them |
 | `BFloat16` | `bf16` | in f32, through compiler-rt calls -- see below |
 | `Float32` | `f32` | `arith.mulf` / a call of `__addsf3` |
 | `Float8_E4M3FN`, `Float8_E5M2` and the other microfloats | `i8` | stored as bytes, decoded in the kernel -- see below |
@@ -167,7 +168,7 @@ has `+`, `-`, `*`, `/`, `muladd` (a rounded product and a rounded sum), the
 comparisons, `cmp`, `isless`, `isequal`, `isnan`, `isinf`, `isfinite`, `abs`,
 `sign`, `copysign`, `max` and `min`, powers with a literal integer from -2 to 3, and
 conversions to and from integers (to those of 32 bits or fewer); of `BFloat16` the
-same but `max` and `min`. Of `Float64` it has the comparisons, but not `-x`, `abs`,
+same but `max` and `min`. Of `Float64` it has the comparisons, `-x` and `abs`, but not
 `max`, `min` or `copysign`. `sqrt`, `exp` and the rounding functions are not among
 them. A kernel that calls a function without a method for its arguments is rejected
 with an error that names the function and the line.
@@ -505,7 +506,7 @@ are stored row by row.
 starting at lane `r` of `a` followed by `b`, which is how a kernel reads a vector
 that does not start on a register boundary.
 
-Integer vectors also have `&`, `|`, `xor`, `~`, `<<` and `>>` by a literal, the
+Integer vectors also have `&`, `|`, `xor`, `~`, `<<` and `>>` by any count, the
 comparisons `vlt(a, b)`, `vle(a, b)`, `veq(a, b)` and `vne(a, b)`,
 `vselect(mask, a, b)` and `vreinterpret(Vec{N,T}, v)`.
 The vector unit has an instruction for each at some lane widths and counts only.
@@ -528,21 +529,18 @@ This is what compiles and computes the right result on AIE2p, out of 8-, 16- and
 | `vreinterpret` to the float of the same width | | 16, 32, 64 | 8, 16, 32 |
 | conversion to and from the float of the same width | | 16, 32 (`BFloat16`) | 16 (`Float32`) |
 
-`>>` shifts the signed lanes of a vector that fills a register, through an
-accumulator and the narrowing of `vsrs`, which makes the core round as one with a
-`vsrs` does. There is no other right shift, and so no `>>>`: code that needs bits
-moved down otherwise arranges for them to be where they are needed, as the packed
-layout does. A left shift is not an instruction either: `<<` by `n` compiles to
-`n` additions, so short shifts are worth arranging for too.
+`>>` rounds down, as it does for a number, and there is no unsigned right
+shift; unsigned lanes therefore take a count that is known only when the core
+runs as an unsigned number (`v << (n % UInt32)`), which cannot be negative.
+`<<` by `n` compiles to `n` additions, so keep left shifts short.
 There is no integer division.
 
 The tools have no lowering for a product of 32 lanes of 8 or 16 bits, or of 16 or
 32 lanes of 32 bits, unless a sum takes it, so IRON writes `a * b` of those as
 `a * b + a - a`, of which the core compiler keeps the product.
-Signed lanes narrow with saturation, `clamp(v, Int8)` or `clamp(v, Int16)` of 16,
-32 or 64 lanes of `Int32`, which is `vsrs` without a shift; `v % T` keeps the low
-bits instead. A core that has a `vsrs`, a `>>` or such a `clamp` saturates in
-every narrowing, `v % T` included.
+Signed lanes narrow with saturation: `clamp(v, Int8)` or `clamp(v, Int16)` of
+16, 32 or 64 lanes of `Int32`. `v % T` keeps the low bits instead, also in a
+core that has such a `clamp`.
 
 Of float vectors, 16 or 32 lanes of `BFloat16` compare with `vlt`, `vle` and
 `veq`, as numbers: negative zero is equal to zero, and a NaN is neither less than
@@ -599,12 +597,14 @@ the faster designs follow it. The table was measured with the clock at 1.65 to
 1.8 GHz, its `BFloat16` rows at 1.55 to 1.65 GHz.
 
 Two things to know when writing such a design. A core's stack shares its 64 KiB
-with the FIFO buffers and nothing checks it: a kernel that keeps many vector
-registers live spills past the default 1 KiB and corrupts a buffer silently, so
-raise `stack_size` or shorten the unrolled code if results go wrong as a kernel
-grows. And a vector load or store must start on a multiple of the vector's size,
-because the hardware rounds the address down; IRON rejects a subscript it can see
-is misaligned.
+with the FIFO buffers, and a kernel that keeps many vector registers live needs
+more than the default 1 KiB: `compile` then fails and names the size, so raise
+`stack_size` or shorten the unrolled code. And a vector load or store must start
+on a multiple of the vector's size, because the hardware rounds the address
+down; IRON rejects a subscript it can see is misaligned. Any other subscript is
+right, but one that the core compiler cannot see to be such a multiple can be
+several times slower: write `16k - 15` in a loop
+`for k in 1:(n ÷ 16)`, which it sees.
 
 ## Matrix products and networks on `NPUArray`s
 

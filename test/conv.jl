@@ -163,6 +163,12 @@ end
     for read in (x1, w1), c in (read, reshape(read, size(read)))
         @test IRON.clashes([op(x1, w1, y1)], op(x2, w3, c))
     end
+    # The error for cores with too little stack says what needs it.
+    short = [op(x1, w1, y1; fused = unique_fusion())]
+    layout = conv_layout(short)
+    stage = ConvStage(; kernel = only(layout.kernels), x = 1, y = 2, N = 8, layout.cols, layout.bands)
+    keep_shortfall(conv_program([stage]; layout.X, layout.Y, weights = 3, layout.columns), 9000, 8000)
+    @test_throws "need 9000 bytes of stack for the functions fused into these convolutions, and they have 8000" IRON.make_conv_plan(short)
     # A plan is built in a directory of its own, which is removed. Its buffers
     # are the NPU's.
     npu_present() && mktempdir() do dir

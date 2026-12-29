@@ -29,7 +29,10 @@ lowers `vector.fma` only for f32 at 16 lanes and bf16 at 16 or 32, matching AIE2
 
 Any element type [`mlir_eltype`](@ref) knows is allowed, `BFloat16` and the
 microfloat formats included. A vector of microfloats is its codes, one per byte,
-and the only thing to do with it is to convert it to `BFloat16`.
+and the only thing to do with it is to convert it to `BFloat16`. Lanes of
+`Float16` are loaded, stored and moved only: the vector unit computes with
+`BFloat16` and `Float32`, and arithmetic or a conversion of `Float16` lanes is a
+[`KernelError`](@ref).
 """
 struct Vec{N, T}
     # Never read, and no `Vec` is ever built. The field is here so that `Vec` is not
@@ -74,13 +77,15 @@ lanes(::Type{Mat{R, C, T}}) where {R, C, T} = R * C
 Read `N` (or `R * C`) contiguous elements from `tile` starting at `I`, as one
 `vector.load`.
 
-The address must be aligned: the element offset of `I` within the tile has to be a
-multiple of the number of elements in a 512-bit register (16 for 32-bit elements,
-32 for 16-bit, 64 for 8-bit), or of the vector length when that is smaller. The
-hardware rounds a misaligned vector address down rather than faulting, so a
-misaligned load reads the wrong elements. A start index that is known when the
-kernel is compiled is checked and rejected; one computed at run time is the
-kernel's responsibility.
+The address should be aligned: the element offset of `I` within the tile a multiple
+of the number of elements in a 512-bit register (16 for 32-bit elements, 32 for
+16-bit, 64 for 8-bit), or of the vector length when that is smaller. The vector unit
+has no other loads and stores, so where the compiler of the cores cannot tell from
+the subscript that it is aligned, it takes the access apart into smaller ones: the
+values are right, and a loop of such accesses was up to 4 times slower. It can tell
+from a constant multiple, as `16k - 15` for the vector `k` of 16 elements, and not
+from a number that the core reads. A start index that is known when the kernel is
+compiled is checked, and one that is not aligned is rejected.
 """
 @intrinsic vload(::Type{Vec{N, T}}, tile::Tile, I::Int...)::Vec{N, T} where {N, T}
 @intrinsic vload(::Type{Mat{R, C, T}}, tile::Tile, I::Int...)::Mat{R, C, T} where {R, C, T}
@@ -89,7 +94,7 @@ kernel's responsibility.
     vstore!(v, tile, I...)
 
 Write the lanes of the [`Vec`](@ref) or [`Mat`](@ref) `v` to `tile` starting at
-`I`, as one `vector.store`. The address must be aligned as for [`vload`](@ref).
+`I`, as one `vector.store`. The address should be aligned as for [`vload`](@ref).
 """
 @intrinsic vstore!(v::Union{Vec, Mat}, tile::Tile, I::Int...)::Nothing
 
@@ -130,12 +135,15 @@ with halves upwards (towards positive infinity), and saturate to the narrower
 integer `T`, as one `aievec.srs`: the vector unit's way from an accumulator to a
 result. See [`shift_round_saturate`](@ref) for the same on a number.
 
-How the vector unit rounds and whether it saturates are settings of the core, and
-a core whose program has a `vsrs` starts by making them these. They hold for
-everything the core rounds: its vector operations with `BFloat16` results round
-halves upwards as well, rather than to the nearest even value as in other cores.
-And a conversion of integer lanes to a narrower type, which elsewhere keeps the
-low bits, saturates in such a core.
+How the vector unit rounds is a setting of the whole core. In a core with a `vsrs`
+whose shift is not a constant zero, vector operations with `BFloat16` results
+round halves upwards as well, rather than to the nearest even value as in other
+cores. A conversion of integer lanes to a narrower type keeps the low bits in a
+core with a `vsrs` as in others, with three more instructions.
+
+That is for the cores of an NPU2. Those of an NPU1 keep what `aiecc` sets: halves
+upwards in every core with a `vsrs`, whatever its shift, for the `BFloat16`
+results too, and halves to even in the others.
 """
 @intrinsic vsrs(::Type{Vec{N, T}}, v::Vec{N, S}, shift::Int32)::Vec{N, T} where {N, T, S}
 
@@ -181,10 +189,37 @@ for a vector that fills a 512-bit register: 64 lanes of 8 bits, 32 of 16 or 16 o
 and there is no `>>>`.
 
 The shift is a pair of vector instructions, through an accumulator and the
-narrowing of [`vsrs`](@ref). A core with one therefore has the rounding of a core
-with a `vsrs`, also for its `BFloat16` results.
+narrowing of [`vsrs`](@ref). It rounds down however the core rounds, and
+leaves that as it is.
+
+Any `n` gives what Julia gives for a single integer: a count of the width of a
+lane or more leaves the sign in every bit, and a negative one shifts left, as
+`v << -n`. A count that is a constant of the kernel costs nothing for that; one
+known only when the core runs is compared before the shift, once for all lanes,
+and only with the width if its type is unsigned.
 """
-Base.:>>(a::Vec{N, T}, n::Integer) where {N, T} = vshr(a, Vec{N, T}(n))
+Base.:>>(a::Vec, n::Integer) = n >= zero(n) ? shifted_right(a, unsigned(n)) : shifted_left(a, unsigned(-n))
+
+"""
+    v << n
+
+The integer lanes of `v` shifted left by `n` bits. As for a single integer, a
+count of the width of a lane or more gives zero, and a negative one shifts right,
+as `v >> -n`. There is no `>>` of unsigned lanes, so for those a count known only
+when the core runs has to be of an unsigned type (`n % UInt32`).
+"""
+Base.:<<(a::Vec, n::Integer) = n >= zero(n) ? shifted_left(a, unsigned(n)) : shifted_right(a, unsigned(-n))
+
+Base.:>>(a::Vec, n::Unsigned) = shifted_right(a, n)
+Base.:<<(a::Vec, n::Unsigned) = shifted_left(a, n)
+
+# The shifts by a count that is not negative. The vector unit's own leave the
+# lanes undefined for a count of their width or more. The count is compared in
+# its own type: a core has registers of 32 bits.
+shifted_left(a::Vec{N, T}, n::Unsigned) where {N, T} =
+    n >= oftype(n, 8 * sizeof(T)) ? zero(a) : vshl(a, Vec{N, T}(n % T))
+shifted_right(a::Vec{N, T}, n::Unsigned) where {N, T} =
+    vshr(a, Vec{N, T}(min(n, oftype(n, 8 * sizeof(T) - 1)) % T))
 
 """
     vlt(a, b) -> Vec{N,Bool}
@@ -277,7 +312,6 @@ Base.max(a::Vec{N, T}, b::Vec{N, T}) where {N, T} = vmax(a, b)
 Base.:&(a::Vec{N, T}, b::Vec{N, T}) where {N, T} = vand(a, b)
 Base.:|(a::Vec{N, T}, b::Vec{N, T}) where {N, T} = vor(a, b)
 Base.xor(a::Vec{N, T}, b::Vec{N, T}) where {N, T} = vxor(a, b)
-Base.:<<(a::Vec{N, T}, n::Integer) where {N, T} = vshl(a, Vec{N, T}(n))
 Base.min(a::Vec{N, T}, b::Vec{N, T}) where {N, T} = vmin(a, b)
 Base.muladd(a::Vec{N, T}, b::Vec{N, T}, c::Vec{N, T}) where {N, T} = vfma(a, b, c)
 Base.fma(a::Vec{N, T}, b::Vec{N, T}, c::Vec{N, T}) where {N, T} = vfma(a, b, c)
@@ -470,7 +504,10 @@ for `Float32` lanes. The vector unit has neither a product nor a quotient of
 Newton's iteration on an estimate taken from the bits of `a`. A product is within
 a relative $(FLOAT_PRODUCT_ERROR) of the exact one, a reciprocal within $(FLOAT_INVERSE_ERROR) and a quotient,
 which is `a * inv(b)`, within their sum. This holds while operands and results
-are between 1e-30 and 1e30 in magnitude; the reciprocal of zero is not infinite.
+are between 1e-30 and 1e30 in magnitude. The reciprocal of a zero is an infinity
+of its sign; that of a number below `floatmin` is one, too, or a NaN if the number is
+negative. The reciprocal of a magnitude from 2^126 on, about 8.5e37, and of an
+infinity is a zero of its sign, so that `a / Inf` is a zero; that of a NaN is a zero.
 """
 Base.:*(a::Vec{N, Float32}, b::Vec{N, Float32}) where {N} =
     limbs_muladd(bf16_limbs3(a), bf16_limbs3(b), zero(a))
@@ -483,7 +520,8 @@ const INVERSE_ESTIMATE = 0x7ef2fc00 % Int32
 function Base.inv(x::Vec{N, Float32}) where {N}
     positive, negative = float_parts(x)
     magnitude = positive + negative
-    sign = vreinterpret(Vec{N, Int32}, x) - magnitude
+    I = Vec{N, Int32}
+    sign = vreinterpret(I, x) - magnitude
     unit = one(x)
     # The iteration is on -|x|, so that `1 - |x| * y` is one accumulation.
     a = bf16_limbs3(zero(x) - vreinterpret(Vec{N, Float32}, magnitude))
@@ -499,7 +537,12 @@ function Base.inv(x::Vec{N, Float32}) where {N}
     ehigh = Vec{N, BFloat16}(e)
     thigh, tlow = bf16_limbs(bf16_muladd(ehigh, ehigh, e))
     y = bf16_muladd(ylimbs[1], tlow, bf16_muladd(ylimbs[2], thigh, bf16_muladd(ylimbs[1], thigh, y)))
-    return vreinterpret(Vec{N, Float32}, vreinterpret(Vec{N, Int32}, y) + sign)
+    # The iteration gives a NaN for an infinity and the largest numbers, whose
+    # reciprocals are zero or below `floatmin`: `small` has all bits set for a
+    # magnitude up to 2^126, where `y` is zero already, and none above. The vector
+    # unit has no comparison of 32 lanes of `Int32`, which would say the same.
+    small = min(max(magnitude - I(0x7e800001 % Int32), I(-1)), zero(I))
+    return vreinterpret(Vec{N, Float32}, (vreinterpret(I, y) & small) + sign)
 end
 
 # --- reductions over lanes -------------------------------------------------------------

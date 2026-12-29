@@ -86,7 +86,8 @@ Base.copysign(a::Vec{N, T}, b::Real) where {N, T <: UnitFloat} = copysign(a, Vec
     sign(v::Vec)
 
 `-1`, `0` or `1` for each lane. A zero stays as it is, and a NaN of `Float32` lanes gives
-`-1` or `1` by its sign bit. Integer lanes need the vectors that have `max` and `min`.
+`-1` or `1` by its sign bit. A number below `floatmin`, which the vector unit takes as zero,
+stays as it is too. Integer lanes need the vectors that have `max` and `min`.
 """
 Base.sign(a::Vec{N, T}) where {N, T <: Signed} =
     min(max(ordered_lanes(a, Val(:sign)), Vec{N, T}(-1)), Vec{N, T}(1))
@@ -194,8 +195,7 @@ Base.clamp(v::Vec, low, high) = min(max(v, low), high)
     clamp(v::Vec, T)
 
 The signed lanes of `v` limited to the range of the narrower signed integer type `T` and
-converted to it: [`vsrs`](@ref) without a shift, which makes the core round as one with
-a `vsrs` does.
+converted to it: [`vsrs`](@ref) without a shift.
 """
 Base.clamp(v::Vec{N, S}, ::Type{T}) where {N, S <: Signed, T <: Signed} = vsrs(Vec{N, T}, v, Int32(0))
 
@@ -219,9 +219,7 @@ Base.:~(a::Vec{N, T}) where {N, T <: Integer} = xor(a, Vec{N, T}(~zero(T)))
     v % T
 
 The integer lanes of `v` as lanes of the integer type `T`, with the bits that fit:
-extended with the sign of `S` to a wider type, and cut off for a narrower one. In a
-core that has a [`vsrs`](@ref), the narrowing saturates instead, as everything
-does there.
+extended with the sign of `S` to a wider type, and cut off for a narrower one.
 """
 function Base.rem(v::Vec{N, S}, ::Type{T}) where {N, S <: Integer, T <: Integer}
     sized = S <: Signed ? signed(T) : unsigned(T)
@@ -307,7 +305,8 @@ instruction for it, which takes one number: the lanes go through it one after
 another, which costs about as much as four products of `Float32` vectors. The
 result is within a relative $(INVERSE_SQRT_ERROR) for positive `x` that are not
 subnormal; it is infinite for a zero and for a subnormal number, which the unit
-takes as zero, and a NaN for a negative `x`. `BFloat16` lanes are computed as
+takes as zero, with the sign of either, zero for an infinity, and a NaN for a
+negative `x`. `BFloat16` lanes are computed as
 `Float32` and rounded.
 """
 inverse_sqrt(x::Real) = inv(sqrt(x))
@@ -319,7 +318,8 @@ inverse_sqrt(x::Vec{N, Float32}) where {N} = vrsqrt(x)
 The square root of each lane, as `x * inverse_sqrt(x)` (see
 [`inverse_sqrt`](@ref)) and so within a relative $(SQRT_ERROR) while `x` is between
 1e-30 and 1e30. A zero gives itself, as does a number below `floatmin(Float32)`,
-and a negative `x` a NaN, with no error raised.
+and a negative `x` a NaN, with no error raised. So does an `x` above 3.39e38, next to
+`floatmax(Float32)`: the first limb of such a number rounds to infinity.
 """
 function Base.sqrt(x::Vec{N, Float32}) where {N}
     I = Vec{N, Int32}
@@ -332,8 +332,7 @@ end
 # Where the root of a lane of `x` is the lane, as two masks: where its exponent is
 # the lowest, which a zero of either sign has and the numbers below `floatmin`,
 # whose reciprocal root is infinite, and at infinity, where that is zero. The
-# product of the two is a NaN there. Both masks are of `x`: the core compiler
-# fails on a `veq` of the reciprocal root.
+# product of the two is a NaN there.
 function root_is_operand(x::Vec{N, Float32}) where {N}
     I = Vec{N, Int32}
     bits = vreinterpret(I, x)
@@ -493,7 +492,10 @@ function Base.sqrt(x::Vec{16, BFloat16})
     inverse = inverse_sqrt(wide)
     high, low = bf16_limbs(inverse)
     root = Vec{16, BFloat16}(bf16_muladd(x, high, bf16_muladd(x, low, zero(inverse))))
-    same = root_is_operand(wide)
-    return vselect(same[2], x, vselect(same[1], x, root))
+    # The masks of `root_is_operand`, of the 16 bits of `x`, which need no widened lanes.
+    I = Vec{16, Int16}
+    bits, infinity = vreinterpret(I, x), reinterpret(Int16, BFloat16(Inf))
+    is_zero, is_infinite = veq(bits & I(infinity), zero(I)), veq(bits, I(infinity))
+    return vselect(is_infinite, x, vselect(is_zero, x, root))
 end
 Base.sqrt(x::Vec{N, BFloat16}) where {N} = as_float32(sqrt, x)

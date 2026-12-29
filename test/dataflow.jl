@@ -276,6 +276,10 @@ end
         access_pattern(A -> PermutedDimsArray(reshape(A, 4, 2048, 2048), (1, 3, 2)), (8192, 2048)),
         Int8, SHIM_DMA; what = "x",
     )
+    # The outermost dimension of a compute tile is limited as well.
+    strips(n) = access_pattern(A -> PermutedDimsArray(reshape(A, 8, n, 4), (1, 3, 2)), (32 * n,))
+    @test hardware_dims(strips(128), Int32, CORE_DMA; what = "x") == [(128, 8), (4, 1024), (8, 1)]
+    @test_throws "outermost dimension" hardware_dims(strips(256), Int32, CORE_DMA; what = "x")
     @test_throws "nested dimensions" hardware_dims(
         access_pattern(A -> PermutedDimsArray(A, (1, 3, 2, 4)), (4, 4, 4, 4)), Int32,
         CORE_DMA; what = "x",
@@ -354,16 +358,20 @@ end
     for w in workers, ep in w.endpoints
         @test occursin("objFifo_name = @$(ep.fifo.name)", mlir)
     end
-    kept = Dict{Tuple{Any, Any}, IRON.RegionIR.IR}()
+    core = IRON.CoreContext(IRON.DesignContext())
     w = first(workers)
     argtypes = Tuple{handles(w)..., w.scratch..., map(typeof, w.args)...}
-    Base.ScopedValues.with(IRON.STRUCTURED_KERNELS => kept) do
-        @test IRON.structured_kernel(w.kernel, argtypes) === IRON.structured_kernel(w.kernel, argtypes)
-    end
-    @test length(kept) == 1
-    @test IRON.structured_kernel(w.kernel, argtypes) !== only(values(kept))
+    another = IRON.CoreContext(core.design)
+    @test IRON.structured_kernel(core, w.kernel, argtypes) === IRON.structured_kernel(another, w.kernel, argtypes)
+    @test length(core.design.structured) == 1
+    @test IRON.structured_kernel(nothing, w.kernel, argtypes) !== only(values(core.design.structured))
+    # Kernels are kept by the type of their function, not by its value.
+    kernel(n) = a -> (a[1] = n; nothing)
+    two, three = (IRON.structured_kernel(core, kernel(n), Tuple{Tile{Int32, Tuple{4}}}) for n in Int32.((2, 3)))
+    @test two === three && length(core.design.structured) == 2
     @test count("vector.contract", mlir) == 4
-    @test !occursin("func.call", mlir)
+    # The cores call nothing but the setting of their rounding.
+    @test count("func.call", mlir) == count("callee = @$(IRON.rounding_setter(IRON.npu2))}", mlir) == 4
 
     # The sequence: A is one repeated transfer per column, B transfers carry tokens
     # and are awaited, host patterns become buffer descriptor dimensions.
@@ -379,7 +387,7 @@ end
 
     # The module is valid MLIR.
     ctx = context()
-    mod = parse(IR.Module, mlir; context = ctx)
+    mod = parse(IR.Module, verifiable(mlir); context = ctx)
     @test IR.verify(IR.Operation(mod))
 end
 
@@ -407,7 +415,7 @@ end
     @test count("col = 1 : i32, tile_type = 1 : i32", mlir) == 3
 
     ctx = context()
-    mod = parse(IR.Module, mlir; context = ctx)
+    mod = parse(IR.Module, verifiable(mlir); context = ctx)
     @test IR.verify(IR.Operation(mod))
 
     # The consumer type must be a tile of the same elements that divides the object.

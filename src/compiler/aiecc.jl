@@ -1,20 +1,9 @@
-# Compiling generated MLIR to an NPU xclbin + instruction stream.
-#
-# This is the Python-free replacement for the compile half of `aie.iron.jit`.
-# The whole toolchain comes from JLL artifacts, so nothing outside Julia's
-# package depot is needed -- no MLIR-AIE checkout, no ironenv:
-#
-#   * `mlir_aie_jll` ships the native `aiecc` compile driver (plus `aie-opt` /
-#     `aie-translate`). `aiecc` orchestrates the full lowering, links bootgen for
-#     PDI generation, and packages the xclbin -- everything the Python `aiecc.py`
-#     did, in one executable.
-#   * `AIE_LLVM_Toolchain_jll` ships the AIE LLVM fork (`clang`/`lld`/`llc`/`opt`) that `aiecc`
-#     shells out to for per-core code generation. It is handed to `aiecc` via
-#     `--peano=<dir>`; Peano is `aiecc`'s default core compiler, and the
-#     chess/xchesscc path (which needs the proprietary Vitis toolchain) is opt-in.
-#
-# The outputs requested are `aiecc`'s instruction-sequence + xclbin flow
-# (`--get-npu-insts --get-xclbin`, see `tools/aiecc/README.md` in MLIR-AIE).
+# Compiling generated MLIR to an xclbin and the instructions of its runtime
+# sequence. The toolchain is two JLL packages: `mlir_aie_jll` has `aiecc`, which
+# lowers the design and packages the xclbin, and `AIE_LLVM_Toolchain_jll` has
+# Peano, the LLVM that `aiecc` compiles the code of the cores with
+# (`--peano=<dir>`). `aiecc` is asked for both outputs (`--get-npu-insts
+# --get-xclbin`, see `tools/aiecc/README.md` in MLIR-AIE).
 
 # The name `aiecc` gives the xclbin's kernel by default (we do not pass
 # `--xclbin-kernel-name`); the runtime opens the kernel under the same name.
@@ -22,6 +11,31 @@ const KERNEL_NAME = "MLIR_AIE"
 
 # How many lines of a failed tool's output its error shows.
 const TOOL_OUTPUT_TAIL = 40
+
+# The flags of every build. The optimizer of a core's code makes a loop that
+# copies memory a `memcpy`, and one of more than 2 KB becomes a call, which was
+# measured to take about twenty times as long as the loop with its vectors. So it
+# is told to keep the loop, as `aiecc` tells it for those that fill memory.
+const CORE_FLAGS = ["--Xopt=-disable-loop-idiom-memcpy"]
+
+# The packages of the toolchain and the first build of each whose cores compute what their
+# kernels say. The compat bounds of a package cannot name a build.
+const TOOLCHAIN_BUILDS = (mlir_aie_jll => v"1.5.0+3", AIE_LLVM_Toolchain_jll => v"22.0.0+3")
+
+# It is an error if a package of the toolchain that a design is compiled with is older than
+# `TOOLCHAIN_BUILDS` asks for. Peano's is not used with another Peano in `peano`.
+function check_toolchain(peano; builds = TOOLCHAIN_BUILDS)
+    for (package, first_build) in builds
+        package === AIE_LLVM_Toolchain_jll && peano != package.artifact_dir && continue
+        version = pkgversion(package)
+        (version === nothing || version >= first_build) || error(
+            "IRON: $(nameof(package)) $version is loaded and $first_build is needed: with older \
+            builds, cores can compute wrong values. Update both packages of the toolchain with \
+            `import Pkg; Pkg.update([\"mlir_aie_jll\", \"AIE_LLVM_Toolchain_jll\"])`, and start Julia again."
+        )
+    end
+    return nothing
+end
 
 """
     run_tool(cmd, log; show = false)
@@ -108,9 +122,9 @@ builtins (`libclang_rt.builtins.a`) are linked into every core, and the kernel
 compiler calls their floating-point routines by name. Override it to point at
 another llvm-aie.
 
-`flags` are passed through to `aiecc` verbatim. `aiecc` runs in the directory of
-`xclbin`, `workdir` by default, and relative paths in `flags` and `peano` are
-taken from there.
+`flags` are passed through to `aiecc` verbatim, after those of every build
+(`CORE_FLAGS`). `aiecc` runs in the directory of `xclbin`, `workdir` by default,
+and relative paths in `flags` and `peano` are taken from there.
 
 With `checkpoint`, a directory, `aiecc` also saves the build there as it stands
 at the placed and routed design (see [`read_checkpoint`](@ref)).
@@ -158,7 +172,7 @@ function aiecc_compile(
         )
     end
     verbose && push!(args, "--verbose")
-    append!(args, flags)
+    append!(args, CORE_FLAGS, flags)
     # `aiecc()` yields a Cmd carrying the JLL's library environment; the Peano tools
     # it spawns are found through `--peano` above. `xclbinutil`, the last step that
     # packages the xclbin, ships in `xrt_jll`, a different artifact. Without it

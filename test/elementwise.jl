@@ -153,6 +153,14 @@ function (::NarrowConstants)(a, b::Tile{T}) where {T}
     b[8] = T(Int8(-3))
     return nothing
 end
+# Constants that only Julia's optimizer finds, which leaves their conversions to IRON.
+struct FoundConstants end
+function (::FoundConstants)(a, b::Tile{T}) where {T}
+    x, y = Ref(Int32(-2049)), Ref(0x80800001)
+    b[1] = T(x[])
+    b[2] = T(y[])
+    return nothing
+end
 function (::NarrowFloats{S})(a, b::Tile{T}) where {S, T}
     for i in 1:length(b)
         b[i] = T(number(S, a, i))
@@ -161,18 +169,17 @@ function (::NarrowFloats{S})(a, b::Tile{T}) where {S, T}
 end
 
 @testset "functions of single numbers" begin
+    @test occursin(r"arith\.negf .*: f32", elementwise(-, Float32)) && occursin(r"arith\.negf .*: bf16", elementwise(-, BFloat16))
+    @test occursin(r"math\.absf .*: f32", elementwise(abs, Float32))
     # The sign of a float is its highest bit.
-    @test occursin(r"arith\.xori .*i32", elementwise(-, Float32))
-    @test occursin(r"arith\.andi .*i32", elementwise(abs, Float32))
-    @test occursin(r"arith\.xori .*i16", elementwise(-, BFloat16))
     ir = elementwise(x -> copysign(x, x - 1), Float32)
     @test occursin("arith.andi", ir) && occursin("arith.ori", ir)
-    @test_throws "change of the sign of a Float64" elementwise(-, Float64)
+    @test_throws "change of the sign of a Float64" elementwise(x -> copysign(x, -x), Float64)
     @test occursin("arith.cmpf olt", elementwise(x -> ifelse(x < 1.0f0, x, 2x), Float32))
     @test occursin("arith.cmpf ole", elementwise(x -> ifelse(x <= 1.0f0, x, 2x), Float32))
     @test occursin(r"arith\.cmpf (oeq|une)", elementwise(x -> ifelse(x != 1.0f0, x, 2x), Float32))
     ir = elementwise(x -> max(x, 1.0f0) + min(x, 2.0f0), Float32)
-    @test occursin("arith.cmpf", ir) && occursin("arith.select", ir)
+    @test occursin("arith.maximumf", ir) && occursin("arith.minimumf", ir) && !occursin("arith.cmpf", ir)
     ir = elementwise(x -> muladd(x, x, x), Float32)
     @test occursin("arith.mulf", ir) && occursin("arith.addf", ir)
 
@@ -203,8 +210,12 @@ end
         core(fs, T) = generate_mlir(
             kernel_program(OnElements{Tuple{map(typeof, fs)...}}(), Tile{T, Tuple{16}}, Tile{T, Tuple{16}}, Tile{T, Tuple{16 * length(fs)}})
         )
-        ir = core(((x, y) -> ifelse(x < y, x, y), (x, y) -> max(x, y)), Float32)
-        @test all(routine -> occursin("@$routine", ir), ("__ltsf2", "__eqsf2", "__nesf2")) && !occursin("arith.cmpf", ir)
+        ir = core(((x, y) -> ifelse(x < y, x, y), (x, y) -> ifelse(x == y, x, 2y)), Float32)
+        @test all(routine -> occursin("@$routine", ir), ("__ltsf2", "__eqsf2")) && !occursin("arith.cmpf", ir)
+        # The core compiler reads a `Float16` as a `BFloat16`, and has no `max` of a `Float64`.
+        ir = core((max,), Float16)
+        @test occursin(r"arith\.maximumf .*: f32", ir) && occursin("@__truncsfhf2", ir)
+        @test_throws "`max` or `min` of a Float64" core((max,), Float64)
         ir = core(((x, y) -> muladd(x, y, x),), Float32)
         @test occursin("@__addsf3", ir) && !occursin("arith.addf", ir)
         ir = core(((x, y) -> muladd(x, y, x),), BFloat16)
@@ -230,6 +241,12 @@ end
             y = zeros(T, 8)
             run_kernel(NarrowConstants(), Tuple{Tile{Int32, Tuple{1}}, Tile{T, Tuple{8}}}, Int32[1], y; core = true)
             @test isequal(y, T[2155872257, 0x80800001, -2155872257, Int32(-16777217), 0x80800001, 2049, true, Int8(-3)])
+        end
+        for T in (Float16, Float32, BFloat16)
+            y, argtypes = zeros(T, 2), Tuple{Tile{Int32, Tuple{1}}, Tile{T, Tuple{2}}}
+            @test !occursin(r"arith\.[su]itofp", lower(FoundConstants(), argtypes))
+            run_kernel(FoundConstants(), argtypes, Int32[1], y; core = true)
+            @test isequal(y, T[Int32(-2049), 0x80800001])
         end
     end
 
@@ -283,6 +300,31 @@ function lanewise(f, ::Type{T}, N::Int, ::Type{O} = T) where {T, O}
     return lower(Lanewise{typeof(f), T, N}(), Tuple{Tile{T, Tuple{64}}, Tile{O, Tuple{64}}})
 end
 
+# Lanes that keep their low bits, in a core that also limits others.
+function wraps_and_narrows!(a::Tile{Int32, Tuple{64}}, b::Tile{Int32, Tuple{16}}, o::Tile{Int16, Tuple{32}})
+    vstore!(vload(Vec{16, Int32}, a, 1) % Int16, o, 1)
+    vstore!(clamp(vload(Vec{16, Int32}, b, 1), Int16), o, 17)
+    return nothing
+end
+function squares_and_limits!(a::Tile{Int16, Tuple{64}}, b::Tile{Int32, Tuple{16}}, o::Tile{Int16, Tuple{80}})
+    x = vload(Vec{64, Int16}, a, 1)
+    vstore!(x * x, o, 1)
+    vstore!(clamp(vload(Vec{16, Int32}, b, 1), Int16), o, 65)
+    return nothing
+end
+
+# A kernel with a `>>` of `Int32` and a narrowing to `Int8` four times in an iteration.
+function shifts_and_limits!(a::Tile{Int32, Tuple{256}}, b::Tile{Int32, Tuple{256}}, o::Tile{Int8, Tuple{256}})
+    V = Vec{16, Int32}
+    for i in 1:64:256
+        Base.Cartesian.@nexprs 4 k -> begin
+            at_k = i + 16 * (k - 1)
+            vstore!(clamp((vload(V, a, at_k) + vload(V, b, at_k)) >> 1, Int8), o, at_k)
+        end
+    end
+    return nothing
+end
+
 @testset "functions of the lanes of a vector" begin
     @testset "powers are products" begin
         # A square is one product: eight multiply-accumulates of `Float32` lanes.
@@ -302,13 +344,7 @@ end
     end
 
     @testset "integer products" begin
-        # The converter leaves these vectors' product alone while an addition uses
-        # it, and has no lowering for it otherwise.
-        for (T, N) in ((Int8, 32), (Int16, 32), (Int32, 16), (UInt32, 16), (Int32, 32))
-            ir = lanewise(x -> x * x, T, N)
-            @test count("arith.muli", ir) == 1 && count("arith.addi", ir) == 2 && count("arith.subi", ir) == 1
-        end
-        for (T, N) in ((Int8, 64), (Int16, 64), (Int16, 16))
+        for (T, N) in ((Int8, 32), (Int8, 64), (Int16, 16), (Int16, 32), (Int16, 64), (Int32, 16), (UInt32, 16), (Int32, 32))
             ir = lanewise(x -> x * x, T, N)
             @test count("arith.muli", ir) == 1 && !occursin("arith.addi", ir)
         end
@@ -378,12 +414,54 @@ end
     @testset "integer lanes of other types" begin
         @test occursin("aievec.srs", lanewise(x -> clamp(x, Int8), Int32, 64, Int8))
         @test occursin("aievec.srs", lanewise(x -> clamp(x, Int16), Int32, 16, Int16))
+        # 8 bytes are widened as half of 16.
+        for ir in (
+                lanewise(x -> x % Int32, Int8, 8, Int32), lanewise(x -> x % Int16, Int8, 8, Int16),
+                lanewise(x -> x % UInt16, UInt8, 8, UInt16),
+            )
+            @test occursin(r"arith\.extsi .*vector<16xi8> to vector<16xi32>", ir) && occursin("aievec.ext", ir)
+        end
         @test_throws "`vsrs` does not compile from Vec{32, Int16} to Vec{32, Int8}" lanewise(x -> clamp(x, Int8), Int16, 32, Int8)
+        @test_throws "`max` and `min` do not compile for Vec{64, Int32}" lanewise(x -> clamp(x, Int32(-100), Int32(100)), Int32, 64)
         @test_throws "`vsrs` does not compile from Vec{8, Int32} to Vec{8, Int16}" lanewise(x -> clamp(x, Int16), Int32, 8, Int16)
         @test occursin(r"arith\.trunci .*to vector<16xi16>", lanewise(x -> x % Int16, Int32, 16, Int16))
         @test occursin(r"arith\.extsi .*to vector<16xi32>", lanewise(x -> x % UInt32, Int16, 16, UInt32))
         ir = lanewise(x -> xor(~x & 0x0f, 1) | Int8(2), Int16, 32)
         @test all(occursin(ir), ("arith.xori", "arith.andi", "arith.ori"))
+    end
+
+    @testset "the values of converted lanes" begin
+        function on_host(f, x::Vector{T}, ::Type{O}; keywords...) where {T, O}
+            n = length(x)
+            o = zeros(O, n)
+            run_kernel(Lanewise{typeof(f), T, n}(), Tuple{Tile{T, Tuple{n}}, Tile{O, Tuple{n}}}, x, o; keywords...)
+            return o
+        end
+        # Narrowed lanes that are widened again or converted to floats.
+        x = Int32[-70000, -32769, -32768, -32767, -129, -128, -1, 0, 1, 127, 128, 255, 32767, 32768, 65535, 70000]
+        @test on_host(x -> Vec{16, Int32}(x % Int16), x, Int32) == x .% Int16
+        @test on_host(x -> Vec{16, BFloat16}(x % Int16), x, BFloat16) == BFloat16.(x .% Int16)
+        # 8 lanes are narrowed to bytes as 16.
+        @test on_host(x -> x % Int8, x[5:12], Int8) == x[5:12] .% Int8
+        @test on_host(x -> x % UInt8, UInt16[0, 1, 127, 128, 255, 256, 40000, 65535], UInt8) == [0, 1, 127, 128, 255, 0, 0x40, 255]
+        # Unsigned lanes are widened as signed ones and lose the bits of the sign.
+        @test on_host(x -> x % UInt32, collect(0x7ff8:0x8007), UInt32) == 0x7ff8:0x8007
+        @test on_host(x -> x % UInt16, UInt8[0:15; 120:135], UInt16) == [0:15; 120:135]
+
+        # The forms of a core that also has a saturating `aievec.srs`.
+        operations(name, block) = filter(op -> IRON.IR.name(op) == name, IRON.nested_operations!(IRON.IR.Operation[], block))
+        narrowed(bits) = (ctx, block) -> IRON.narrow_low_bits!(ctx, only(operations("arith.trunci", block)), bits)
+        @test on_host(x -> x % Int16, x, Int16; change! = narrowed(16)) == x .% Int16
+        @test on_host(x -> x % Int8, x, Int8; change! = narrowed(8)) == x .% Int8
+    end
+
+    @testset "lanes in a core that saturates" begin
+        core(kernel, S, N) = generate_mlir(kernel_program(kernel, Tile{S, Tuple{64}}, Tile{Int32, Tuple{16}}, Tile{Int16, Tuple{N}}))
+        operand(ir, name) = only(eachmatch(Regex("$name\\\"?\\(?(?:<.*?>)? ?(%\\w+)"), ir))[1]
+        # Lanes keep their low bits next to a `vsrs`: they are moved to where its limits
+        # change nothing before they are narrowed.
+        ir = core(wraps_and_narrows!, Int32, 32)
+        @test occursin("aievec.srs", ir) && occursin(Regex("$(operand(ir, "arith.trunci")) = \"?arith\\.subi"), ir)
     end
 
     @testset "float and integer lanes convert" begin
@@ -413,6 +491,8 @@ end
         ir = lanewise(sqrt, Float32, 16)
         @test count("math.rsqrt", ir) == 1 && count("vector.fma", ir) == 8 && count("arith.select", ir) == 2
         @test count("vector.fma", lanewise(sqrt, BFloat16, 16)) == 2
+        # A reciprocal is there for 32 lanes too, which the vector unit does not compare.
+        @test all(N -> !occursin("arith.cmpi", lanewise(inv, Float32, N)), (16, 32))
         @test_throws "`inverse_sqrt` does not compile for Vec{8, Float32}" lanewise(inverse_sqrt, Float32, 8)
         @test_throws "`sqrt` of BFloat16 lanes is computed as Float32" lanewise(sqrt, BFloat16, 32)
         # A quotient by a number is one product, and by lanes two more for each

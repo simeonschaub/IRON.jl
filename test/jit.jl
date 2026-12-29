@@ -34,15 +34,16 @@ function descriptor(storage::Array{T, N}, dims::NTuple{N, Int}) where {T, N}
 end
 
 """
-    jit_kernel(f, argtypes; core = false) -> (engine, fptr)
+    jit_kernel(f, argtypes; core = false, change! = Returns(nothing)) -> (engine, fptr)
 
 Compile `f` for the host. The C wrapper takes one `MemRefDescriptor` pointer
 per argument. Keep `engine` alive while calling `fptr`.
 
 With `core`, the kernel has the operations that it has in a core of a design, and
 the routines that these call to round to narrow floats are those of Julia's runtime.
+`change!(ctx, block)` can change the kernel's operations before they are compiled.
 """
-function jit_kernel(@nospecialize(f), @nospecialize(argtypes); core::Bool = false)
+function jit_kernel(@nospecialize(f), @nospecialize(argtypes); core::Bool = false, change! = Returns(nothing))
     API.mlirRegisterAllPasses()
     ctx = context()
     API.mlirRegisterAllLLVMTranslations(ctx)
@@ -51,10 +52,9 @@ function jit_kernel(@nospecialize(f), @nospecialize(argtypes); core::Bool = fals
     types = IR.Type[memref_type(ctx, T) for T in argtypes.parameters]
     block = IR.Block(types, [loc for _ in types])
     args = IR.Value[IR.argument(block, i) for i in eachindex(types)]
-    externals = Dict{String, String}()
-    Base.ScopedValues.with(IRON.EXTERNAL_FUNCTIONS => core ? externals : nothing) do
-        compile_kernel!(ctx, block, f, argtypes, args)
-    end
+    design = IRON.DesignContext()
+    compile_kernel!(ctx, block, f, argtypes, args; core = core ? IRON.CoreContext(design) : nothing)
+    change!(ctx, block)
     push!(block, func.return_(IR.Value[]; location = loc))
 
     fn = func.func_(;
@@ -72,7 +72,7 @@ function jit_kernel(@nospecialize(f), @nospecialize(argtypes); core::Bool = fals
     if core
         names = ("__truncsfbf2" => "julia__truncsfbf2", "__truncsfhf2" => "julia__gnu_f2h_ieee")
         text = replace(string(IR.Operation(mod)), "\"$(IRON.EXTERNAL_CALL)\"" => "\"func.call\"", names...)
-        declared = join("func.func private @$(replace(name, names...))$type\n" for (name, type) in externals)
+        declared = join("func.func private @$(replace(name, names...))$type\n" for (name, type) in design.externals)
         mod = parse(IR.Module, replace(text, "module {" => "module {\n" * declared; count = 1); context = ctx)
     end
 
@@ -98,13 +98,13 @@ function jit_kernel(@nospecialize(f), @nospecialize(argtypes); core::Bool = fals
 end
 
 """
-    run_kernel(f, argtypes, arrays...; core = false) -> nothing
+    run_kernel(f, argtypes, arrays...; keywords...) -> nothing
 
 Compile and run `f` on the host over `arrays`, which are ordinary Julia arrays in
-logical layout. Outputs are updated in place.
+logical layout. Outputs are updated in place. The keywords are those of `jit_kernel`.
 """
-function run_kernel(@nospecialize(f), @nospecialize(argtypes), arrays::AbstractArray...; core::Bool = false)
-    engine, fptr = jit_kernel(f, argtypes; core)
+function run_kernel(@nospecialize(f), @nospecialize(argtypes), arrays::AbstractArray...; keywords...)
+    engine, fptr = jit_kernel(f, argtypes; keywords...)
     storage = [copy(A) for A in arrays]
     descriptors = [
         Ref(descriptor(s, size(A))) for (s, A) in zip(storage, arrays)
