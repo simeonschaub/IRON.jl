@@ -89,6 +89,8 @@ function kept_order(l::Link)
     end
     ok || error("IRON: a memory tile that keeps the objects of \"$(fifo.name)\" sends them as they are or in strips of rows")
     (columns, rows), (strip, _) = strips[2], strips[3]
+    strip * sizeof(eltype(T)) % 4 == 0 ||
+        error("IRON: a memory tile that keeps the objects of \"$(fifo.name)\" cannot send strips of $strip rows, which are not whole 32-bit words")
     kept_walks(strip * columns * sizeof(eltype(T))) ||
         error("IRON: a memory tile that keeps the objects of \"$(fifo.name)\" cannot send strips of $columns columns, more than $KEPT_COUNT words")
     return strip, rows, columns
@@ -146,12 +148,15 @@ mutable struct KeptProgram
 end
 KeptProgram(l::Link) = KeptProgram(l, Dict{Any, String}(), 0, 0, 0, 0, 0, 0)
 
-# The buffer descriptors that a channel of a memory tile can have, with every other channel. Those
-# of the rings that the design runs by itself are among them.
+# The buffer descriptors that a channel of a memory tile can have, with every other channel of
+# both directions: `aiecc` gives both ways of a link the same ones. Those of the rings that the
+# design runs by itself are among them.
 const MEMORY_CHANNEL_DESCRIPTORS = 24
 
 # Note that the next piece is sent `times` times, which `full` has to count besides those that are
 # left of the piece before once that is being sent. No piece after it arrives before that is over.
+# Nothing makes the next piece wait until the one before is being sent, but both start when the
+# same half is freed, and it takes longer to arrive than a DMA takes to begin.
 function count_full!(p::KeptProgram, times::Int)
     most = max(p.times - 1, 0) + times
     most <= LOCK_MOST || error("IRON: the memory tile of \"$(only(p.link.inputs).name)\" would send two pieces $(p.times) and $times times, and its lock counts to $LOCK_MOST")

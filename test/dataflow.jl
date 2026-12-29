@@ -684,16 +684,26 @@ end
     program = IRON.KeptProgram(link)
     IRON.count_full!(program, IRON.KEPT_REPEATS)
     @test_throws "would send two pieces 32 and 33 times, and its lock counts to 63" IRON.count_full!(program, IRON.KEPT_REPEATS + 1)
-    # Every number of repeats has buffer descriptors of its own, of which there are 24.
+    # Every number of repeats has buffer descriptors of its own, for both ways together.
     several(n) = IRON.generate_sequence(kept_program(1024, (5:(4 + n))...; wait = true))
     @test several(7) isa String
-    @test_throws "buffer descriptors, and a channel has 24" several(30)
+    @test_throws "buffer descriptors, and the memory tile has 24 for both ways" several(12)
     @test_throws "less than two objects" kept_program(1024, 5; bytes = 1000)
     wide = ObjectFifo{Tile{Int8, Tuple{8, 8192}}}("wide"; to_stream = x -> PermutedDimsArray(reshape(x, 4, 2, 8192), (1, 3, 2)))
     @test_throws "cannot send strips of 8192 columns" link!(Runtime(), ObjectFifo{Tile{Int8, Tuple{8, 8192}}}("in") => wide; kept = 2^18)
     @test_throws "as they are or in strips of rows" link!(
         Runtime(), ObjectFifo{KEPT_OBJECT}("in") => ObjectFifo{KEPT_OBJECT}("out"; to_stream = transpose); kept = 65536
     )
+    @test_throws "strips of 2 rows, which are not whole 32-bit words" link!(
+        Runtime(), ObjectFifo{KEPT_OBJECT}("in") => ObjectFifo{KEPT_OBJECT}("out"; to_stream = x -> PermutedDimsArray(reshape(x, 2, 8, 32), (1, 3, 2)));
+        kept = 65536
+    )
+    @test_throws "cannot keep -1 bytes" kept_program(1024, 5; bytes = -1)
+    drained, a_in, a = Runtime(), ObjectFifo{KEPT_OBJECT}("a_in"), ObjectFifo{KEPT_OBJECT}("a")
+    link!(drained, a_in => a; kept = 65536)
+    fill!(drained, producer(a_in), 1)
+    drain!(drained, consumer(a), 2)
+    @test_throws "no worker takes \"a\"" generate_mlir(Program(npu2, drained, [KEPT_OBJECT, KEPT_OBJECT]))
     for option in ((; repeat = 2), (; from_stream = transpose))
         @test_throws "a memory tile with `kept` does not follow" link!(
             Runtime(), ObjectFifo{KEPT_OBJECT}("in") => ObjectFifo{KEPT_OBJECT}("out"; option...); kept = 65536

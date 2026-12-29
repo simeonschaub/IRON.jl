@@ -301,8 +301,11 @@ A memory tile takes only so many transfers from a sequence:
     without an [`await!`](@ref) of a [`drain!`](@ref) between them is an error. The drain
     has to take the results of all that was sent before: with less, the launch can hang.
   - Transfers that differ in size, `repeat` or half of the buffer have buffer
-    descriptors of their own. A sequence can use 24 in each direction, less those of
-    other links, and more is an error.
+    descriptors of their own, until the end of the sequence. It can use 24 for both ways
+    of a link together, less those of other links: about twelve different `fill!`s. More
+    is an error.
+
+The `depth` of the two FIFOs has no effect, only the `consumer_depth` of `output`.
 """
 function link!(rt::Runtime, p::Pair; offsets = nothing, col::Union{Nothing, Integer} = nothing, kept::Integer = 0)
     inputs = p.first isa ObjectFifo ? ObjectFifo[p.first] : collect(ObjectFifo, p.first)
@@ -321,6 +324,7 @@ function link!(rt::Runtime, p::Pair; offsets = nothing, col::Union{Nothing, Inte
             "IRON: cannot link \"$(inputs[1].name)\" ($(nbytes(inputs[1])) bytes per \
             object) to \"$(outputs[1].name)\" ($(nbytes(outputs[1])) bytes per object)"
         )
+        kept >= 0 || error("IRON: a memory tile cannot keep $kept bytes")
         link = Link(inputs, outputs, Int[], Int[], col, kept)
         if is_kept(link)
             for f in (inputs[1], outputs[1])
@@ -838,10 +842,10 @@ function emit_runtime_sequence!(ctx::IR.Context, p::Program)
     end
 
     for (name, program) in programs
-        most = max(program.received, program.sent)
-        most <= MEMORY_CHANNEL_DESCRIPTORS || error(
-            "IRON: the transfers of the memory tile of \"$name\" in one direction take $most buffer descriptors, \
-            and a channel has $MEMORY_CHANNEL_DESCRIPTORS"
+        descriptors = program.received + program.sent
+        descriptors <= MEMORY_CHANNEL_DESCRIPTORS || error(
+            "IRON: the transfers of \"$name\" take $descriptors buffer descriptors, \
+            and the memory tile has $MEMORY_CHANNEL_DESCRIPTORS for both ways of a link"
         )
     end
 
@@ -941,6 +945,7 @@ function generate_mlir(p::Program; canonicalize::Bool = true, ctx::IR.Context = 
             from, to = only(l.inputs).name, only(l.outputs).name
             haskey(shim_tiles, from) || error("IRON: a memory tile keeps what the host sends, and \"$from\" has another producer")
             workers = Int[h.index for h in last(holders(p, to)) if h.kind === :worker]
+            isempty(workers) && error("IRON: a memory tile keeps what cores take, and no worker takes \"$to\"")
             push!(device_body, text_op(ctx, kept_design(l, workers), IR.Value[tile, shim_tiles[from], core_tiles[workers]...]))
             continue
         end
