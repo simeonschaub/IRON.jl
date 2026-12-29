@@ -91,7 +91,8 @@ and a bias `b` (`1 x C`), `relu`, and a max pooling of `window x window`, as one
 - `relu` comes after the pooling, on a part of the elements, as it commutes with `max`.
 - A core has `1 / B` of the rows at a time, so that the patches fit its memory. `B` is as small as that allows,
   and such that the results of a block and a channel, `PW x PH`, fill vectors of 16: to 32 channels of
-  28 x 28 images a launch takes 0.27 ms with 48 results a block (`B = 3`), and 0.47 ms with 24 (`B = 6`).
+  28 x 28 images a core takes 38,600 cycles an image with 48 results a block (`B = 3`), and 44,500 with
+  24 (`B = 6`).
 """
 function conv_pooled!(y, w, b, x, sizes)
     W, H, Cin, KW, KH, C, window, B = sizes
