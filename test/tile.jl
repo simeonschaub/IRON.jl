@@ -2366,6 +2366,9 @@ end
         for T in (Float32, BFloat16, Int32, Int16, UInt16, Int8, UInt8)
             @test reduced(T, (2, 32, 2, 4), (1, 3)) isa IRON.TileKernel
             @test reduced(T, (6, 16), 1) isa IRON.TileKernel
+            # A dimension of one element, or that the tile does not have: nothing is reduced.
+            @test reduced(T, (16, 1), 2) isa IRON.TileKernel && reduced(T, (1, 7), 1) isa IRON.TileKernel
+            @test reduced(T, (16, 4), 3) isa IRON.TileKernel
         end
         # Elements of 32 bits in multiples of 16 are transposed in blocks, other sizes that are powers of two,
         # and two rows or columns, in rounds of two shuffles over the tile, the rest an element at a time.
@@ -3444,6 +3447,18 @@ if npu_present()
                 typed(v) = T <: Integer ? v .% T : T.(v)
                 expected(op) = reduce(hcat, [vec(typed(op(reshape(Int.(X[:, g]), shape); dims))) for g in 1:4])
                 @test Array(s) == expected(sum) && Array(hi) == expected(maximum) && Array(lo) == expected(minimum)
+            end
+            # A sum of `BFloat16` is rounded once, however it is reduced: positive numbers show each rounding.
+            for (shape, dims) in (
+                    ((64, 8, 2), (1, 2)), ((64, 16), 1), ((16, 60), 2), ((2, 64, 4), 1), ((2, 64, 4), (1, 3)),
+                    ((4, 96), 1), ((6, 32), 1), ((12, 16), 2), ((64, 4), 3), ((24, 8, 6), 2),
+                )
+                n, m = prod(shape), prod(nt.reduction_steps(Float32, shape, dims)[2])
+                X = BFloat16.(1 .+ rand(rng, Float32, n, 4))
+                x, s, hi, lo = NPUArray(X), (NPUArray{BFloat16}(undef, m, 4) for _ in 1:3)...
+                quiet(() -> @npu grid = (4,) TileKernels.reductions!(s, hi, lo, x, nt.Constant(shape), nt.Constant(dims), nt.Constant(n), nt.Constant(m)))
+                exact = reduce(hcat, [vec(sum(reshape(Float64.(X[:, g]), shape); dims)) for g in 1:4])
+                @test all(abs.(Array(s) .- exact) .<= 0.51 .* eps.(BFloat16.(exact)))
             end
         end
 

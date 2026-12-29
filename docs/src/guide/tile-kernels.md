@@ -314,7 +314,8 @@ pooled = maximum(reshape(values, 2, R ÷ 2, 2, H ÷ 2, C); dims = (1, 3))
 ```
 
 which is one pass of vectors for the rows and one of shuffles for the
-positions, and has the size `(1, R ÷ 2, 1, H ÷ 2, C)`.
+positions, and has the size `(1, R ÷ 2, 1, H ÷ 2, C)`. A sum of `BFloat16` is kept in
+`Float32`, 16 lanes at a time, and rounded once, at the end.
 
 ## Making a kernel fast
 

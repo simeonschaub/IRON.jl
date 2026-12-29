@@ -23,6 +23,9 @@
 #   combined, and the results put one after the other (`reduce_gathered`).
 # - Anything else: the elements are copied one at a time to where they are
 #   whole vectors apart (`reduce_elements`), 8 to 10 cycles each.
+#
+# Sums of `BFloat16` are kept in `Float32` (`kept_type`) and rounded once, at the end,
+# but for those of two neighbors, which are rounded once anyway.
 const REDUCED = Union{Float32, BFloat16, Int32, Int16, UInt16, Int8, UInt8}
 @inline Base.sum(t::Tile; dims = :) = reduce_tile(+, t, dims)
 @inline Base.maximum(t::Tile; dims = :) = reduce_tile(max, t, dims)
@@ -36,6 +39,10 @@ const REDUCED = Union{Float32, BFloat16, Int32, Int16, UInt16, Int8, UInt8}
     tile_view(Tile{T, Tuple{1}}, reduced(op, t, Val(ntuple(identity, ndims(t)))), 0)[1]
 @inline reduce_tile(op::F, t::Tile{T}, dims::Integer) where {F, T <: REDUCED} = reduced(op, t, Val((Int(dims),)))
 @inline reduce_tile(op::F, t::Tile{T}, dims::Tuple{Vararg{Integer}}) where {F, T <: REDUCED} = reduced(op, t, Val(map(Int, dims)))
+
+# The type in which what is combined of elements of `T` is kept.
+kept_type(::Type, ::Type{T}) where {T} = T
+kept_type(::Type{typeof(+)}, ::Type{BFloat16}) = Float32
 
 # The lanes of the vectors of `T` that are combined, the most first.
 reduction_lanes(::Type{T}) where {T} = (register_lanes(T),)
@@ -88,11 +95,16 @@ end
         return :(kernel_problem($("the dimensions that a tile is reduced over are positive integers, not $Dims")))
     shape = (D.parameters...,)
     steps, result = reduction_steps(T, shape, Dims)
+    kept = isempty(steps) || (length(steps) == 1 && steps[1][1] === :pairs) ? T : kept_type(F, T)
+    kept === T || ((steps, result) = reduction_steps(kept, shape, Dims))
     code = Expr(:block, Expr(:meta, :inline), :(flat = tile_view(Tile{T, Tuple{$(prod(shape))}}, t, 0)))
+    # `reduce_pairs` keeps the type of the elements, so they are converted first. They are whole vectors then.
+    kept !== T && steps[1][1] === :pairs && push!(code.args, :(flat = converted($kept, flat, Val($(prod(shape))))))
     for (way, S, K, O, L) in steps
         f = way === :slabs ? :reduce_slabs : way === :pairs ? :reduce_pairs : way === :gathered ? :reduce_gathered : :reduce_elements
         push!(code.args, :(flat = $f(op, flat, Val($S), Val($K), Val($O), Val($L))))
     end
+    kept === T || push!(code.args, :(flat = converted(T, flat, Val($(prod(result))))))
     push!(code.args, :(return tile_view(Tile{T, Tuple{$(result...)}}, flat, 0)))
     return code
 end
@@ -100,12 +112,21 @@ end
 # A new tile for `n` elements of `T`, of whole registers: a step reads and writes vectors.
 @inline registers_tile(::Type{T}, n::Int) where {T} = Tile{T}(undef, register_lanes(T) * cld(n, register_lanes(T)))
 
+# The first `n` elements of `from`, whose memory holds whole vectors of 16, as `T`.
+@inline function converted(::Type{T}, from::Tile{S}, ::Val{n}) where {T, S, n}
+    to = registers_tile(T, n)
+    for i in 1:16:n
+        vstore!(Vec{16, T}(vload(Vec{16, S}, from, i)), to, i)
+    end
+    return to
+end
+
 # `K` pieces of `S` elements, whole vectors of `L` lanes, to one, `O` times. Four vectors of the result in each
 # iteration where they come in fours, of one piece or of four: a core starts the next loads while one is on its
 # way, and a loop of one vector an iteration waits for each (see `copy_whole!`).
 @inline function reduce_slabs(op::F, from::Tile{T}, ::Val{S}, ::Val{K}, ::Val{O}, ::Val{L}) where {F, T, S, K, O, L}
-    V = Vec{L, T}
-    to = registers_tile(T, S * O)
+    V, Kept = Vec{L, T}, kept_type(F, T)
+    to = registers_tile(Kept, S * O)
     if S % 4L == 0
         for o in 0:(O - 1), i in 1:4L:S
             slabs!(op, to, o * S + i, from, o * K * S + i, V, Val(L), Val(S), Val(K))
@@ -116,7 +137,7 @@ end
         end
     else
         for o in 0:(O - 1), i in 1:L:S
-            v = vload(V, from, o * K * S + i)
+            v = Vec{L, Kept}(vload(V, from, o * K * S + i))
             for k in 1:(K - 1)
                 v = combined(op, v, vload(V, from, (o * K + k) * S + i))
             end
@@ -127,10 +148,10 @@ end
 end
 # Four vectors of the result from `at` on: each of the `K` vectors `S` elements apart, the first of
 # them at `first`, `first + step` and so on.
-@inline function slabs!(op::F, to::Tile, at::Int, from::Tile, first::Int, ::Type{Vec{L, T}}, ::Val{step}, ::Val{S}, ::Val{K}) where {F, L, T, step, S, K}
-    V = Vec{L, T}
-    a, b = vload(V, from, first), vload(V, from, first + step)
-    c, d = vload(V, from, first + 2step), vload(V, from, first + 3step)
+@inline function slabs!(op::F, to::Tile{Kept}, at::Int, from::Tile, first::Int, ::Type{Vec{L, T}}, ::Val{step}, ::Val{S}, ::Val{K}) where {F, Kept, L, T, step, S, K}
+    V, W = Vec{L, T}, Vec{L, Kept}
+    a, b = W(vload(V, from, first)), W(vload(V, from, first + step))
+    c, d = W(vload(V, from, first + 2step)), W(vload(V, from, first + 3step))
     for k in 1:(K - 1)
         a = combined(op, a, vload(V, from, first + k * S))
         b = combined(op, b, vload(V, from, first + step + k * S))
@@ -175,18 +196,18 @@ end
 
 # `K` pieces of `S` elements to one, `O` times, where `gather!` can store the results.
 @inline function reduce_gathered(op::F, from::Tile{T}, ::Val{S}, ::Val{K}, ::Val{O}, ::Val) where {F, T, S, K, O}
-    to = registers_tile(T, S * O)
-    gather!(to, CombinedPieces{S, K, F, typeof(from)}(op, from), Val(S), Val(O))
+    Kept = kept_type(F, T)
+    to = registers_tile(Kept, S * O)
+    gather!(to, CombinedPieces{Kept, S, K, F, typeof(from)}(op, from), Val(S), Val(O))
     return to
 end
-struct CombinedPieces{S, K, F, V <: Tile}
+struct CombinedPieces{Kept, S, K, F, V <: Tile}
     op::F
     from::V
 end
-@generated function (c::CombinedPieces{S, K, F, V})(n::Int, ::Val{p}, ::Val{k}, ::Val{m}) where {S, K, F, V, p, k, m}
-    T = eltype(V)
-    R = register_lanes(T)
-    lanes(at) = :(vload($(Vec{R, T}), c.from, n * $(K * S) + $(at + 1)))
+@generated function (c::CombinedPieces{Kept, S, K, F, V})(n::Int, ::Val{p}, ::Val{k}, ::Val{m}) where {Kept, S, K, F, V, p, k, m}
+    R = register_lanes(Kept)
+    lanes(at) = :($(Vec{R, Kept})(vload($(Vec{R, eltype(V)}), c.from, n * $(K * S) + $(at + 1))))
     code = Expr(:block, Expr(:meta, :inline))
     for i in 0:(K - 1)
         first = (p * K + i) * S + k
@@ -210,6 +231,8 @@ end
 end
 
 @inline combined(op::F, a::Vec, b::Vec) where {F} = op(a, b)
+# The multiplier adds in every cycle, the unit's adder in every other.
+@inline combined(::typeof(+), sum::Vec{N, Float32}, x::Vec{N, BFloat16}) where {N} = muladd(Vec{N, Float32}(x), Vec{N, Float32}(one(x)), sum)
 
 # The vector unit compares lanes of 8 bits as signed only. Unsigned ones are in the same order with their top bits
 # flipped, which is undone in the result.
