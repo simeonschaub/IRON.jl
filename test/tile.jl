@@ -901,6 +901,14 @@ module TileKernels
         nt.store(y, (1, 1, 1, n), nt.insert(zeros(BFloat16, 16, 16, 6, 1), (1, n, 1), t .+ BFloat16(1)))
         return nothing
     end
+    # A part of `shape` from element `first` on, copied in the way that is used for it and an element at a time.
+    function dense_part!(y, z, x, first, shape, size)
+        j = nt.bid(1)
+        part = nt.extract(nt.load(x, (1, j), size), first, shape; step = (1, 1))
+        nt.store(y, (1, j), reshape(part, 1, :))
+        nt.store(z, (1, j), reshape(nt.copied_by_elements(part), 1, :))
+        return nothing
+    end
     function columns_of_two_points!(y, x)
         n = nt.bid(1)
         t = nt.load(x, (1, 1, 1, n), (16, 4, 6, 1))
@@ -2185,6 +2193,9 @@ end
         # An odd number of neighbors, and a tile that is no whole registers, go an element at a time.
         @test steps(Float32, (6, 16), 1) == ([(:pairs, 1, 6, 16, 16), (:elements, 1, 3, 16, 16)], (1, 16))
         @test steps(Int8, (12, 4), 2) == ([(:elements, 12, 4, 1, 64)], (12, 1))
+        # Pieces of which a few are whole registers, if there are as many: three registers have the largest of four pairs.
+        @test steps(BFloat16, (2, 12, 2, 8), (1, 3)) == ([(:gathered, 24, 2, 8, 32), (:pairs, 1, 2, 96, 32)], (1, 12, 1, 8))
+        @test steps(BFloat16, (24, 2, 6), 2) == ([(:elements, 24, 2, 6, 32)], (24, 1, 6))
         # A dimension that is named twice, has one element or is none of the tile's.
         @test steps(Float32, (32, 16, 1), (4, 3, 2, 2)) == ([(:slabs, 32, 16, 1, 16)], (32, 1, 1))
         reduced(T, shape, dims) = IRON.tile_kernel(
@@ -2283,6 +2294,18 @@ end
         # What is no broadcast takes a copy of the part, as `identity.(part)` is one.
         for kernel in (TileKernels.stored_part!, TileKernels.summed_part!, TileKernels.reshaped_part!)
             @test compiled(kernel, Float32, (64, 16, 16)) !== nothing
+        end
+    end
+
+    @testset "parts whose rows are no whole vectors" begin
+        B2 = nt.TileArray{BFloat16, 2}
+        sizes(shape, size) = (nt.Constant((6, 3)), nt.Constant(shape), nt.Constant(size))
+        # An element at a time or a register at a time, by the number of rows, of columns and of rows of the tile.
+        for (shape, size, quick) in (((24, 8), (32, 12), true), ((12, 8), (32, 12), true), ((24, 6), (32, 12), false), ((20, 4), (32, 12), false), ((7, 6), (32, 12), false), ((8, 4), (16, 12), false))
+            kernel = IRON.tile_kernel(TileKernels.dense_part!, Tuple{B2, B2, B2, map(typeof, sizes(shape, size))...})
+            shifts = Ref(0)
+            IRON.RegionIR.walk(op -> (IRON.called(kernel.ir, op) === IRON.vwindow && (shifts[] += 1); nothing), kernel.ir)
+            @test (shifts[] > 0) == quick
         end
     end
 
@@ -3098,12 +3121,28 @@ if npu_present()
             end
         end
 
+        @testset "parts whose rows are no whole vectors" begin
+            # Rows of 24 and 8 elements, four of them or a multiple, and of 12, 20 and 40, eight of them, are
+            # copied a register at a time, and others an element at a time. The rows of a tile may be one register or more.
+            for (size, shape) in (((32, 12), (24, 8)), ((32, 12), (8, 4)), ((32, 12), (24, 6)), ((32, 12), (12, 8)), ((32, 12), (20, 8)), ((32, 12), (20, 4)), ((64, 9), (40, 8)), ((64, 9), (24, 4)), ((32, 12), (7, 6)), ((16, 12), (8, 4))),
+                    first in ((1, 1), (6, 3), (size[1] - shape[1] + 1, size[2] - shape[2] + 1))
+                first[1] + shape[1] - 1 <= size[1] && first[2] + shape[2] - 1 <= size[2] || continue
+                G = 4
+                X = BFloat16.(reshape(1:(prod(size) * G), size[1], :) .% 121)
+                x, y, z = NPUArray(X), (NPUArray{BFloat16}(undef, 1, prod(shape) * G) for _ in 1:2)...
+                quiet(() -> @npu grid = (G,) TileKernels.dense_part!(y, z, x, nt.Constant(first), nt.Constant(shape), nt.Constant(size)))
+                right = [vec(X[(first[1] - 1) .+ (1:shape[1]), (g * size[2] + first[2] - 1) .+ (1:shape[2])]) for g in 0:(G - 1)]
+                @test vec(Array(y)) == vec(Array(z)) == reduce(vcat, right)
+            end
+        end
+
         @testset "reductions over any dimensions" begin
             # Every way a dimension is reduced (see the test of `reduction_steps`), for every element type: whole
             # vectors apart, neighbors by shuffles, an element at a time, and a pooling, which is two of them.
             for (T, shape, dims) in (
-                    (Float32, (2, 16, 2, 4, 3), (1, 3)), (Float32, (6, 16), 1), (Float32, (32, 16), (1, 2)), (Float32, (24, 4), 2),
+                    (Float32, (2, 16, 2, 4, 3), (1, 3)), (Float32, (6, 16), 1), (Float32, (32, 16), (1, 2)), (Float32, (24, 4), 2), (Float32, (24, 4, 2), 2),
                     (BFloat16, (2, 16, 2, 4, 3), (1, 3)), (BFloat16, (16, 6), 2), (BFloat16, (64, 4), 1), (Int32, (5, 4), 1),
+                    (BFloat16, (2, 12, 2, 8), (1, 3)), (BFloat16, (24, 2, 6), 2), (Int16, (12, 3, 8), 2), (Int8, (40, 2, 8), 2), (UInt8, (24, 3, 8), 2),
                     (Int16, (4, 8, 2), 2), (UInt16, (32, 3), 2), (UInt16, (6, 6), 1), (Int8, (128, 4), 1), (Int8, (8, 8, 4), (1, 3)),
                     (UInt8, (64, 3), 2), (UInt8, (128, 4), 1), (UInt8, (12, 4), 2),
                 )

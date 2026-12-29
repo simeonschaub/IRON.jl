@@ -293,7 +293,11 @@ a vector at a time: those of the second dimension of a tile whose first is a
 multiple of 16 (32 or 16 for `BFloat16`, 32 for `Int16`, 64 for `Int8`), and
 of any dimension after it. Neighbors, as the two rows of `reshape(t, 2, :)`, are
 combined by a shuffle of each two vectors, once for every factor of two;
-a whole column is folded to one vector first. Anything else, as three
+a whole column is folded to one vector first. Pieces of another size are taken
+out of the vectors they lie in and put one after the other if eight results or
+fewer are whole registers, as four of 24 `BFloat16` are, and their number is a
+multiple of that; a part at a `step` whose rows are no multiple of 16 is copied
+in the same way. Anything else, as three
 neighbors, is copied an element at a time to where a vector holds it, at 8 to
 10 cycles each. So the largest of every 2 x 2 positions of `values`, `R`
 positions by `H` rows by `C` channels with `R` a multiple of 16, is

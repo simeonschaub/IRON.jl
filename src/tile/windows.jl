@@ -131,8 +131,90 @@ end
     return nothing
 end
 
-# What reads a window and is no broadcast takes the tile that the window is a copy of.
-@inline copied(w::Window) = identity.(w)
+# --- pieces that are no whole vectors, one after the other ------------------------------------
+
+# Whether `gather!` can put `N` pieces of `S` elements of `T` one after the other: so many of them
+# (at most `GATHERED_PIECES`) are whole registers, and `N` is a multiple of that number.
+const GATHERED_PIECES = 8
+pieces_in_registers(::Type{T}, S::Int) where {T} = register_lanes(T) ÷ gcd(S, register_lanes(T))
+gathers(::Type{T}, S::Int, N::Int) where {T} = pieces_in_registers(T, S) <= GATHERED_PIECES && N % pieces_in_registers(T, S) == 0
+
+"""
+    gather!(to, pieces, Val(S), Val(N))
+
+Store `N` pieces of `S` elements into `to`, one after the other, in whole registers only:
+`pieces(n, Val(p), Val(k), Val(m))` is a register whose first `m` lanes are the elements from
+`k` (from 0) on of piece `n + p`, and `n` is a multiple of `pieces_in_registers`.
+"""
+@generated function gather!(to::Tile{T}, pieces::P, ::Val{S}, ::Val{N}) where {T, P, S, N}
+    R, G = register_lanes(T), pieces_in_registers(T, S)
+    parts = [(p, k, min(R, S - k)) for p in 0:(G - 1) for k in 0:R:(S - 1)]
+    code = Expr(:block)
+    names = [Symbol(:part_, p, :_, k) for (p, k, _) in parts]
+    # All loads come before the first store.
+    for (name, (p, k, m)) in zip(names, parts)
+        push!(code.args, :($name = pieces(n, Val($p), Val($k), Val($m))))
+    end
+    # The last `held` lanes of `rest` are what no register has been filled with yet.
+    held = stored = 0
+    for (name, (_, _, m)) in zip(names, parts)
+        if held + m < R
+            push!(code.args, :(rest = $(held == 0 ? :(vwindow($name, $name, $m)) : :(vwindow(rest, $name, $m)))))
+            held += m
+        else
+            full = held == 0 ? name : :(vwindow(rest, $name, $(R - held)))
+            push!(code.args, :(vstore!($full, flat, n * S + $(stored + 1))))
+            stored += R
+            held += m - R
+            held == 0 || push!(code.args, :(rest = $(m == R ? name : :(vwindow($name, $name, $m)))))
+        end
+    end
+    return quote
+        Base.@_inline_meta
+        flat = tile_view(Tile{T, Tuple{$(S * N)}}, to, 0)
+        for n in 0:$G:$(N - 1)
+            $code
+        end
+        return nothing
+    end
+end
+
+# The columns of a window as such pieces, in a tile whose columns are whole registers. A piece lies
+# in the register from row `low` on and, unless that is all of a column, the one that its last element is in.
+struct WindowPieces{T, MP, V <: Tile}
+    columns::V
+    row::Int
+end
+@inline function (w::WindowPieces{T, MP})(n::Int, ::Val{p}, ::Val{k}, ::Val{m}) where {T, MP, p, k, m}
+    R = register_lanes(T)
+    column = (n + p) * MP + 1
+    low = (w.row + k) & -R
+    first = vload(Vec{R, T}, w.columns, column + low)
+    last = MP == R ? first : vload(Vec{R, T}, w.columns, column + ((w.row + k + m - 1) & -R))
+    return vwindow(first, last, (w.row + k) - low)
+end
+
+# What reads a window and is no broadcast takes the tile that the window is a copy of. A broadcast
+# makes it where its rows are whole vectors, `gather!` where it can, and other parts are copied an
+# element at a time.
+@inline function copied(w::Window{T, S, MP, V}) where {T, S, MP, V}
+    M = size(w, 1)
+    N = length(w) ÷ M
+    M % 16 == 0 && MP % 16 == 0 && return identity.(w)
+    MP % register_lanes(T) == 0 && gathers(T, M, N) || return copied_by_elements(w)
+    to = Tile{T}(undef, size(w)...)
+    gather!(to, WindowPieces{T, MP, V}(w.columns, w.row), Val(M), Val(N))
+    return to
+end
+@inline function copied_by_elements(w::Window{T, S, MP}) where {T, S, MP}
+    M = size(w, 1)
+    to = Tile{T}(undef, size(w)...)
+    flat = tile_view(Tile{T, Tuple{length(w)}}, to, 0)
+    for j in 0:(length(w) ÷ M - 1), i in 1:M
+        flat[j * M + i] = w.columns[j * MP + w.row + i]
+    end
+    return to
+end
 @inline copied(t) = t
 @inline store(a::TileArray, index, w::Window; options...) = store(a, index, copied(w); options...)
 @inline store(a::TiledView, index, w::Window; options...) = store(a, index, copied(w); options...)

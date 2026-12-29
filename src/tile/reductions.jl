@@ -18,6 +18,9 @@
 #   an even number: a shuffle of each two registers puts every other piece
 #   into one vector, and the two vectors are combined (`reduce_pairs`). A
 #   power of two takes that many rounds.
+# - Pieces of another size, as 24 elements of 16 bits, if a few of the results are
+#   whole registers: the pieces are taken out of the registers they lie in and
+#   combined, and the results put one after the other (`reduce_gathered`).
 # - Anything else: the elements are copied one at a time to where they are
 #   whole vectors apart (`reduce_elements`), 8 to 10 cycles each.
 const REDUCED = Union{Float32, BFloat16, Int32, Int16, UInt16, Int8, UInt8}
@@ -44,7 +47,7 @@ reduction_lanes(::Type{BFloat16}) = (32, 16)
 How a tile of `T` of the size `shape` is reduced over `dims`, and the size of
 the result. A step is `(way, S, K, O, L)`: `K` pieces of `S` elements each, `O`
 times, become one piece, with vectors of `L` lanes, and `way` is `:slabs`,
-`:pairs` (which halves `K`) or `:elements`.
+`:pairs` (which halves `K`), `:gathered` or `:elements`.
 """
 function reduction_steps(@nospecialize(T), shape::Dims, dims)
     shape, steps = collect(shape), Tuple{Symbol, Int, Int, Int, Int}[]
@@ -67,6 +70,9 @@ function reduction_steps(@nospecialize(T), shape::Dims, dims)
             elseif iseven(K) && R % 2S == 0 && held >= R * cld(S * K * O, R)
                 push!(steps, (:pairs, S, K, O, R))
                 K ÷= 2
+            elseif S > 1 && gathers(T, S, O)
+                push!(steps, (:gathered, S, K, O, R))
+                K = 1
             else
                 push!(steps, (:elements, S, K, O, first(lanes)))
                 K = 1
@@ -84,7 +90,7 @@ end
     steps, result = reduction_steps(T, shape, Dims)
     code = Expr(:block, Expr(:meta, :inline), :(flat = tile_view(Tile{T, Tuple{$(prod(shape))}}, t, 0)))
     for (way, S, K, O, L) in steps
-        f = way === :slabs ? :reduce_slabs : way === :pairs ? :reduce_pairs : :reduce_elements
+        f = way === :slabs ? :reduce_slabs : way === :pairs ? :reduce_pairs : way === :gathered ? :reduce_gathered : :reduce_elements
         push!(code.args, :(flat = $f(op, flat, Val($S), Val($K), Val($O), Val($L))))
     end
     push!(code.args, :(return tile_view(Tile{T, Tuple{$(result...)}}, flat, 0)))
@@ -166,6 +172,31 @@ end
     return to
 end
 @inline paired(op::F, a::Vec, b::Vec, (low, high)) where {F} = combined(op, vshuffled(a, b, low), vshuffled(a, b, high))
+
+# `K` pieces of `S` elements to one, `O` times, where a few of the results are whole registers.
+@inline function reduce_gathered(op::F, from::Tile{T}, ::Val{S}, ::Val{K}, ::Val{O}, ::Val) where {F, T, S, K, O}
+    to = registers_tile(T, S * O)
+    gather!(to, CombinedPieces{S, K, F, typeof(from)}(op, from), Val(S), Val(O))
+    return to
+end
+struct CombinedPieces{S, K, F, V <: Tile}
+    op::F
+    from::V
+end
+@generated function (c::CombinedPieces{S, K, F, V})(n::Int, ::Val{p}, ::Val{k}, ::Val{m}) where {S, K, F, V, p, k, m}
+    T = eltype(V)
+    R = register_lanes(T)
+    lanes(at) = :(vload($(Vec{R, T}), c.from, n * $(K * S) + $(at + 1)))
+    code = Expr(:block, Expr(:meta, :inline))
+    for i in 0:(K - 1)
+        first = (p * K + i) * S + k
+        low, high = first & -R, (first + m - 1) & -R
+        piece = first == low ? lanes(low) : :(vwindow($(lanes(low)), $(lanes(high)), $(first - low)))
+        push!(code.args, i == 0 ? :(v = $piece) : :(v = combined(c.op, v, $piece)))
+    end
+    push!(code.args, :(return v))
+    return code
+end
 
 # The pieces one after the other, each from a multiple of `L` elements on, an
 # element at a time, and then as `reduce_slabs`.

@@ -26,9 +26,8 @@ The convolution of the images `x` (`W x H x Cin x N`) with the kernels `w` (`KW 
 as one product of tiles, for `sizes = (W, H, Cin, KW, KH, C, B)`. The result `y` is
 `W - KW + 1 x H - KH + 1 x C x N`.
 
-- A row of the result is computed for `width` positions, whole vectors: more than the image has,
-  whose rows are loaded with zeros behind them. The memory tiles add these, and leave out the
-  results that they give.
+- The rows of the image are loaded with zeros behind them up to a multiple of 32, a vector register:
+  the memory tiles add these. A part of such rows is copied a register at a time (see `nt.extract`).
 - `patches` has the element of the image that each element of a kernel meets at each position. For
   one element of a kernel that is a part of the image, `width x rows` from that element on.
   `NNlib.conv` turns its kernels round, so the last element of a kernel is the first of the image.
@@ -36,12 +35,10 @@ as one product of tiles, for `sizes = (W, H, Cin, KW, KH, C, B)`. The result `y`
 """
 function conv_patches!(y, w, x, sizes)
     W, H, Cin, KW, KH, C, B = sizes
-    # Rounded up: a row of the results is whole vectors of 16.
-    width = 16 * cld(W - KW + 1, 16)
+    width = W - KW + 1
     # A block has `1 / B` of the rows, which `B` divides.
     rows = (H - KH + 1) ÷ B
-    lanes = width % 32 == 0 ? 32 : 16
-    padded = lanes * cld(width + KW - 1, lanes)     # the width of the image with its zeros
+    padded = 32 * cld(W, 32)            # the width of the image with its zeros
     n = nt.bid(1)
     image = nt.load(x, (1, 1, 1, n), (padded, H, Cin, 1))
     weights = nt.load(w, (1, 1, 1, 1), (KW, KH, Cin, C))
@@ -83,23 +80,22 @@ A convolution of the images `x` (`W x H x Cin x N`) with the kernels `w` (`KW x 
 and a bias `b` (`1 x C`), `relu`, and a max pooling of `window x window`, as one product of tiles, for
 `sizes = (W, H, Cin, KW, KH, C, window, B)`. The result `y` is `(W - KW + 1) ÷ window x (H - KH + 1) ÷ window x C x N`.
 
-- A row of the result is computed for `width` positions, whole vectors and whole windows: more
-  than the image has, whose rows are loaded with zeros behind them. The memory tiles add these,
-  and leave out the results that they give.
+- The rows of the image are loaded with zeros behind them up to a multiple of 32, a vector register:
+  the memory tiles add these. A part of such rows is copied a register at a time (see `nt.extract`).
 - `patches` has the element of the image that each element of a kernel meets at each position. For
   one element of a kernel that is a part of the image, `width x rows` from that element on.
   `NNlib.conv` turns its kernels round, so the last element of a kernel is the first of the image.
 - `relu` comes after the pooling, on a part of the elements, as it commutes with `max`.
-- A core has `1 / B` of the rows at a time, so that `patches` fits its memory.
+- A core has `1 / B` of the rows at a time, so that `patches` fits its memory. `B` is as small as that allows,
+  and such that the results of a block and a channel, `PW x PH`, fill vectors of 16: to 32 channels of
+  28 x 28 images a launch takes 0.27 ms with 48 results a block (`B = 3`), and 0.47 ms with 24 (`B = 6`).
 """
 function conv_pooled!(y, w, b, x, sizes)
     W, H, Cin, KW, KH, C, window, B = sizes
-    # Rounded up: a row of the results is whole vectors of 16 and whole windows.
-    width = lcm(16, window) * cld(W - KW + 1, lcm(16, window))
-    # Rounded down: as `maxpool`, only whole windows. A block has `1 / B` of them.
+    # As `maxpool`, only whole windows. A block has `1 / B` of the rows of them.
+    width = window * ((W - KW + 1) ÷ window)
     rows = window * ((H - KH + 1) ÷ window) ÷ B
-    lanes = width % 32 == 0 ? 32 : 16
-    padded = lanes * cld(width + KW - 1, lanes)     # the width of the image with its zeros
+    padded = 32 * cld(W, 32)            # the width of the image with its zeros
     PW, PH = width ÷ window, rows ÷ window
     n = nt.bid(1)
     image = nt.load(x, (1, 1, 1, n), (padded, H, Cin, 1))

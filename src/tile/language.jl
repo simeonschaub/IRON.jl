@@ -588,7 +588,13 @@ row, as the rows that a stencil reads above and below its own. cuTile.jl has
 no such parts. Their index may be computed as above, along the rows too. A broadcast reads such a part where it is in
 `tile`, whose rows are a multiple of the rows that the broadcast takes at a
 time. Anything else that takes a tile takes the part too, and copies it first:
-where several do, `p = identity.(part)` is one copy for all of them.
+where several do, `p = copy(part)` is one copy for all of them.
+
+The copy is a vector at a time where the rows of the part are a multiple of 16,
+or where a few of its columns fill whole registers of 64 bytes: at most eight
+columns, of which the part has a multiple, in a `tile` whose rows are whole
+registers. Of `BFloat16`, those are 4 columns of 8 or 24 rows and 8 of 12 or 20.
+Other parts are copied an element at a time, 8 to 10 cycles each.
 
     nt.extract(t, (2, 1), (64, 16); step = (1, 16))   # rows 2:65 of a tile of 68 x 16
     nt.extract(t, (1, c), (64, 8); step = (64, 1))    # columns c:c+7, for a computed `c`
