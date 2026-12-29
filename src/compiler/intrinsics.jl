@@ -409,10 +409,6 @@ function convert_eight_lanes!(kc::KernelContext, block::IR.Block, @nospecialize(
     return emit_conversion!(kc, block, Vec{8, signed(to)}, Vec{8, Int32}, wide)
 end
 
-# Whether `value` is the constant zero of `Int32`.
-is_zero_shift(kc::KernelContext, value::IR.Value) = IR.is_op_res(value) && IR.name(IR.op_owner(value)) == "arith.constant" &&
-    IR.getattr(IR.op_owner(value), "value") == float_or_int_attr(kc.ctx, Int32(0))
-
 # The conversions between float and integer lanes that compile and convert as the
 # host does, as (float, integer, lanes). All but `Int16` to `BFloat16` go through
 # the core's scalar conversions, one lane after another.
@@ -444,17 +440,13 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vsrs), 
         to Int16 or Int32"
     )
     # `saturate` marks an SRS that is only right if it saturates, and `aiecc`
-    # turns saturation on in a core that has one. It also sets the rounding of
-    # every core with an SRS to nearest with halves upwards, for all the core
-    # rounds. A core without an SRS that shifts sets it back (see
-    # `emit_core_body!`).
-    shift = lookup!(kc, block, ops[3])
-    (in_core(kc) && !is_zero_shift(kc, shift)) && (kc.core.shifts = true)
+    # turns saturation on in a core that has one. It also makes a core with an
+    # SRS that shifts round to nearest with halves upwards, for all the core rounds.
     return push_result!(
         block,
         create_op(
             "aievec.srs", loc(kc.ctx);
-            operands = IR.Value[lookup!(kc, block, ops[2]), shift],
+            operands = IR.Value[lookup!(kc, block, ops[2]), lookup!(kc, block, ops[3])],
             results = IR.Type[mlir_type(kc.ctx, T)],
             attributes = [IR.NamedAttribute("saturate", IR.Attribute(API.mlirUnitAttrGet(kc.ctx)))],
         ),

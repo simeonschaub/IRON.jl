@@ -336,41 +336,21 @@ const NARROW_FLOATS = (Float16, BFloat16)
 const FLOAT_ARITH = (Base.add_float, Base.sub_float, Base.mul_float, Base.div_float)
 const FLOAT_CONVERSIONS = (Base.fpext, Base.fptrunc, Base.sitofp, Base.uitofp, Base.fptosi, Base.fptoui)
 
-# Make the core that `block` is code of round halves to even from here on (see
-# `rounding_setter`). Nothing for a device whose setter is not known.
-function round_to_even!(ctx::IR.Context, core::CoreContext, block::IR.Block, device)
-    setter = rounding_setter(device)
-    setter === nothing && return nothing
-    values = map((ROUNDING_REGISTER, ROUND_TO_EVEN)) do value
-        constant = arith.constant(; value = i32(value, ctx), location = loc(ctx))
-        push!(block, constant)
-        IR.result(constant, 1)
-    end
-    return external_call!(ctx, core.design, block, setter, IR.Value[values...], nothing)
-end
-
 # What a call of such a function is emitted as. It is a `func.call`, but the
 # verifier here cannot resolve the callee of one: the device that declares it is an
 # operation this context does not know, so not a symbol table to it. The module's
 # text names the operation `func.call`.
 const EXTERNAL_CALL = "iron.external_call"
 
-# Call the function `name` of the core's runtime with `args`, returning its result
-# of type `result`, or `nothing` for a function without one.
-external_call!(kc::KernelContext, block::IR.Block, name::String, args::Vector{IR.Value}, result) =
-    external_call!(kc.ctx, kc.core.design, block, name, args, result)
-function external_call!(
-        ctx::IR.Context, design::DesignContext, block::IR.Block, name::String, args::Vector{IR.Value},
-        result::Union{Nothing, IR.Type},
-    )
-    design.externals[name] = "($(join(string.(IR.type.(args)), ", "))) -> $(something(result, "()"))"
+# Call the function `name` of the core's runtime with `args`: its result, of type `result`.
+function external_call!(kc::KernelContext, block::IR.Block, name::String, args::Vector{IR.Value}, result::IR.Type)
+    kc.core.design.externals[name] = "($(join(string.(IR.type.(args)), ", "))) -> $result"
     op = create_op(
-        EXTERNAL_CALL, loc(ctx);
-        operands = args, results = result === nothing ? IR.Type[] : IR.Type[result],
-        properties = ["callee" => IR.FlatSymbolRefAttribute(name; context = ctx)],
+        EXTERNAL_CALL, loc(kc.ctx);
+        operands = args, results = IR.Type[result],
+        properties = ["callee" => IR.FlatSymbolRefAttribute(name; context = kc.ctx)],
     )
-    push!(block, op)
-    return result === nothing ? nothing : IR.result(op, 1)
+    return push_result!(block, op)
 end
 
 # Whether the scalar operation or conversion `fn` (one of `FLOAT_ARITH` and
