@@ -694,6 +694,16 @@ end
 # The size of the array of `m` that its farthest tiles would need.
 tiles_end(m::TileMapping) = min.(m.farthest, m.last) .+ m.access.shape
 
+# The same of the tiles of the points that the grid of `plan` has: what is computed at the others, for
+# which tiles are moved too (see `grid_reach`), is no element of an array.
+function grid_tiles_end(plan::LaunchPlan, m::TileMapping)
+    a = m.access
+    beyond = map(a.index, a.step) do i, step
+        step * sum(c * (plan.reach[v.axis] - plan.grid[v.axis]) for (v, c) in i.terms if v isa GridAxis && c > 0; init = 0)
+    end
+    return min.(m.farthest .- beyond, m.last) .+ a.shape
+end
+
 """
     needed_padding(f, kernel::TileKernel, arg::Int) -> collection of dimensions
 
@@ -712,7 +722,7 @@ array after an earlier one has stored there: the host pads arrays between
 launches only. For each such stage: `(; stage, earlier, load)`, with the number
 of the stage that stores and the [`TileMapping`](@ref) of the load. The search
 starts over at each, as if it were the first stage of a launch. `buffers` and
-`memory` are those of [`padded_plans`](@ref).
+`memory` are those of `padded_plans`.
 """
 function padding_reloads(plans, buffers::Vector{Dict{Int, Int}}, memory)
     # By memory: the stage that stored past the end of an array, the array, and up to where.
@@ -725,7 +735,7 @@ function padding_reloads(plans, buffers::Vector{Dict{Int, Int}}, memory)
             earlier, c, ends = get(stored, memory[b], (0, b, collect(m.dims)))
             earlier > 0 || continue
             needed = needed_padding(written_kernel(plan.kernel.f), plan.kernel, m.access.arg)
-            any(d -> tiles_end(m)[d] > m.dims[d] && (b != c || ends[d] > m.dims[d]), needed) || continue
+            any(d -> grid_tiles_end(plan, m)[d] > m.dims[d] && (b != c || ends[d] > m.dims[d]), needed) || continue
             push!(found, (; stage = s, earlier, load = m))
             empty!(stored)
         end

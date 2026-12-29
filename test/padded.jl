@@ -167,6 +167,13 @@ end
         @test occursin(r"stage 2 starts another launch on the same design: the load at .*padded.jl:\d+ in stage 2, `last_row!`, is of an array of 100x60", report(three((100, 60))...))
         @test !occursin("another launch", report(three((128, 64))...))
 
+        # The host moves whole columns of cores, whose points past the grid compute no element.
+        two_columns!(z, y, x) = begin
+            tiles = nt.Constant((64, 16))
+            @tile grid = (2,) last_row!(y, x, nt.Constant(nt.PaddingMode.Zero), tiles)
+            @tile grid = (2,) last_row!(z, y, nt.Constant(nt.PaddingMode.Zero), tiles)
+        end
+        @test ranges(two_columns!, (host_array(Float32, 64, 32) for _ in 1:3)...) == [1:2]
         # Under `@fuse` only the padding of weights matters.
         launches(f, args...) = map(l -> l.statements, IRON.launches_of(statements_of(f, args...)))
         T = BFloat16
