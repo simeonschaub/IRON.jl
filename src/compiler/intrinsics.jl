@@ -143,18 +143,48 @@ pointer_offset!(ctx::IR.Context, block::IR.Block, n::IR.Value) =
 function pointer_step!(kc::KernelContext, block::IR.Block, p::IR.Value, n, ::Type{T}) where {T}
     ctx = kc.ctx
     constant = n isa Integer
-    # The smallest `Int32` stands for the operand.
-    index = constant ? Int32(n * sizeof(T)) : typemin(Int32)
+    index = constant ? Int32(n * sizeof(T)) : STEP_OPERAND
     operands = constant ? IR.Value[p] : IR.Value[p, pointer_offset!(ctx, block, n isa IR.Value ? n : lookup!(kc, block, n))]
-    step = create_op(
-        "llvm.getelementptr", loc(ctx); operands, results = IR.Type[pointer_type(ctx)],
-        properties = [
-            "rawConstantIndices" => parse(IR.Attribute, "array<i32: $index>"; context = ctx),
-            "elem_type" => parse(IR.Attribute, constant ? "i8" : "i$(8 * sizeof(T))"; context = ctx),
-        ],
-    )
-    return push_result!(block, step)
+    return push_result!(block, pointer_step_op(ctx, operands, index, constant ? "i8" : "i$(8 * sizeof(T))"))
 end
+
+# What stands for an operand among the constant steps of a `llvm.getelementptr`.
+const STEP_OPERAND = typemin(Int32)
+
+# `operands` are the pointer and, if `index` is `STEP_OPERAND`, the number of elements to step.
+pointer_step_op(ctx::IR.Context, operands::Vector{IR.Value}, index::Int32, element::String) = create_op(
+    "llvm.getelementptr", loc(ctx); operands, results = IR.Type[pointer_type(ctx)],
+    properties = [
+        "rawConstantIndices" => parse(IR.Attribute, "array<i32: $index>"; context = ctx),
+        "elem_type" => parse(IR.Attribute, element; context = ctx),
+    ],
+)
+
+# The bytes that the address of an access to lanes of `type` is a multiple of.
+lane_alignment(type::IR.Type) = min(64, prod(size(type)) * something(element_bytes(type), 1))
+
+# The bytes of an element of the vectors `type`, or `nothing` for one that is not whole bytes or
+# of a type that is none of MLIR's own.
+function element_bytes(type::IR.Type)
+    element = eltype(type)
+    bits = API.mlirTypeIsAInteger(element) ? IR.bitwidth(element) :
+        API.mlirTypeIsAFloat(element) ? API.mlirFloatTypeGetWidth(element) : 1
+    return bits % 8 == 0 ? Int(bits ÷ 8) : nothing
+end
+
+# A load and a store of the lanes of a vector at a pointer, which is a multiple of
+# `lane_alignment`. Both say so. Where a load says nothing it promises the alignment of its
+# type, 128 bytes for two registers. Where a store says nothing `aiecc` goes by the element,
+# and takes the store of a vector of two halves apart into one of each element.
+pointer_load(ctx::IR.Context, pointer::IR.Value, type::IR.Type, at) = create_op(
+    "llvm.load", at; operands = IR.Value[pointer], results = IR.Type[type], properties = [stated_alignment(ctx, type)],
+)
+pointer_store(ctx::IR.Context, value::IR.Value, pointer::IR.Value, at) = create_op(
+    "llvm.store", at; operands = IR.Value[value, pointer],
+    properties = [stated_alignment(ctx, IR.type(value))],
+)
+stated_alignment(ctx::IR.Context, type::IR.Type) =
+    "alignment" => parse(IR.Attribute, "$(lane_alignment(type)) : i64"; context = ctx)
 
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, C, ::typeof(cursor), ops)
     ctx = kc.ctx
@@ -179,8 +209,7 @@ emit_intrinsic!(kc::KernelContext, block::IR.Block, C, ::typeof(stepped), ops) =
 
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, V, ::typeof(vload), ops)
     if value_type(kc, ops[2]) <: Cursor
-        operands = IR.Value[lookup!(kc, block, ops[2])]
-        return push_result!(block, create_op("llvm.load", loc(kc.ctx); operands, results = IR.Type[mlir_type(kc.ctx, V)]))
+        return push_result!(block, pointer_load(kc.ctx, lookup!(kc, block, ops[2]), mlir_type(kc.ctx, V), loc(kc.ctx)))
     end
     # The first operand is the vector type, known from the result.
     tile = lookup!(kc, block, ops[2])
@@ -196,7 +225,7 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vstore!
     tile = lookup!(kc, block, ops[2])
     V, stored = value_type(kc, ops[1]), value_type(kc, ops[2])
     if stored <: Cursor
-        push!(block, create_op("llvm.store", loc(kc.ctx); operands = IR.Value[value, tile]))
+        push!(block, pointer_store(kc.ctx, value, tile, loc(kc.ctx)))
         return nothing
     end
     mlir_type(kc.ctx, eltype(V)) == mlir_type(kc.ctx, eltype(stored)) || kernel_error(
@@ -638,6 +667,14 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vfma), 
     # spelled out. The two ops fuse again downstream.
     product = push_result!(block, arith.muli(a, b; result, location = loc(kc.ctx)))
     return push_result!(block, arith.addi(product, c; result, location = loc(kc.ctx)))
+end
+
+# The approximations of `@fastmath` (`src/device/fastmath.jl`).
+for (f, op) in ((:unit_tanh, "aievec.tanh"), (:unit_exp2, "aievec.exp2"))
+    @eval emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof($f), ops) = push_result!(
+        block,
+        create_op($op, loc(kc.ctx); operands = IR.Value[lookup!(kc, block, ops[1])], results = IR.Type[mlir_type(kc.ctx, T)]),
+    )
 end
 
 # --- negation, roots ------------------------------------------------------------

@@ -1,0 +1,240 @@
+# Pointers that a loop carries, in place of subscripts that it computes.
+#
+# A load or a store and a step of its address by a constant are one instruction of
+# a core. The core compiler makes one where a loop carries a pointer. From
+# subscripts it computes the address in each iteration instead, with four
+# instructions that each wait for the one before, and such a loop is too long for
+# one iteration to start before the last has ended: `max.(a, 0)` of `BFloat16`
+# takes 12 cycles a vector with subscripts and 2 with pointers.
+#
+# `carry_pointers!` rewrites the loops of a core that way, once its code is
+# complete: every `scf.for` with accesses to vectors whose subscripts are linear in
+# its counter. Accesses to the same address share a pointer. The addresses are the
+# same as before.
+#
+# A loop with two accesses to one buffer that are a constant apart keeps all its
+# subscripts: the copies of a body that `emit_unrolled!` makes, and two columns of
+# one tile. Such a loop has other work while an address is computed, and with
+# pointers an unrolled sum of `BFloat16` lanes took longer.
+
+"""
+    LinearForm(constant, terms)
+
+The integer `constant + sum(factor * value for (value, factor) in terms)` of a
+core, where the values are those that are not computed further here. The terms
+are in the order in which the code has them: the hash of a value is another in
+each session, and with it the order of a `Dict`, but the code made of the terms
+is to be the same, as the cache of designs goes by it.
+"""
+struct LinearForm
+    constant::Int
+    terms::Vector{Pair{IR.Value, Int}}
+end
+LinearForm(constant::Int) = LinearForm(constant, Pair{IR.Value, Int}[])
+
+Base.:*(k::Int, f::LinearForm) =
+    k == 0 ? LinearForm(0) : LinearForm(k * f.constant, [v => k * n for (v, n) in f.terms])
+function Base.:+(f::LinearForm, g::LinearForm)
+    terms = copy(f.terms)
+    for (value, factor) in g.terms
+        i = findfirst(term -> term.first == value, terms)
+        i === nothing ? push!(terms, value => factor) : (terms[i] = value => terms[i].second + factor)
+    end
+    return LinearForm(f.constant + g.constant, filter!(term -> term.second != 0, terms))
+end
+
+# The integer that `value` always is, or `nothing`.
+function constant_index(value::IR.Value)
+    (IR.is_op_res(value) && IR.name(IR.op_owner(value)) == "arith.constant") || return nothing
+    return Int(API.mlirIntegerAttrGetValueInt(IR.getattr(IR.op_owner(value), "value")))
+end
+
+is_defined_in(value::IR.Value, block::IR.Block) =
+    (IR.is_block_arg(value) ? IR.block_owner(value) : IR.block(IR.op_owner(value))) == block
+
+# `value`, which code of `body` uses, in terms of what is not computed in `body`
+# and of the arguments of `body`; `nothing` where it is not linear in these.
+function linear_form(value::IR.Value, body::IR.Block)
+    constant = constant_index(value)
+    constant === nothing || return LinearForm(constant)
+    (IR.is_block_arg(value) || !is_defined_in(value, body)) && return LinearForm(0, [value => 1])
+    op = IR.op_owner(value)
+    IR.name(op) in ("arith.addi", "arith.subi", "arith.muli") || return nothing
+    a, b = linear_form(IR.operand(op, 1), body), linear_form(IR.operand(op, 2), body)
+    (a === nothing || b === nothing) && return nothing
+    IR.name(op) == "arith.addi" && return a + b
+    IR.name(op) == "arith.subi" && return a + (-1) * b
+    isempty(a.terms) && return a.constant * b
+    isempty(b.terms) && return b.constant * a
+    return nothing
+end
+
+# `(r, m)` for a `value` that is known to be `r` plus some multiple of `m`: the
+# counter of a loop from 1 in steps of 16 is `(1, 16)`, a constant `(r, 0)`, and
+# a value of which nothing is known `(0, 1)`.
+function known_residue(value::IR.Value)
+    constant = constant_index(value)
+    constant === nothing || return (constant, 0)
+    if IR.is_block_arg(value)
+        loop = IR.parent_op(IR.block_owner(value))
+        (IR.name(loop) == "scf.for" && IR.block_arg_num(value) == 0) || return (0, 1)
+        (first, m), (step, n) = known_residue(IR.operand(loop, 1)), known_residue(IR.operand(loop, 3))
+        return (first, gcd(m, step, n))
+    end
+    op = IR.op_owner(value)
+    IR.name(op) in ("arith.addi", "arith.subi", "arith.muli") || return (0, 1)
+    (a, m), (b, n) = known_residue(IR.operand(op, 1)), known_residue(IR.operand(op, 2))
+    IR.name(op) == "arith.addi" && return (a + b, gcd(m, n))
+    IR.name(op) == "arith.subi" && return (a - b, gcd(m, n))
+    return (a * b, gcd(a * n, b * m, m * n))
+end
+
+function is_multiple(form::LinearForm, k::Int)
+    rest = form.constant
+    for (value, factor) in form.terms
+        r, m = known_residue(value)
+        rest += factor * r
+        (factor * m) % k == 0 || return false
+    end
+    return rest % k == 0
+end
+
+"""
+    LaneAccess
+
+A `vector.load` or `vector.store`, `op`, at `offset` bytes from the start of the
+buffer `base`.
+"""
+struct LaneAccess
+    op::IR.Operation
+    base::IR.Value
+    offset::LinearForm
+end
+
+# The access that `op` of `body` is, if its address is linear and known to be a
+# multiple of `lane_alignment`. The core compiler takes an access at any other address
+# apart, by its subscripts, and a load or a store through a pointer states the alignment.
+function lane_access(core::CoreContext, op::IR.Operation, body::IR.Block)
+    first_index = IR.name(op) == "vector.load" ? 2 : IR.name(op) == "vector.store" ? 3 : return nothing
+    type = IR.type(first_index == 2 ? IR.result(op, 1) : IR.operand(op, 1))
+    bytes = element_bytes(type)
+    (ndims(type) == 1 && bytes !== nothing) || return nothing
+
+    tile = IR.operand(op, first_index - 1)
+    # A view that a branch gave starts where only its type says (see `view_base`).
+    haskey(core.views, tile) || !is_strided(tile) || return nothing
+    base, start = get(core.views, tile, (tile, 0))
+    is_defined_in(base, body) && return nothing
+    offset = start isa Int ? LinearForm(start) : linear_form(start, body)
+    offset === nothing && return nothing
+    stride = 1
+    for d in ndims(IR.type(tile)):-1:1
+        subscript = linear_form(IR.operand(op, first_index + d - 1), body)
+        subscript === nothing && return nothing
+        offset += stride * subscript
+        stride *= size(IR.type(tile), d)
+    end
+    offset = bytes * offset
+    is_multiple(offset, lane_alignment(type)) || return nothing
+    return LaneAccess(op, base, offset)
+end
+
+# The most pointers that a loop is given: a core has eight registers for them.
+const CARRIED_POINTERS = 6
+
+function carry_pointers!(ctx::IR.Context, core::CoreContext, body::IR.Block)
+    # The loops in a loop come before it.
+    for op in nested_operations!(IR.Operation[], body)
+        IR.name(op) == "scf.for" && carry_pointers!(ctx, core, op)
+    end
+    return nothing
+end
+
+function carry_pointers!(ctx::IR.Context, core::CoreContext, loop::IR.Operation)
+    body = IR.first_block(IR.region(loop, 1))
+    counter, step = IR.argument(body, 1), constant_index(IR.operand(loop, 3))
+    step === nothing && return nothing
+    # The accesses by what they share: the buffer and all of the offset but its constant.
+    groups = Dict{Tuple{IR.Value, Dict{IR.Value, Int}}, Vector{LaneAccess}}()
+    order = keytype(groups)[]
+    for op in body
+        access = lane_access(core, op, body)
+        access === nothing && continue
+        terms = Dict(access.offset.terms)
+        # An offset from another value that the loop carries is not known before it.
+        haskey(terms, counter) || continue
+        any(v -> v != counter && is_defined_in(v, body), keys(terms)) && continue
+        key = (access.base, terms)
+        haskey(groups, key) || push!(order, key)
+        push!(get!(Vector{LaneAccess}, groups, key), access)
+    end
+    1 <= length(order) <= CARRIED_POINTERS || return nothing
+    all(allequal(access.offset.constant for access in group) for group in values(groups)) || return nothing
+
+    starts, nexts = IR.Value[], IR.Value[]
+    yield = IR.terminator(body)
+    for key in order
+        base, terms = key
+        push!(starts, start_pointer!(ctx, loop, base, first(groups[key]).offset, counter))
+        pointer = IR.push_argument!(body, pointer_type(ctx); location = IR.location(loop))
+        for access in groups[key]
+            through_pointer!(ctx, access.op, pointer)
+        end
+        push!(nexts, moved_pointer!(ctx, yield, pointer, step * terms[counter]))
+    end
+
+    IR.insert_before!(body, yield, scf.yield([IR.operands(yield); nexts]; location = IR.location(yield)))
+    IR.rmfromparent!(yield)
+    API.mlirBlockDetach(body)
+    lower, upper, by, inits... = IR.operands(loop)
+    carrying = scf.for_(
+        lower, upper, by, IR.Value[inits; starts];
+        region = region(body), results = IR.Type[IR.type(v) for v in [inits; starts]], location = IR.location(loop),
+    )
+    IR.insert_before!(IR.block(loop), loop, carrying)
+    for i in eachindex(inits)
+        API.mlirValueReplaceAllUsesOfWith(IR.result(loop, i), IR.result(carrying, i))
+    end
+    IR.rmfromparent!(loop)
+    return nothing
+end
+
+# The pointer to `offset` bytes after the start of `base`, before `loop`, where the
+# `counter` of the loop is its lower bound. The bytes are added to the pointer and not to
+# the address as a number, whose sums the core compiler cannot always make a pointer of.
+function start_pointer!(ctx::IR.Context, loop::IR.Operation, base::IR.Value, offset::LinearForm, counter::IR.Value)
+    at, index = IR.location(loop), IR.IndexType(; context = ctx)
+    i64(value) = before!(loop, arith.index_cast(value; out = parse(IR.Type, "i64"; context = ctx), location = at))
+    address = before!(loop, memref.extract_aligned_pointer_as_index(base; aligned_pointer = index, location = at))
+    pointer = before!(loop, create_op("llvm.inttoptr", at; operands = IR.Value[i64(address)], results = IR.Type[pointer_type(ctx)]))
+    bytes = offset.constant
+    for (value, factor) in offset.terms
+        value = value == counter ? IR.operand(loop, 1) : value
+        known = constant_index(value)
+        if known !== nothing
+            bytes += factor * known
+            continue
+        end
+        by = before!(loop, arith.constant(; value = IR.Attribute(factor, index), location = at))
+        term = i64(before!(loop, arith.muli(value, by; result = index, location = at)))
+        pointer = before!(loop, pointer_step_op(ctx, IR.Value[pointer, term], STEP_OPERAND, "i8"))
+    end
+    return moved_pointer!(ctx, loop, pointer, bytes)
+end
+
+# The pointer `bytes` after `pointer`, before `op`.
+moved_pointer!(ctx::IR.Context, op::IR.Operation, pointer::IR.Value, bytes::Int) =
+    bytes == 0 ? pointer : before!(op, pointer_step_op(ctx, IR.Value[pointer], Int32(bytes), "i8"))
+
+# The access `op` made through `pointer` instead.
+function through_pointer!(ctx::IR.Context, op::IR.Operation, pointer::IR.Value)
+    at = IR.location(op)
+    if IR.name(op) == "vector.load"
+        loaded = before!(op, pointer_load(ctx, pointer, IR.type(IR.result(op, 1)), at))
+        API.mlirValueReplaceAllUsesOfWith(IR.result(op, 1), loaded)
+    else
+        IR.insert_before!(IR.block(op), op, pointer_store(ctx, IR.operand(op, 1), pointer, at))
+    end
+    IR.rmfromparent!(op)
+    return nothing
+end

@@ -125,6 +125,9 @@ NNlib.relu(x::Vec) = max(x, zero(x))
 NNlib.sigmoid(x::Vec) = IRON.logistic(x)
 NNlib.sigmoid_fast(x::Vec) = IRON.logistic(x)
 NNlib.tanh_fast(x::Vec) = IRON.fast_tanh(x)
+# Of `BFloat16` lanes these round once, not after each of their operations.
+NNlib.swish(x::IRON.ShortLanes) = IRON.swish(x)
+NNlib.gelu_tanh(x::IRON.ShortLanes) = IRON.gelu_tanh(x)
 NNlib.relu6(x::Vec) = min(max(x, zero(x)), typeof(x)(6))
 
 # NNlib's `softplus` branches on the sign of a number. Of lanes it is the same
@@ -144,7 +147,7 @@ function NNlib.mish(x::Vec{N, Float32}) where {N}
     n = w * (w + 2.0f0)
     return low * (n * inv(n + 2.0f0))
 end
-NNlib.mish(x::Vec{16, BFloat16}) = Vec{16, BFloat16}(NNlib.mish(Vec{16, Float32}(x)))
+NNlib.mish(x::Vec{N, BFloat16}) where {N} = IRON.as_float32(NNlib.mish, x)
 
 # For single numbers NNlib has code of its own that rounds, takes exponentials
 # in software and so on, most of which a core cannot run. In a kernel these

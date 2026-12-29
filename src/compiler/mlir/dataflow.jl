@@ -740,6 +740,7 @@ function emit_core_body!(ctx::IR.Context, core::CoreContext, @nospecialize(w::Wo
     )
     push!(body, end_op(ctx))
     keep_low_bits!(ctx, body)
+    carry_pointers!(ctx, core, body)
 
     return region(body)
 end
@@ -1031,5 +1032,15 @@ function generate_mlir(p::Program; canonicalize::Bool = true, unroll::Bool = tru
     )
     canonicalize && canonicalize!(mod, ctx)
 
-    return expand_text(replace(string(IR.Operation(mod)), "\"$EXTERNAL_CALL\"" => "\"func.call\""))
+    # The MLIR of this process and the newer one of `aiecc` write the alignment of an
+    # `llvm.load` or `llvm.store` in two ways. Both read the generic form of the operation.
+    return expand_text(
+        replace(
+            string(IR.Operation(mod)), "\"$EXTERNAL_CALL\"" => "\"func.call\"",
+            r"llvm\.load (%\S+) \{(alignment = \d+ : i64)\} : (\S+) -> (.*)" =>
+                s"\"llvm.load\"(\1) <{\2, ordering = 0 : i64}> : (\3) -> \4",
+            r"llvm\.store (%\S+), (%\S+) \{(alignment = \d+ : i64)\} : (.*)" =>
+                s"\"llvm.store\"(\1, \2) <{\3, ordering = 0 : i64}> : (\4) -> ()",
+        )
+    )
 end

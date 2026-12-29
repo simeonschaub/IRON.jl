@@ -110,6 +110,56 @@ function moves_parts!(a::Tile{Int32, Tuple{64}}, b::Tile{Int32, Tuple{16}}, o::T
     return nothing
 end
 
+# Loops over vectors whose addresses are those of stepped pointers: nested and stepped loops, a
+# place that the core reads from `b`, a start in the tile, accesses in an `if`, and a triangle.
+function walks_tiles!(a::Tile{Int32, Tuple{64, 4}}, b::Tile{Int32, Tuple{64, 4}}, o::Tile{Int32, Tuple{64, 8}})
+    V = Vec{16, Int32}
+    n = Int(@inbounds b[1, 1])
+    for j in 1:4, i in 1:16:64
+        vstore!(vload(V, a, i, j) + vload(V, b, i, j), o, i, j)
+    end
+    for i in 1:32:64
+        vstore!(vload(V, a, i, 1) - vload(V, a, i, n), o, i, 5)
+    end
+    for i in 1:32:64
+        vstore!(vload(V, a, i, 1), o, i + 16, 5)
+    end
+    for i in 0:3
+        x = vload(V, a, 16i + 1, 2)
+        i == 2 && (x += vload(V, b, 16i + 1, 2))
+        vstore!(x, o, 16i + 1, 6)
+    end
+    for j in 7:8, i in 1:16:64
+        vstore!(zero(V), o, i, j)
+    end
+    for j in 7:8, i in 1:16:(16 * (j - 6))
+        vstore!(vload(V, a, i, j - 4), o, i, j)
+    end
+    # As often as the core reads from `b`: twice, and not at all.
+    for k in 0:(n - 2)
+        vstore!(vload(V, a, 16k + 1, 2), o, 16k + 33, 7)
+    end
+    for k in 0:(n - 4)
+        vstore!(vload(V, a, 16k + 1, 2), o, 16k + 1, 1)
+    end
+    return nothing
+end
+function walked_tiles(a, b)
+    o = zeros(Int32, 64, 8)
+    o[:, 1:4] = a + b
+    n = b[1, 1]
+    for i in (1, 33)
+        o[i:(i + 15), 5] = a[i:(i + 15), 1] - a[i:(i + 15), n]
+        o[(i + 16):(i + 31), 5] = a[i:(i + 15), 1]
+    end
+    o[:, 6] = a[:, 2]
+    o[33:48, 6] += b[33:48, 2]
+    o[1:16, 7] = a[1:16, 3]
+    o[1:32, 8] = a[1:32, 4]
+    o[33:64, 7] = a[1:32, 2]
+    return o
+end
+
 # A fused function that shifts its `Int32` lanes right.
 halved(v) = v >> 1
 
@@ -598,6 +648,61 @@ if npu_present()
             @test each(got[5], NNlib.swish.(wide[2]); atol = 5.0e-6)
         end
 
+        @testset "functions of BFloat16 lanes, of every number" begin
+            # Within a unit in the last place, for the `x` between `low` and `high` with a
+            # normal result.
+            function places(got, f, x, low, high)
+                worst = 0.0
+                for (g, v) in zip(got, x)
+                    want = f(big(v))
+                    (low <= v <= high && floatmin(Float32) <= abs(want) <= floatmax(BFloat16)) || continue
+                    worst = max(worst, Float64(abs(g - want) / exp2(exponent(want) - 7)))
+                end
+                return worst
+            end
+            normal = filter(v -> isfinite(v) && !issubnormal(v), reinterpret(BFloat16, UInt16.(0:65535)))
+            logistic(x) = 1 / (1 + exp(-x))
+            gelu(x) = x * logistic(sqrt(8 / big(pi)) * (x + big"0.044715" * x^3))
+            fs = (
+                (exp, exp, -87, 88), (exp2, exp2, -126, 127), (log, x -> x > 0 ? log(x) : x * 0, 0, Inf), (tanh, tanh, -Inf, Inf),
+                (IRON.logistic, logistic, -87, Inf), (NNlib.swish, x -> x * logistic(x), -87, Inf), (NNlib.gelu_tanh, gelu, -10, Inf),
+            )
+            # 1024 numbers a launch: all that are up to 128 in magnitude and more than 2^-10.
+            x = filter(v -> 2.0f0^-10 < abs(v) <= 128, normal)
+            append!(x, filter(v -> !(2.0f0^-10 < abs(v) <= 128), normal)[1:97:end])
+            append!(x, zeros(BFloat16, mod(-length(x), 1024)))
+            for N in (16, 32), (f, exact, low, high) in fs
+                got = reduce(vcat, only(on_lanes(((x, y) -> f(x),), N, part, part)) for part in map(collect, Iterators.partition(x, 1024)))
+                @test places(got, exact, x, low, high) < 1
+            end
+            # The approximations of `@fastmath`, in relative terms: a unit in the last place is
+            # between 2^-8 and 2^-7 of the value.
+            for N in (16, 32), (f, exact, limit, error) in (
+                        (x -> @fastmath(tanh(x)), tanh, Inf, 0.082), (x -> @fastmath(exp2(x)), exp2, 126, 0.062),
+                        (x -> @fastmath(exp(x)), exp, 10, 0.086), (x -> @fastmath(exp(x)), exp, 86, 0.36),
+                    )
+                got = reduce(vcat, only(on_lanes(((x, y) -> f(x),), N, part, part)) for part in map(collect, Iterators.partition(x, 1024)))
+                @test all(abs(g / exact(big(v)) - 1) < error for (g, v) in zip(got, x) if 0 < abs(v) <= limit)
+            end
+            x = BFloat16[0, -0.0, Inf, -Inf, NaN, 1.0f-39, -1.0f-39, -1, 1, 200, -200, 2, 2, 2, 2, 2]
+            fs = ((x, y) -> log(x), (x, y) -> tanh(x), (x, y) -> IRON.logistic(x), (x, y) -> exp(x))
+            got = on_lanes(fs, 16, x, x; stack_size = 12288)
+            @test isequal(got[1][[1:5; 8:9]], BFloat16[-Inf, -Inf, Inf, NaN, NaN, NaN, 0])
+            @test got[2][[1:4; 10:11]] == [0, 0, 1, -1, 1, -1]
+            @test got[3][[1:3; 10]] == [0.5, 0.5, 1, 1] && 0 < got[3][4] < 1.0e-36
+            @test got[4][1:2] == [1, 1] && 0 < got[4][4] < 1.0e-36 && isfinite(got[4][3])
+            # A NaN gives a NaN, and an infinity the limit or the value at the end of the range.
+            x = repeat(BFloat16[NaN, -NaN, Inf, -Inf], 8)
+            for N in (16, 32), (f, above, below) in (
+                        (exp, >(1.6f38), <(1.0f-36)), (exp2, >(1.6f38), <(1.0f-36)), (log, ==(Inf), isnan), (tanh, ==(1), ==(-1)),
+                        (IRON.logistic, ==(1), <(1.0f-36)), (NNlib.swish, ==(Inf), v -> -1.0f-35 < v < 0),
+                        (NNlib.gelu_tanh, ==(Inf), v -> -1.0f-36 < v < 0), (sqrt, ==(Inf), isnan),
+                    )
+                got = reshape(only(on_lanes(((x, y) -> f(x),), N, x, x)), 4, :)
+                @test all(isnan, got[1:2, :]) && all(above, got[3, :]) && all(below, got[4, :])
+            end
+        end
+
         @testset "errors of Float32 lanes over the range of the guide's table" begin
             # Relative to the value in `BigFloat`, over 60 decades for the roots,
             # 28 for the factors of a product, and the exponents of normal results.
@@ -849,6 +954,12 @@ if npu_present()
             @test c == [zeros(Int32, 32); a[17:32]; a[49:64]]
         end
 
+        @testset "loops that carry pointers" begin
+            a, b = reshape(Int32.(1:256), 64, 4), reshape(Int32.(1000 .+ 3 .* (1:256)), 64, 4)
+            b[1, 1] = 3
+            @test run_on_npu(walks_tiles!, a, b, Tile{Int32, Tuple{64, 8}}) == walked_tiles(a, b)
+        end
+
         @testset "narrowing saturates and rounds halves upwards" begin
             a = Int32[-1000, -514, -513, -512, -6, -2, -1, 0, 1, 2, 5, 6, 506, 509, 510, 1000]
             a = repeat(a, 4)
@@ -912,7 +1023,8 @@ if npu_present()
             @test root[normal] == host(sqrt, normal)
             @test logarithm[1:3] == BFloat16[-Inf, -Inf, Inf] && all(isnan, logarithm[[4, 5, 11, 13]])
             @test logarithm[normal] == host(log, normal)
-            @test bits(tangent[[1:4; 6:16]]) == bits(host(tanh, [1:4; 6:16]))
+            # Up to `floatmin` the hyperbolic tangent is a zero, of either sign.
+            @test tangent[[3; 4; 10:16]] == host(tanh, [3; 4; 10:16]) && all(iszero, tangent[[1; 2; 6:9]])
             @test angle[[3; 4; 9:16]] == host(atan, [3; 4; 9:16]) && all(iszero, angle[[1, 2]])
             @test shifted[3] == Inf && shifted[13] == -Inf && isnan(shifted[4]) && all(iszero, shifted[[1, 2]])
         end
