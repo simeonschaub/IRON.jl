@@ -1951,6 +1951,37 @@ if npu_present()
             @test Array(quiet(() -> conv(NPUArray(odd), NPUArray(kernels)))) == conv(exact(odd), exact(kernels))
             few = odd[:, :, :, 1:3]
             @test Array(quiet(() -> conv(NPUArray(few), NPUArray(kernels)))) == conv(exact(few), exact(kernels))
+        end
+
+        @testset "convolutions of odd sizes" begin
+            # Who adds zeros to an image and cuts a result, the core, a memory tile or the host, depends on
+            # which sizes are even, on the pooling and on the number of images.
+            layer(x, w, b, ::Val{1}) = @fuse BFloat16.(relu.(conv(x, w) .+ b))
+            layer(x, w, b, ::Val{2}) = @fuse BFloat16.(maxpool(relu.(conv(x, w) .+ b), (2, 2)))
+            layer(x, w, b, ::Val{3}) = @fuse BFloat16.(maxpool(relu.(conv(x, w) .+ b), (3, 3)))
+            for (image, kernel, C, p, N) in (
+                    ((13, 13, 1), (4, 4), 6, 2, 64), ((14, 14, 1), (4, 4), 6, 2, 64), ((7, 10, 3), (3, 3), 20, 3, 31), ((9, 11, 3), (3, 3), 5, 1, 33),
+                    ((13, 13, 2), (3, 3), 8, 2, 64), ((5, 5, 1), (5, 5), 3, 1, 64), ((5, 5, 1), (5, 5), 3, 1, 1000), ((1, 1, 64), (1, 1), 10, 1, 1000),
+                )
+                x, w, b = ints(image..., N), ints(kernel..., image[3], C), ints(1, 1, C)
+                y = quiet(() -> layer(NPUArray(x), NPUArray(w), NPUArray(b), Val(p)))
+                @test Array(y) == BFloat16.(layer(exact(x), exact(w), exact(b), Val(p)))
+            end
+            # Kernels that are flipped already, with numbers as arguments: whole images and parts of the channels.
+            turned(x, w, s) = @fuse BFloat16.(relu.(conv(x, w; flipped = true) .+ s))
+            for (image, kernel, C) in (((8, 7, 2), (3, 2), 20), ((12, 12, 32), (3, 3), 32))
+                x, w, s = ints(image..., 32), ints(kernel..., image[3], C), BFloat16(3)
+                @test Array(quiet(() -> turned(NPUArray(x), NPUArray(w), s))) == BFloat16.(turned(exact(x), exact(w), 3.0f0))
+            end
+            # Two convolutions with an odd number of elements between them, and others.
+            pair(x, w1, b1, w2, b2) = @fuse begin
+                h = BFloat16.(relu.(conv(x, w1) .+ b1))
+                BFloat16.(conv(h, w2) .+ b2)
+            end
+            for (image, C1, C2, N) in (((9, 11, 3), 5, 7, 33), ((10, 12, 3), 5, 7, 32), ((15, 15, 1), 6, 4, 64))
+                given = (ints(image..., N), ints(3, 3, image[3], C1), ints(1, 1, C1), ints(3, 3, C1, C2), ints(1, 1, C2))
+                @test Array(quiet(() -> pair(map(NPUArray, given)...))) == BFloat16.(pair(map(exact, given)...))
+            end
             IRON.empty_plans!()
             @test isempty(PLANS)
         end
@@ -3102,7 +3133,7 @@ if npu_present()
             for N in (3, 64)
                 host, new, launches = both(lenet, noise(28, 28, 1, N), noise(5, 5, 1, 6), noise(1, 1, 6), noise(5, 5, 6, 16), noise(1, 1, 16))
                 @test like_host(host, new)
-                @test length(only(launches)) == 2 && all(in((IRON.fused_conv_rows!, IRON.fused_conv_channels!)), only(launches))
+                @test length(only(launches)) == 2 && all(==(IRON.fused_conv_tiles!), only(launches))
             end
             # The cores of one design hold an image of both convolutions, whose tiles share memory.
             given = map(NPUArray, (noise(28, 28, 1, 1000), noise(5, 5, 1, 6), noise(1, 1, 6), noise(5, 5, 6, 16), noise(1, 1, 16)))

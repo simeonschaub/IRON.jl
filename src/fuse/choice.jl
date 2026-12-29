@@ -594,23 +594,19 @@ function sum_call(planning, summed, (tm, tn, forms))
     return FusedStage(kernel, (cld(N, tn),), copy(summed.roles), summed.sizes)
 end
 
+# Whether convolutions are products of tiles, and not `nt.conv!`.
+const CONV_IN_TILES = Ref(true)
+
 # The stage `info` that is a convolution as a call of a tile kernel: see
 # `fused_stages`. Of the forms of `conv_forms` whose call passes, the one that takes the
 # least by the estimate.
-const CONV_IN_TILES = Ref(true)
 function fused_convolution(planning, info::StageInfo, types, limit::Int; alone::Bool = true)
     if CONV_IN_TILES[]
         seconds(form) = conv_time(planning, info, form; alone)
         forms = conv_forms(info, limit)
         calls = picked_calls(planning, one_call_choices(form -> conv_call(planning, info, form, types; alone), forms; seconds))
         calls === nothing || return calls
-        return @refused planning begin
-            (W, H, Cin, _), (KW, KH, _, C) = info.size
-            "a core holds whole images of some of their channels, two of them on their way in, with two times the \
-            weights for these, a result on its way out and the parts of the images that its kernel multiplies. \
-            For images of $W x $H x $Cin and weights of $KW x $KH x $Cin x $C no such parts fit the $CORE_MEMORY \
-            bytes of a core and tiles of $(limit == typemax(Int) ? "any size" : "$limit bytes") on its streams"
-        end
+        return @refused planning conv_problem(planning, info, sort!(forms; by = seconds, alg = MergeSort), types)
     end
     calls = picked_calls(planning, one_call_choices(G -> convolution_call(planning, info, G), convolution_forms(planning, info, limit)))
     calls === nothing || return calls

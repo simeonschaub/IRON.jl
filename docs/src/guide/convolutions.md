@@ -51,8 +51,10 @@ core does at a time:
   products. The four cores of a column then share the channels of the result, if
   the kernels do not fit one of them.
 
-The batch is dealt to the cores. One compiled design serves batches of every
-size from 32 images on: a new size takes a fraction of a second, not a build.
+The batch is dealt to the cores. A compiled design serves batches of every size:
+a new size takes a fraction of a second, not a build. Only where another of the
+ways above is faster for it is a design built: small images in batches of a few
+and of hundreds, for example.
 
 ## Limits
 

@@ -295,7 +295,7 @@ are the reference. In outline:
   the same templates. A convolution is one kernel, whose weights the host
   packs before the launch ([`PackedWeights`](@ref)).
 - The kernel of a product is its template with the code of the stage's
-  function where the template calls [`stage_column!`](@ref)
+  function where the template calls [`stage_columns`](@ref)
   ([`fused_kernel`](@ref)). Kernels with the same code are one. The numbers of
   a function are `Float32` arguments of the kernel, so a launch runs with any
   of them.
@@ -327,7 +327,7 @@ are the reference. In outline:
 ## The code of a stage's function
 
 The kernel of a stage is a template with the stage's function in it. Where a
-template applies the function it calls [`stage_column!`](@ref), which
+template applies the function it calls [`stage_columns`](@ref), which
 [`splice_stage!`](@ref) replaces by the code of the `Epilogue` before the
 kernel is analyzed. The kernel of a convolution calls a function declared with
 [`@intrinsic`](@ref) instead, with a [`Hole`](@ref) that carries the key of the

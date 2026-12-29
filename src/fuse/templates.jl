@@ -3,7 +3,7 @@
 # programs do.
 #
 # The kernel of a stage is made from a template, a tile kernel written here as
-# a user's kernel is, that calls `stage_column!` where the function
+# a user's kernel is, that calls `stage_columns` where the function
 # of the stage is applied. The code of that function, which `@fuse` recorded as
 # IR, is put there (`splice_stage!`), so a kernel is the code of its template
 # with the function in it, and two stages with the same code are one kernel.
@@ -15,26 +15,26 @@
 # --- the function of a stage in a kernel ---------------------------------------------------
 
 """
-    stage_column!(acc, out, j, offset, arguments...)
+    stage_columns(sums, O, offset, arguments...) -> Tile
 
-Where a template applies the function of its stage: column `j` of the tile
-`out` is the function of column `j` of the tile `acc` of sums, converted to the
-element type of `out`. An argument of the function that is a tile holds an
-element for every row of the result, of which those of this tile start after
-the first `offset`; one that is a `Float32` is a number of the launch.
+Where a template applies the function of its stage: a tile of `O` of the size of the tile
+`sums`, each column of which is the function of that column of `sums`. An argument of the
+function that is a column holds an element for every row of the result, of which those of
+this tile start after the first `offset`; one that is a row holds a number for each column,
+and one that is a `Float32` is a number of the launch.
 
 It is replaced by the code of the function before the kernel is analyzed (see
-`splice_stage!`).
+`splice_stage!`), which may change `sums`: nothing reads them afterwards.
 """
-@intrinsic stage_column!(acc::Tile, out::Tile, j::Int, offset::Int, arguments...)::Nothing
+@intrinsic stage_columns(sums::Tile{S, D}, ::Type{O}, offset::Int, arguments...)::Tile{O, D} where {S, D, O}
 
 """
-    pooled_column!(acc, out, j, offset, arguments...)
+    pooled_columns(sums, O, offset, arguments...) -> Tile
 
 Where the template of a convolution applies the part of the function of its stage before the
-pooling, as [`stage_column!`](@ref) is the part after it.
+pooling, as [`stage_columns`](@ref) is the part after it.
 """
-@intrinsic pooled_column!(acc::Tile, out::Tile, j::Int, offset::Int, arguments...)::Nothing
+@intrinsic pooled_columns(sums::Tile{S, D}, ::Type{O}, offset::Int, arguments...)::Tile{O, D} where {S, D, O}
 
 # The most rows of a tile whose column has the code of a function written out
 # for each of its vectors. A taller one is computed in loops over its vectors,
@@ -45,8 +45,8 @@ pooling, as [`stage_column!`](@ref) is the part after it.
 const UNROLLED_FUNCTION_ROWS = 16
 const UNROLLED_ROWS = 64
 
-# The code of `stage_column!` for the function `f`, an `Epilogue` or `nothing`,
-# where `b` builds: the vectors of 16 rows of the column, one after another.
+# The code of `stage_columns` for column `j` of the result `out` and the function `f`, an
+# `Epilogue` or `nothing`, where `b` builds: its vectors of 16 rows, one after another.
 function stage_column_code!(b::RegionIR.Builder, f, acc, out, j, offset, arguments::Vector{Any})
     ir = b.ir
     S, O = eltype(code_type(ir, acc)), eltype(code_type(ir, out))
@@ -203,23 +203,35 @@ end
     splice_stage!(ir, f)
 
 Put the code of the function `f` of a stage, an [`Epilogue`](@ref) or `nothing`
-for none, where the code `ir` of a template calls [`stage_column!`](@ref).
+for none, where the code `ir` of a template calls [`stage_columns`](@ref).
 """
 function splice_stage!(ir::RegionIR.IR, f)
     before, after = pool_sides(f)
-    splice_stage!((b, code...) -> stage_column_code!(b, before, code...), ir, pooled_column!)
+    splice_stage!((b, code...) -> stage_column_code!(b, before, code...), ir, pooled_columns)
     return splice_stage!((b, code...) -> stage_column_code!(b, after, code...), ir)
 end
-function splice_stage!(code!, ir::RegionIR.IR, intrinsic = stage_column!)
+# With `code!` as what builds the code of a column.
+function splice_stage!(code!, ir::RegionIR.IR, intrinsic = stage_columns)
     calls = RegionIR.Op[]
     RegionIR.walk(op -> called(ir, op) === intrinsic && push!(calls, op), ir)
     for op in calls
-        acc, out, j, offset, arguments... = collect(Any, RegionIR.operands(ir, op, :args))
-        code!(RegionIR.Builder(ir, RegionIR.before(op)), acc, out, j, offset, collect(Any, arguments))
+        sums, _, offset, arguments... = collect(Any, RegionIR.operands(ir, op, :args))
+        T = RegionIR.type(ir, RegionIR.result(ir, op))
+        b = RegionIR.Builder(ir, RegionIR.before(op))
+        out = call!(b, new_tile, T, literal(T))
+        loop!(b, 1:last(size(T))) do inner, j
+            code!(inner, sums, out, j, offset, Any[column_argument!(inner, a, j) for a in arguments])
+            nothing
+        end
+        RegionIR.replace_uses!(ir, RegionIR.result(ir, op) => out)
         RegionIR.erase!(ir, op)
     end
     return ir
 end
+
+# What column `j` takes of the argument `a` of a function: of a row its number, as a `Float32`.
+column_argument!(b::RegionIR.Builder, a, j) = code_type(b.ir, a) <: Tile{<:Any, <:Tuple{1, Any}} ? apply!(b, column_number, a, j) : a
+@inline column_number(a::Tile, j::Int) = Float32(a[1, j])
 
 # --- templates -------------------------------------------------------------------------------
 
@@ -249,7 +261,7 @@ end
 @inline held_rows(W, arguments::Tuple, ::Val{M}) where {M} = holds_rows(W) ? map(a -> rows_tile(a, Val(M)), arguments) : arguments
 
 # The columns of `sums` of the tile `i` of rows, in its memory: the function of
-# a stage may change them in place (`stage_column!`), which `nt.extract` does
+# a stage may change them in place (`stage_columns`), which `nt.extract` does
 # not allow, and nothing reads them afterwards.
 @inline sums_rows(sums::Tile{S}, i::Int, (tm, tn)::NTuple{2, Int}) where {S} =
     tile_view(Tile{S, Tuple{tm, tn}}, sums, (i - 1) * tm * tn)
@@ -297,14 +309,8 @@ end
 
 # The function of the stage of the tile `acc` of sums, as a tile of `O`, or the
 # sums as they are for an `O` of `Nothing` (see `results_type`).
-@inline staged(acc::Tile{S, Tuple{tm, tn}}, ::Type{Nothing}, offset::Int, held::Tuple{}) where {S, tm, tn} = acc
-@inline function staged(acc::Tile{S, Tuple{tm, tn}}, ::Type{O}, offset::Int, held::Tuple) where {S, tm, tn, O}
-    out = Tile{O}(undef, tm, tn)
-    for c in 1:tn
-        stage_column!(acc, out, c, offset, held...)
-    end
-    return out
-end
+@inline staged(acc::Tile, ::Type{Nothing}, offset::Int, held::Tuple{}) = acc
+@inline staged(acc::Tile, ::Type{O}, offset::Int, held::Tuple) where {O} = stage_columns(acc, O, offset, held...)
 
 """
     fused_columns!(y, W, x, tiles, O, arguments...)

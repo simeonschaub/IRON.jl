@@ -115,7 +115,7 @@ Whether the function `f` of one number never gives a smaller one for a larger on
 it can be applied before or after the largest of some numbers are taken: conversions,
 and `relu` with IRON's extension for NNlib.
 """
-keeps_order(@nospecialize(f)) = f isa Type || f === convert_elements
+keeps_order(@nospecialize(f)) = (f isa Type && f <: Real) || f === convert_elements
 
 # The pooling of `f.(x)` as `f` of the pooling of `x`, where the two are the same: there
 # are fewer of the largest than of all. `nothing` where they are not.

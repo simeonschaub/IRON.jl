@@ -213,11 +213,6 @@ end
         IRON.MatMul(host_array(BFloat16, 64, 64), host_array(BFloat16, 64, 64)), Any[],
     )
     @test launches([lenet(64)[1], product, lenet(64)[2]]) == [1:3]
-    # Images that are not whole 32-bit words are convolved two at a time.
-    odd(N) = [op(host_array(BFloat16, 5, 5, 1, N), host_array(BFloat16, 2, 2, 1, 3), host_array(Float32, 4, 4, 3, N))]
-
-    # A column's images: the cores' next objects one after another.
-    share = (first = 12, rounds = 3, spread = true)
 end
 
 @testset "a pooling and the functions around it" begin
@@ -256,7 +251,7 @@ end
     # Images that a core holds whole, with all kernels, are one a grid point.
     for (image, kernel, C, p) in (((28, 28, 1), (5, 5), 6, 2), ((12, 12, 6), (5, 5), 16, 2), ((28, 28, 1), (3, 3), 8, 1), ((20, 20, 1), (3, 3), 5, 3))
         s = stage(image, kernel, C, p)
-        @test template(s) === IRON.fused_conv_rows! && s.grid == (64,)
+        @test template(s) === IRON.fused_conv_tiles! && s.grid == (64,)
     end
     # Several small images are one, of which the last may have some of the ones before it again.
     for (image, kernel, C, p) in (((6, 6, 16), (5, 5), 16, 2), ((8, 8, 2), (3, 3), 4, 1))
@@ -266,12 +261,47 @@ end
     # With more channels they are loaded in parts, and the cores of a column share the result.
     for kernel in ((3, 3), (1, 1))
         s = stage((14, 14, 64), kernel, 64, 1)
-        @test template(s) === IRON.fused_conv_channels! && s.grid == (4, 64)
+        @test template(s) === IRON.fused_conv_tiles! && s.grid == (4, 64)
     end
     # An odd number of weights, and results that are no whole vectors.
     for (image, kernel, C, p) in (((8, 8, 3), (5, 3), 1, 1), ((13, 9, 3), (1, 3), 1, 2), ((2, 2, 1), (2, 2), 1, 1), ((7, 3, 3), (5, 1), 3, 1))
         @test stage(image, kernel, C, p) isa Any
     end
+end
+
+@testset "the forms of a convolution" begin
+    # What a transfer moves of an array: words of two `BFloat16`, of what is in one piece.
+    @test IRON.whole_words(BFloat16, (5, 5, 6, 1), (5, 5, 6, 64)) && !IRON.whole_words(BFloat16, (5, 5, 3, 1), (5, 5, 6, 64))
+    @test !IRON.whole_words(BFloat16, (5, 4, 6, 1), (7, 4, 6, 64)) && IRON.whole_words(Float32, (5, 5, 3, 1), (5, 5, 6, 64))
+    function forms(image, kernel, C, p, f; N = 64, alone = true)
+        x, w, b = host_array(BFloat16, image..., N), host_array(BFloat16, kernel..., image[3], C), host_array(BFloat16, 1, 1, C)
+        y = host_array(BFloat16, (image[1] - kernel[1] + 1) ÷ p, (image[2] - kernel[2] + 1) ÷ p, C, N)
+        s = p == 1 ? statements_of(() -> @fuse y .= BFloat16.(f.(conv(x, w) .+ b))) :
+            statements_of(() -> @fuse y .= BFloat16.(maxpool(f.(conv(x, w) .+ b), (p, p))))
+        read = only(first(IRON.stage_reads(s)))
+        planning = IRON.Planning(; reasons = String[])
+        found = sort!(IRON.conv_forms(read.info, typemax(Int)); by = form -> IRON.conv_time(planning, read.info, form; alone), alg = MergeSort)
+        return found, form -> IRON.conv_call(planning, read.info, form, read.types; alone), planning, read
+    end
+    # A form that is listed compiles, also where a pooling leaves rows and columns of the image that no
+    # result needs, and where the core cuts rows and columns of several channels.
+    for (image, kernel, C, p) in (((14, 14, 1), (4, 4), 6, 2), ((7, 10, 3), (3, 3), 20, 3), ((13, 13, 2), (3, 3), 8, 2), ((9, 11, 3), (3, 3), 5, 1)), alone in (true, false)
+        found, call, planning, read = forms(image, kernel, C, p, relu; alone)
+        compiles(form) = call(form) !== nothing || occursin("has no room", IRON.conv_problem(planning, read.info, [form], read.types))
+        @test compiles(first(found)) && any(form -> call(form) !== nothing, first(found, 3))
+        # Of those that have the core cut or pad, one of each kind.
+        pads(form) = form.tiles.loaded != form.tiles.image
+        cuts(form) = form.tiles.stored != form.tiles.positions .÷ p
+        for kind in unique(form -> (pads(form), cuts(form), form.tiles.blocks > 1, form.tiles.parts > 1), filter(form -> pads(form) || cuts(form), found))
+            @test compiles(kind)
+        end
+    end
+    # Why there is no call: no tiles fit a core, or no kernel compiles.
+    found, _, planning, read = forms((64, 64, 3), (3, 3), 8, 2, relu)
+    @test isempty(found) && occursin("no such parts fit the 65536 bytes", IRON.conv_problem(planning, read.info, found, read.types))
+    found, call, planning, read = forms((8, 8, 1), (3, 3), 4, 1, relu)
+    wrong = IRON.ConvForm(merge(first(found).tiles, (; flipped = nothing)), first(found).grid)
+    @test call(wrong) === nothing && occursin("with its function compiles: IRON: ", IRON.conv_problem(planning, read.info, [wrong], read.types))
 end
 
 @testset "weights as the cores read them" begin
@@ -331,52 +361,68 @@ end
             A .= BFloat16.(conv(B, W2))
         end
     end
-    try
-        @test launch_ranges(back) == [1:2]
-        # Kernels of an odd number of elements that the convolution before computes, alone and many.
-        for (n, count) in ((3, 4), (3, 512), (5, 2))
-            images, x, w = host_array(BFloat16, 8, 8, 2, 64), host_array(BFloat16, n, n, 1, count), host_array(BFloat16, 1, 1, 1, 2)
-            K = host_array(BFloat16, n, n, 2, count)
-            computed = statements_of() do
-                @fuse begin
-                    K .= BFloat16.(conv(x, w))
-                    BFloat16.(conv(images, K))
-                end
-            end
-            @test reduce(vcat, launch_ranges(computed)) == 1:2
-        end
-        # A `reshape` of what an earlier convolution stores is another array,
-        # whose stand-in would be filled before the launch. One to the size it
-        # has is the array itself.
-        D = host_array(BFloat16, 24, 6, 1, 1)
-        alias = statements_of() do
-            @fuse begin
-                B .= BFloat16.(conv(A, W1))
-                D .= BFloat16.(conv(reshape(B, 24, 6, 4, 1), W2))
-            end
-        end
-        @test launch_ranges(alias) == [1:1, 2:2]
-        # Batches that are run as they are read the buffer itself.
-        A64, B64 = host_array(BFloat16, 12, 12, 1, 64), host_array(BFloat16, 12, 12, 4, 64)
-        direct = statements_of() do
-            @fuse begin
-                B64 .= BFloat16.(conv(A64, W1))
-                A64 .= BFloat16.(conv(reshape(B64, 12, 12, 4, 64), W2))
-            end
-        end
-        @test launch_ranges(direct) == [1:2]
-        # The kernels of a convolution may be what an earlier one of the launch computes.
-        X, V = host_array(BFloat16, 3, 3, 1, 4), host_array(BFloat16, 1, 1, 1, 2)
-        K, images, Y = host_array(BFloat16, 3, 3, 2, 4), host_array(BFloat16, 8, 8, 2, 4), host_array(BFloat16, 6, 6, 4, 4)
+    @test launch_ranges(back) == [1:2]
+    # Kernels of an odd number of elements that the convolution before computes, alone and many.
+    for (n, count) in ((3, 4), (3, 512), (5, 2))
+        images, x, w = host_array(BFloat16, 8, 8, 2, 64), host_array(BFloat16, n, n, 1, count), host_array(BFloat16, 1, 1, 1, 2)
+        K = host_array(BFloat16, n, n, 2, count)
         computed = statements_of() do
             @fuse begin
-                K .= BFloat16.(conv(X, V))
-                Y .= BFloat16.(conv(images, K))
+                K .= BFloat16.(conv(x, w))
+                BFloat16.(conv(images, K))
             end
         end
-        @test launch_ranges(computed) == [1:2]
-    finally
+        @test reduce(vcat, launch_ranges(computed)) == 1:2
     end
+    # The result between two convolutions may have an odd number of elements: what its tiles
+    # hold past the end of an image does not matter.
+    for (image, p, N) in (((9, 11, 3), 1, 33), ((9, 11, 3), 1, 32), ((13, 13, 1), 2, 64), ((15, 15, 1), 1, 64))
+        x, w1, w2 = host_array(BFloat16, image..., N), host_array(BFloat16, 3, 3, image[3], 5), host_array(BFloat16, 3, 3, 5, 7)
+        odd = p == 1 ?
+            statements_of() do
+                @fuse begin
+                    h = BFloat16.(relu.(conv(x, w1)))
+                    BFloat16.(conv(h, w2))
+                end
+        end :
+            statements_of() do
+                @fuse begin
+                    h = BFloat16.(maxpool(relu.(conv(x, w1)), (2, 2)))
+                    BFloat16.(conv(h, w2))
+                end
+        end
+        @test reduce(vcat, launch_ranges(odd)) == 1:2
+    end
+    # A `reshape` of what an earlier convolution stores is another array,
+    # whose stand-in would be filled before the launch. One to the size it
+    # has is the array itself.
+    D = host_array(BFloat16, 24, 6, 1, 1)
+    alias = statements_of() do
+        @fuse begin
+            B .= BFloat16.(conv(A, W1))
+            D .= BFloat16.(conv(reshape(B, 24, 6, 4, 1), W2))
+        end
+    end
+    @test launch_ranges(alias) == [1:1, 2:2]
+    # Batches that are run as they are read the buffer itself.
+    A64, B64 = host_array(BFloat16, 12, 12, 1, 64), host_array(BFloat16, 12, 12, 4, 64)
+    direct = statements_of() do
+        @fuse begin
+            B64 .= BFloat16.(conv(A64, W1))
+            A64 .= BFloat16.(conv(reshape(B64, 12, 12, 4, 64), W2))
+        end
+    end
+    @test launch_ranges(direct) == [1:2]
+    # The kernels of a convolution may be what an earlier one of the launch computes.
+    X, V = host_array(BFloat16, 3, 3, 1, 4), host_array(BFloat16, 1, 1, 1, 2)
+    K, images, Y = host_array(BFloat16, 3, 3, 2, 4), host_array(BFloat16, 8, 8, 2, 4), host_array(BFloat16, 6, 6, 4, 4)
+    computed = statements_of() do
+        @fuse begin
+            K .= BFloat16.(conv(X, V))
+            Y .= BFloat16.(conv(images, K))
+        end
+    end
+    @test launch_ranges(computed) == [1:2]
     W44 = host_array(BFloat16, 1, 1, 4, 4)
     @test_throws "or a `reshape` of one" copyto!(reshape(B, 12, 12, 4, 1), Broadcast.instantiate(Broadcast.broadcasted(BFloat16, lazy_call(conv, B, W44))))
 end
@@ -391,10 +437,7 @@ end
             Y .= BFloat16.(conv(H, W2))
         end
     end
-    try
-        @test launch_ranges(pair) == [1:2]
-    finally
-    end
+    @test launch_ranges(pair) == [1:2]
     # A convolution whose images do not fit a core in parts of their channels is an error.
     let x = host_array(BFloat16, 128, 128, 1, 2), w = host_array(BFloat16, 3, 3, 1, 4), y = host_array(BFloat16, 126, 126, 4, 2)
         @test_throws "For images of 128 x 128 x 1 and weights of 3 x 3 x 1 x 4 no such parts fit the 65536 bytes of a core" IRON.launches_of(

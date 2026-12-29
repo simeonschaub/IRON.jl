@@ -159,7 +159,7 @@ StageInfo(producer, fused, operands, out, size, arrays, arguments, buffers, argu
     StageRead
 
 A stage of a run as the choice of its tile kernels reads it (see
-[`stage_reads`](@ref)): its `info` ([`StageInfo`](@ref)), and of a product the
+[`stage_reads`](@ref)): its `info` ([`StageInfo`](@ref)), and the
 `types` of its arrays and of the arguments of its function, an `Arr` or the
 type of a number each: `a`, `b`, `dest`, and the vectors `arguments` and
 `more`. [`fused_stages`](@ref) and [`fused_launch`](@ref) try many tiles for
@@ -167,7 +167,7 @@ the stages of a launch from these.
 """
 struct StageRead
     info::StageInfo
-    types::Union{Nothing, @NamedTuple{a::Any, b::Any, dest::Any, arguments::Vector{Any}, more::Vector{Any}}}
+    types::@NamedTuple{a::Any, b::Any, dest::Any, arguments::Vector{Any}, more::Vector{Any}}
 end
 
 # The function `f` of a stage as the `Epilogue` of all stages with that
@@ -225,7 +225,7 @@ function stage_reads(statements::Vector{Statement}, run = run_slots(statements))
         info = StageInfo(
             conv ? :conv : :matmul, fused, (array_eltype(types[placed[1]]), array_eltype(types[placed[2]])), array_eltype(types[placed[3]]),
             summed ? shape[1:3] : shape, placed, arguments, placed, arguments,
-            slot.more, summed ? collect(Int, shape[4:end]) : Int[], slot.more, conv ? false : is_turned(p),
+            slot.more, summed ? collect(Int, shape[4:end]) : Int[], slot.more, is_turned(p),
         )
         outer = (;
             a = types[placed[1]], b = types[placed[2]], dest = types[placed[3]],
