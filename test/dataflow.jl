@@ -564,8 +564,9 @@ end
     @test_throws "must return nothing" generate_mlir(program(rt))
 end
 
-# A copy of `K` columns of 16 rows, `times` times over, through a memory tile that keeps up
-# to `bytes` bytes and sends the columns in strips of 8 rows.
+# Copies of `K` columns of 16 rows for each of `times`, that many times over, through a memory
+# tile that keeps up to `bytes` bytes and sends the columns in strips of 8 rows. With `wait`
+# the sequence waits for the copies of each before it goes on.
 const KEPT_OBJECT = Tile{Int8, Tuple{16, 32}}
 in_strips(x) = PermutedDimsArray(reshape(x, 8, 2, 32), (1, 3, 2))
 function pass_on!(y, x)
@@ -574,14 +575,20 @@ function pass_on!(y, x)
     end
     return nothing
 end
-function kept_program(K, times; bytes = 65536)
+function kept_program(K, times...; bytes = 65536, wait = false)
     rt = Runtime()
     a_in, a, c = ObjectFifo{KEPT_OBJECT}("a_in"), ObjectFifo{KEPT_OBJECT}("a"; to_stream = in_strips), ObjectFifo{KEPT_OBJECT}("c")
     start!(rt, Worker(pass_on!, [producer(c), consumer(a)]))
     link!(rt, a_in => a; kept = bytes, col = 0)
-    fill!(rt, producer(a_in), 1; repeat = times, wait = true)
-    drain!(rt, consumer(c), 2; repeat = times)
-    return Program(npu2, rt, [Tile{Int8, Tuple{16, K}}, Tile{Int8, Tuple{16, K}}])
+    for (i, n) in enumerate(times)
+        fill!(x -> view(x, :, (i - 1) * K .+ (1:K)), rt, producer(a_in), 1; repeat = n)
+        if wait
+            before = sum(times[1:(i - 1)]; init = 0)
+            await!(rt, drain!(y -> view(y, :, (before * K + 1):((before + n) * K)), rt, consumer(c), 2))
+        end
+    end
+    wait || drain!(rt, consumer(c), 2)
+    return Program(npu2, rt, [Tile{Int8, Tuple{16, K * length(times)}}, Tile{Int8, Tuple{16, K * sum(times)}}])
 end
 
 # The sum of two such streams, whose links are on one memory tile.
@@ -610,16 +617,16 @@ end
     @test occursin("aie.route from @a_in_send to [@a_core1_dma]", mlir) && !occursin("iron.text", mlir)
     @test !occursin("aie.objectfifo.link", mlir)
 
-    # How often each task of the sequence runs, those that run once left out, the host's among them.
+    # How often each task of the sequence runs, those that run once left out, the host's last.
     repeats(p) = [parse(Int, m[1]) + 1 for m in eachmatch(r"repeat_count = (\d+) : i32", IRON.generate_sequence(p))]
     # Half of the buffer: four times, and a last time that frees it. The host sends it once.
-    @test repeats(kept_program(1024, 5)) == [4, 5]
+    @test repeats(kept_program(1024, 5)) == [4]
     # As often as the lock counts for two pieces, and once more, which the host sends again.
-    @test repeats(kept_program(1024, 32)) == [31, 32] && repeats(kept_program(1024, 33)) == [31, 2, 33]
+    @test repeats(kept_program(1024, 32)) == [31] && repeats(kept_program(1024, 33)) == [31, 2]
     # As often as the queue of the channel allows, and once more, which the host sends every time.
-    @test repeats(kept_program(1024, 64)) == [31, 31, 2, 64] && repeats(kept_program(1024, 65)) == [20, 20, 65, 65]
+    @test repeats(kept_program(1024, 64)) == [31, 31, 2] && repeats(kept_program(1024, 65)) == [20, 20, 65]
     # More than the buffer goes through it, and is sent again by the host.
-    @test repeats(kept_program(8192, 3)) == [6, 6, 3, 3]
+    @test repeats(kept_program(8192, 3)) == [6, 6, 3]
 
     # Two links on one memory tile, each on the channels that the placed design has for its buffer.
     placed = join(
@@ -650,6 +657,7 @@ end
     program = IRON.KeptProgram(link)
     transfers = [(512, 1); repeat([(512, 1), (1024 * 16, 4)], 3)]
     started = map(eachindex(transfers)) do i
+        IRON.note_result!(program)
         text = join(IRON.kept_transfer!(program, transfers[i]..., transfers[(i + 1):end]), '\n')
         count("dma_start_task", text)
     end
@@ -663,27 +671,23 @@ end
     @test IRON.ring_chunk(link, 2 * 55 * object) == IRON.ring_chunk(link, 383 * object) == 55 * object
 
     # What the hardware does not take is an error.
-    @test_throws "memory tile's, and a channel takes 5 at once" IRON.generate_sequence(kept_program(24576, 256))
+    full_queue = "starts more than 5 transfers of the memory tile of \"a_in\""
+    @test_throws full_queue IRON.generate_sequence(kept_program(24576, 256))
+    # Two tasks each: three are too many at once, and not with a result between them.
+    @test IRON.generate_sequence(kept_program(1024, 5, 5)) isa String
+    @test_throws full_queue IRON.generate_sequence(kept_program(1024, 5, 5, 5))
+    @test IRON.generate_sequence(kept_program(1024, 5, 5, 5, 5; wait = true)) isa String
+    # A result does not end a task that also sends the next pieces.
+    program.queued, program.chained = 5, 2
+    IRON.note_result!(program)
+    @test program.queued == 1
     program = IRON.KeptProgram(link)
     IRON.count_full!(program, IRON.KEPT_REPEATS)
     @test_throws "would send two pieces 32 and 33 times, and its lock counts to 63" IRON.count_full!(program, IRON.KEPT_REPEATS + 1)
-    # Transfers of `n` numbers of repeats have as many descriptors each way, of which there are 24.
-    function several(n)
-        p = kept_program(1024, 5)
-        first_fill, rest = p.runtime.sequence[1], p.runtime.sequence[2:end]
-        fills = [IRON.Transfer(first_fill.endpoint, first_fill.parts, i, true) for i in 5:(4 + n)]
-        append!(empty!(p.runtime.sequence), fills, rest)
-        return p
-    end
-    fits = findlast(1:20) do n
-        try
-            IRON.generate_sequence(several(n)) isa String
-        catch err
-            occursin("buffer descriptors, and a channel has 24", err.msg) || rethrow()
-            false
-        end
-    end
-    @test fits !== nothing && 5 < fits < 20
+    # Every number of repeats has buffer descriptors of its own, of which there are 24.
+    several(n) = IRON.generate_sequence(kept_program(1024, (5:(4 + n))...; wait = true))
+    @test several(7) isa String
+    @test_throws "buffer descriptors, and a channel has 24" several(30)
     @test_throws "less than two objects" kept_program(1024, 5; bytes = 1000)
     wide = ObjectFifo{Tile{Int8, Tuple{8, 8192}}}("wide"; to_stream = x -> PermutedDimsArray(reshape(x, 4, 2, 8192), (1, 3, 2)))
     @test_throws "cannot send strips of 8192 columns" link!(Runtime(), ObjectFifo{Tile{Int8, Tuple{8, 8192}}}("in") => wide; kept = 2^18)

@@ -295,11 +295,11 @@ a half. `output` sends its objects as they are or in strips of rows (`to_stream`
 
 A memory tile takes only so many transfers from a sequence:
 
-  - A channel queues four besides the one that it runs, and more hang the launch.
-    A `fill!` is one of them, two if it is sent again, and up to four for more than 32
-    times or if it does not fit. What is sent once goes with the `fill!` before
-    it. So wait for results before starting more. One `fill!` that is too much by
-    itself is an error.
+  - A channel queues four besides the one that it runs. A `fill!` is one of them, two
+    if it is sent again, and up to four for more than 32 times or if it does not fit.
+    What is sent once goes with the `fill!` before it. A sequence that starts more
+    without an [`await!`](@ref) of a [`drain!`](@ref) between them is an error. The drain
+    has to take the results of all that was sent before: with less, the launch can hang.
   - Transfers that differ in size, `repeat` or half of the buffer have buffer
     descriptors of their own. A sequence can use 24 in each direction, less those of
     other links, and more is an error.
@@ -830,6 +830,7 @@ function emit_runtime_sequence!(ctx::IR.Context, p::Program)
         elseif step isa Await
             push!(body, dma_await_task_op(ctx, tasks[step.transfer]))
             retire!(step.transfer)
+            step.transfer.endpoint.port === Consume && foreach(note_result!, values(programs))
         else
             push!(body, dma_free_task_op(ctx, tasks[step.transfer]))
             retire!(step.transfer)

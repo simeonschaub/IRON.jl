@@ -1030,12 +1030,20 @@ if npu_present()
             rng = Xoshiro(29)
             compiled = IRON.compile(kept_program(1024, 5); checkpoint = true)
             # Sent once by the host, twice up to 64 times, and every time beyond that or where it does not fit.
-            for (K, times) in ((1024, 5), (1024, 32), (1024, 33), (1024, 63), (1024, 64), (1024, 65), (4096, 40), (8192, 3))
-                sequence = IRON.instructions(compiled, kept_program(K, times))
-                x = rand(rng, Int8, 16, K)
-                y = NPUArray(zeros(Int8, 16, K))
+            # Then several in a row: some sent once with the one before, and with waits between them.
+            for (K, times, wait) in (
+                    (1024, 5, false), (1024, 32, false), (1024, 33, false), (1024, 63, false), (1024, 64, false), (1024, 65, false),
+                    (4096, 40, false), (8192, 3, false), (1024, (4, 1, 1, 1, 1), false), (1024, (5, 1, 3, 7, 1, 2), true),
+                )
+                sequence = IRON.instructions(compiled, kept_program(K, times...; wait))
+                x = rand(rng, Int8, 16, K * length(times))
+                y = NPUArray(zeros(Int8, 16, K * sum(times)))
                 IRON.run!(sequence, NPUArray(x), y)
-                @test vec(Array(y)) == mapreduce(tile -> vec(in_strips(tile)), vcat, eachslice(reshape(x, 16, 32, :); dims = 3))
+                copies = map(enumerate(times)) do (i, n)
+                    objects = eachslice(reshape(view(x, :, (i - 1) * K .+ (1:K)), 16, 32, :); dims = 3)
+                    repeat(mapreduce(object -> vec(in_strips(object)), vcat, objects), n)
+                end
+                @test vec(Array(y)) == reduce(vcat, copies)
             end
             IRON.close_design!(compiled)
         end
