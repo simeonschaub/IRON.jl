@@ -230,7 +230,7 @@ The tiles of `shape` along `axis` of `A`: `cld(size(A, axis), shape[axis])`.
 @inline check_keywords(::@NamedTuple{}) = nothing
 @inline check_keywords(::NamedTuple) = kernel_problem(
     "`nt.load` and `nt.store` take `index`, `shape`, `tile` and `padding_mode` of cuTile.jl's keywords, `edge`, \
-    for a load `hold`, for a store `overlap`, and no other: there are no hints for a transfer. The tiles of `nt.eachtile` have the \
+    for a load of an array `order` and `hold`, for a store `overlap`, and no other: there are no hints for a transfer. The tiles of `nt.eachtile` have the \
     `padding_mode`, the `edge` and the `hold` it is given"
 )
 @inline check_view_keywords(::@NamedTuple{}) = nothing
@@ -262,7 +262,7 @@ The tiles of `shape` along `axis` of `A`: `cld(size(A, axis), shape[axis])`.
     )
 
 """
-    nt.load(A, index, shape; padding_mode = nt.PaddingMode.Zero, edge = :pad, hold = 0) -> Tile
+    nt.load(A, index, shape; order, padding_mode = nt.PaddingMode.Zero, edge = :pad, hold = 0) -> Tile
     nt.load(nt.eachtile(A, shape; step, padding_mode, edge, hold), index) -> Tile
     nt.load(A; index, shape) -> Tile
 
@@ -275,6 +275,11 @@ loops around the load, and of numbers that are known when the launch starts.
 The tile is the core's until the kernel returns. `index` and `shape` can be
 keywords, as in cuTile.jl. `padding_mode`, a member of [`nt.PaddingMode`](@ref),
 is what a tile holds past the end of `A`.
+
+With `order`, a permutation of the dimensions of `A`, dimension `d` of the tile is dimension
+`order[d]` of `A`, for `index` and `shape` too, as in cuTile.jl: `nt.load(A, (i, j), (32, 64);
+order = (2, 1))` is the transpose of the tile `(j, i)` of 64 x 32. The core permutes the tile
+after it arrives, as `permutedims` does and at its cost. `edge` stays in the order of `A`.
 
 `edge` says where the last tile along a dimension of `A` is that `shape` does
 not divide, and is `:pad`, `:overlap`, or a tuple of one for every dimension:
@@ -323,11 +328,22 @@ otherwise the tiles are sent as without it. The report says which.
 """
 @inline function load(
         a::TileArray{T, N}, index, shape::NTuple{N, Integer};
+        order::Union{Nothing, NTuple{N, Integer}} = nothing,
         padding_mode = PaddingMode.Zero, edge = :pad, hold::Integer = 0, unsupported...,
     ) where {T, N}
     check_keywords(values(unsupported))
+    order === nothing && return loaded(a, tile_index(index), shape, padding_mode, edge, hold)
+    into = Val(map(Int, order))
+    return permutedims(loaded(a, reordered(tile_index(index), into), reordered(shape, into), padding_mode, edge, hold), order)
+end
+@inline function loaded(a::TileArray{T, N}, index::Tuple, shape::Tuple, padding_mode, edge, hold::Integer) where {T, N}
     dims, mode, ends = map(Int, shape), padding(padding_mode), edges(edge, Val(N))
-    return load_tile(a, Val(dims), Val(dims), Val(padding(mode, ends)), Val(ends), Val(Int(hold)), tile_index(index)...)
+    return load_tile(a, Val(dims), Val(dims), Val(padding(mode, ends)), Val(ends), Val(Int(hold)), index...)
+end
+# What `order` puts at dimension `d` of a tile, at dimension `order[d]` again.
+@generated function reordered(x::NTuple{N, Any}, ::Val{order}) where {N, order}
+    isperm(order) || return :(kernel_problem("`order` is a permutation of the dimensions of the array"))
+    return Expr(:tuple, (:(x[$d]) for d in invperm(order))...)
 end
 @inline function load(
         v::TiledView{A, Shape, Step, Padding, Edge, Hold}, index; unsupported...,
@@ -1382,13 +1398,19 @@ lane_count(::Val{L}) where {L} = L
 @inline Base.adjoint(t::Tile{T}) where {T <: Real} = transpose(t)
 @inline Base.permutedims(t::Tile{T, Tuple{M, N}}) where {T, M, N} = transposed_tile(t)
 @inline Base.permutedims(t::Tile{T, Tuple{M}}) where {T, M} = reshape(t, 1, M)
-@inline function Base.permutedims(t::Tile{T, Tuple{M, N}}, perm) where {T, M, N}
-    perm == (2, 1) && return transposed_tile(t)
-    perm == (1, 2) && return t
-    return kernel_problem("`permutedims` of a tile that is a matrix takes the dimensions `(2, 1)` or `(1, 2)`")
+@inline Base.permutedims(t::Tile, perm::Tuple) = permuted_matrix(t, Val(map(Int, perm)))
+# Of a tile of which at most two dimensions have more than one element.
+@generated function permuted_matrix(t::Tile{T, D}, ::Val{perm}) where {T, D, perm}
+    dims = (D.parameters...,)
+    isperm(perm) && length(perm) == length(dims) ||
+        return :(kernel_problem("`permutedims` takes a permutation of the dimensions of its tile"))
+    long = [d for d in perm if dims[d] > 1]
+    length(long) <= 2 ||
+        return :(kernel_problem("`permutedims` is of a tile with at most two dimensions of more than one element"))
+    shape = map(d -> dims[d], perm)
+    issorted(long) && return :(reshape(t, $shape))
+    return :(reshape(transpose(reshape(t, $(dims[long[2]]), $(dims[long[1]]))), $shape))
 end
-@inline Base.permutedims(t::Tile, perm) =
-    kernel_problem("`permutedims` and `transpose` are of a tile that is a matrix or a vector")
 
 @inline transposed_tile(t::Tile) = transposed_elements(t)
 @inline function transposed_elements(t::Tile{T, Tuple{M, N}}) where {T, M, N}

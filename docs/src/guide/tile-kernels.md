@@ -214,7 +214,7 @@ its arguments as they are.
 | `sum(a; dims)`, `maximum`, `minimum` | over the dimensions `dims` of a tile, an integer or a tuple of them, as in cuTile.jl: a tile of the same element type in which those dimensions have the size 1. Without `dims`, of the whole tile, as a number. For `Float32`, `BFloat16`, `Int32`, `Int16`, `UInt16`, `Int8` and `UInt8`; a sum of integers wraps. What each costs is below |
 | `argmin(a; dims)`, `argmax`, `findmin`, `findmax` | where the smallest or largest of each column or each row is, an `Int32` from 1, the first of equal ones, and a `NaN` before all others, as in Julia; `findmin` and `findmax` give the elements too |
 | [`nt.argmax_fast`](@ref NPUTile.argmax_fast)`(a; dims)`, `nt.argmin_fast`, `nt.findmin_fast`, `nt.findmax_fast` | the same for elements without a `NaN`, which is faster for `Float32` |
-| `transpose(a)`, `a'`, `permutedims(a, (2, 1))` | the transpose of a matrix, with shuffles of whole vectors (well under a cycle an element): for sizes that are powers of two and fill two vectors or more, for two rows or two columns, and for `Float32` and `Int32` in multiples of 16. Other tiles go an element at a time, about 10 cycles each |
+| `transpose(a)`, `a'`, `permutedims(a, (2, 1))`, `nt.load(A, index, shape; order = (2, 1))` | the transpose of a matrix, or of a tile with more dimensions of size 1, with shuffles of whole vectors (well under a cycle an element): for sizes that are powers of two and fill two vectors or more, for two rows or two columns, and for `Float32` and `Int32` in multiples of 16. Other tiles go an element at a time, about 10 cycles each |
 | [`layernorm`](@ref)`(a)` | of whole columns |
 | [`nt.extract`](@ref)`(a, index, shape)` | the part of `a` of the constant `shape` at `index`, which counts parts of that shape from 1 |
 | [`nt.insert`](@ref)`(a, index, value)` | `a` with that part replaced by `value` |
@@ -659,4 +659,6 @@ the NPU unchanged, though, because the cores have no access to the arrays.
 | indices | any value | sums of constant multiples of `nt.bid`s, loop counters and values known at launch; no `gather`, `scatter` or atomic operations |
 | stores of two blocks into one element | undefined | an error when the launch starts, which names the element and both grid points; allowed with `overlap = true` or `edge = :overlap`, where both have to store the same value |
 | `muladd(a, b, c)`, `a * b` | any element type | `BFloat16` with a `Float32` sum, in multiples of 16 rows; `Int8` with an `Int32` sum |
+| `order` of a load | changes how the array is read | the core permutes the tile, as `permutedims` |
+| hints such as `latency` | yes | none: leave them out |
 | limits | those of a GPU | 15 arrays, 64 KiB of data and 16 KiB of code in a core ([Limits of a launch](@ref)) |

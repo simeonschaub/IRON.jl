@@ -1223,6 +1223,13 @@ module TileKernels
         nt.store(y, (1, j), shifted_sums(nt.load(x, (1, j), (736, 1)), nt.load(w, (1, 1), (64, 1)), Val(40)))
         return nothing
     end
+    # A transposed tile of an array of four dimensions, by the load and by `permutedims`.
+    function ordered!(y, x)
+        j = nt.bid(1)
+        t = nt.load(x; index = (j, 1, 2, 1), shape = (16, 32, 1, 1), order = (2, 1, 4, 3))
+        nt.store(y; index = (1, j, 1), tile = reshape(permutedims(t, (2, 1, 3, 4)), 32, 16, 1) .+ 1.0f0)
+        return nothing
+    end
     # Positions, as a kernel compares them: of the rows from 1, of the columns over the whole array.
     function counted!(y, x)
         j = nt.bid(1)
@@ -4204,6 +4211,13 @@ if npu_present()
             y, x = NPUArray{Float32}(undef, 32, 64), NPUArray(X)
             quiet(() -> @npu grid = (4,) TileKernels.counted!(y, x))
             @test Array(y) == [i > j - 1 ? X[i, j] + (-1 + (i - 1) / 2) : j - 1 for i in 1:32, j in 1:64]
+        end
+
+        @testset "loads in another order" begin
+            X = Float32.(rand(rng, -100:100, 32, 64, 1, 2))
+            y, x = NPUArray{Float32}(undef, 32, 64, 1), NPUArray(X)
+            quiet(() -> @npu grid = (4,) TileKernels.ordered!(y, x))
+            @test Array(y) == X[:, :, :, 2] .+ 1
         end
 
         @testset "infinities in tiles" begin
