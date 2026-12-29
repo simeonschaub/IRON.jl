@@ -13,6 +13,9 @@
 # the loop of a product of strips: of 0 to 5 each, 3 and 3 took the fewest cycles.
 const STRIP_EDGE = 3
 
+# The most steps along K of a product of strips, for sums that start at zero, that are all written out.
+const STRIP_STEPS = 8
+
 # The elements of a block.
 const BLOCK = 64
 
@@ -23,10 +26,11 @@ const BLOCK = 64
 `c += a * b`, or `c += transpose(a) * b` with `Val(true)`, for `a` and `b` of `Int8` and `c`
 of `Int32`, all in strips.
 
-    mac_strips!(c, a, b, Val(turned), Val(shift)) -> c
+    mac_strips!(c, a, b, Val(turned), Val(shift), Val(fresh)) -> c
 
 The same for `c` of `Int8` or `Int16` that holds sums divided by `2^shift`, which are exact within
 a call and rounded and limited to the type of `c` at its end (see `nt.muladd_rounded`).
+With `fresh`, the sums start at zero, whatever `c` holds.
 
 The sums of four blocks are computed at once, as many as the vector unit has
 registers for: of two rows and two columns of blocks, whose products take two
@@ -36,10 +40,14 @@ has an even number of rows of blocks.
 The loop along the columns of `a` is a step an iteration, 4 products in 4 cycles of a core
 (see [`Cursor`](@ref)). Its first and last `STRIP_EDGE` steps are written out: the core
 loads and stores the sums meanwhile, which a loop does not overlap with what is around it.
+A product of up to `STRIP_STEPS` steps whose sums start at zero has no such loop: all steps
+are written out, and the core overlaps those for some sums with those for the next. A product
+of tiles of 64 x 64 takes 650 cycles so, and 1120 where zeros are written, read and added to.
 """
-@inline mac_strips!(c::Tile, a::Tile, b::Tile) = mac_strips!(c, a, b, Val(false))
-@inline mac_strips!(c::Tile, a::Tile, b::Tile, turned::Val) = mac_strips!(c, a, b, turned, Val(nothing))
-@generated function mac_strips!(c::Tile{S, Tuple{M, N}}, a::Tile{Int8, Tuple{P, Q}}, b::Tile{Int8, Tuple{K, N}}, ::Val{Turned}, ::Val{Shift}) where {S, M, N, K, P, Q, Turned, Shift}
+@generated function mac_strips!(
+        c::Tile{S, Tuple{M, N}}, a::Tile{Int8, Tuple{P, Q}}, b::Tile{Int8, Tuple{K, N}},
+        ::Val{Turned} = Val(false), ::Val{Shift} = Val(nothing), ::Val{Fresh} = Val(false),
+    ) where {S, M, N, K, P, Q, Turned, Shift, Fresh}
     (Turned ? (Q, P) : (P, Q)) == (M, K) || error("IRON: a product of $M x $N in strips has no factor of $P x $Q, and one of $K x $N")
     MB, NB, KB = M ÷ 8, N ÷ 8, K ÷ 8
     (iseven(MB) && (M, N, K) == 8 .* (MB, NB, KB)) ||
@@ -59,15 +67,24 @@ loads and stores the sums meanwhile, which a loop does not overlap with what is 
         left(u, k) = :($(Symbol(:a_, u, :_, k)) = $(turned(:(vload(Mat{8, 8, Int8}, stepped($(row(u)), $(along * k)))))))
         right(g, k) = :($(Symbol(:b_, g, :_, k)) = vload(Mat{8, 8, Int8}, stepped(bs, $(BLOCK * (NB * k + g)))))
         factors(k) = Any[left(0, k); (right(g, k) for g in 0:(G - 1))...; (left(u, k) for u in 1:(U - 1))...]
-        product(u, g, k) = :($(acc(u, g)) = vmatmul($(Symbol(:a_, u, :_, k)), $(Symbol(:b_, g, :_, k)), $(acc(u, g))))
-        products(sum, steps) = Any[product(sum..., k) for k in steps]
+        product(u, g, k, added...) = :($(acc(u, g)) = vmatmul($(Symbol(:a_, u, :_, k)), $(Symbol(:b_, g, :_, k)), $(added...)))
+        products(sum, steps) = Any[product(sum..., k, acc(sum...)) for k in steps]
         # Sums of fewer bits are widened and scaled up, and rounded again.
         held(sum) = :(vload(Mat{8, 8, $S}, $(place(sum...))))
         load(sum) = :($(acc(sum...)) = $(Shift === nothing ? held(sum) : :(vups(Mat{8, 8, Int32}, $(held(sum)), Val($Shift)))))
         store(sum) = :(vstore!($(Shift === nothing ? acc(sum...) : :(vsrs(Mat{8, 8, $S}, $(acc(sum...)), $(Int32(Shift))))), $(place(sum...))))
+        # The first product of sums that start at zero is added to nothing.
+        starts(sum) = Fresh ? Any[product(sum..., 0); products(sum, first_steps[2:end])] : Any[load(sum); products(sum, first_steps)]
         advance(n) = quote
             $((:($(row(u)) = stepped($(row(u)), $(along * n))) for u in 0:(U - 1))...)
             bs = stepped(bs, $(BLOCK * NB * n))
+        end
+        if Fresh && KB <= STRIP_STEPS
+            step(k) = Any[factors(k); [product(sum..., k, (k == 0 ? () : (acc(sum...),))...) for sum in sums]]
+            return quote
+                $((e for k in 0:(KB - 1) for e in step(k))...)
+                $((store(sum) for sum in sums)...)
+            end
         end
         # A short product has no loop.
         loop = KB > 2 * STRIP_EDGE
@@ -79,14 +96,14 @@ loads and stores the sums meanwhile, which a loop does not overlap with what is 
                 $(advance(STRIP_EDGE))
                 for _ in 1:$(KB - 2 * STRIP_EDGE)
                     $(factors(0)...)
-                    $((product(sum..., 0) for sum in sums)...)
+                    $((product(sum..., 0, acc(sum...)) for sum in sums)...)
                     $(advance(1))
                 end
             end
         end
         return quote
             $((f for k in first_steps for f in factors(k))...)
-            $((e for sum in sums for e in Any[load(sum); products(sum, first_steps)])...)
+            $((e for sum in sums for e in starts(sum))...)
             $body
             $((f for k in last_steps for f in factors(k))...)
             $((e for sum in sums for e in Any[products(sum, last_steps); store(sum)])...)
@@ -107,12 +124,15 @@ loads and stores the sums meanwhile, which a loop does not overlap with what is 
             end
         end
     end
-    # A last column of blocks, or the only one, is computed on its own.
-    pairs = NB ÷ 2
+    # A last column of blocks, or the only one, is computed on its own. Four sums with every step written
+    # out need more vector registers than a core has, which then keeps some on the stack, so a short
+    # product computes two at a time.
+    pairs = Fresh && KB <= STRIP_STEPS && NB > 2 ? 0 : NB ÷ 2
+    single = pairs == 0 && NB > 1 || MB % 4 != 0 ? 2 : 4
     return quote
         Base.@_inline_meta
         $(columns(2, 2, 0, 2 * pairs - 1))
-        $(columns(MB % 4 == 0 ? 4 : 2, 1, 2 * pairs, NB - 1))
+        $(columns(single, 1, 2 * pairs, NB - 1))
         return c
     end
 end

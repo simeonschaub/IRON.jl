@@ -1089,6 +1089,15 @@ if npu_present()
             end
         end
 
+        @testset "larger and smaller integers of a part of a register" begin
+            fs = ((x, y) -> max(x, y), (x, y) -> min(x, y))
+            for (T, N) in ((Int8, 16), (Int8, 32), (Int8, 64), (Int16, 8), (Int16, 16), (UInt16, 8), (UInt16, 16), (Int32, 8), (Int32, 16))
+                x, y = rand(Xoshiro(N), T, 64), rand(Xoshiro(N + 1), T, 64)
+                x[1:4], y[1:4] = [typemin(T), typemax(T), zero(T), T(5)], [typemax(T), typemin(T), zero(T), T(5)]
+                @test agrees(on_lanes(fs, N, x, y), fs, x, y)
+            end
+        end
+
         @testset "right shifts of signed lanes" begin
             rng = Xoshiro(3)
             for (T, N) in ((Int8, 64), (Int16, 32), (Int32, 16))

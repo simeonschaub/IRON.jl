@@ -256,6 +256,8 @@ a design:
   such a stream, zeros, a copy, or a vector of 16 rows of a column of `Int32` or
   `Float32` that starts with a strip, as those of broadcasts and of the
   functions of `@fuse` do. That vector is loaded as two halves (`strip_load`);
+- a product that is added to a new tile of zeros which nothing else reads starts
+  its sums at zero in registers, and the zeros are not written (`fresh_sums`);
 - the result of a function of the sums is a tile of its own in columns, and
   the stream of results leaves it as it is;
 - everything else on a stream in strips goes through the same DMA: the host

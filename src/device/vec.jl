@@ -422,10 +422,15 @@ The shapes and types are the hardware's. On AIE2P (`npu2`):
 | `Mat{4,8,BFloat16}` | `Mat{8,4,BFloat16}` | `Mat{4,4,Float32}` | 128 |
 
 Integer accumulation wraps on overflow.
+
+    vmatmul(a::Mat{8,8,Int8}, b::Mat{8,8,Int8}) -> Mat{8,8,Int32}
+
+`a * b`, which takes no register of zeros to add to.
 """
 @intrinsic vmatmul(
     a::Mat{R, K, T}, b::Mat{K, C, T}, acc::Mat{R, C, S}
 )::Mat{R, C, S} where {R, K, C, T, S}
+@intrinsic vmatmul(a::Mat{8, 8, Int8}, b::Mat{8, 8, Int8})::Mat{8, 8, Int32}
 
 """
     vtranspose(a::Mat{R,C,T}) -> Mat{C,R,T}
