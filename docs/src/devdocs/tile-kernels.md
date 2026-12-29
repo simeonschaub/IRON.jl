@@ -192,6 +192,14 @@ copy of an array with the value of its mode. For `edge = :overlap`,
 `tile_origin` stops at the origin of the tile that ends with the array, and
 the array has no padded copy.
 
+For kernels with a method of [`nt.memory_tile_padding`](@ref), `launch_borders`
+(`design.jl`) finds the streams whose tiles all have the same rows beyond those of
+their arrays. The design then has a `Border` for the stream: the FIFO of its
+memory tile adds zeros to every column or leaves out its last rows (`resize` of an
+[`ObjectFifo`](@ref)), and `bordered_plan` has the host send and take tiles of the
+rows that the array has. A header of a stage goes through the same memory tile, so a core
+skips the zeros between its words (`read_header!`).
+
 ### Code that a kernel has more than once
 
 A kernel may place its last tiles otherwise than the ones before them, and all
@@ -248,6 +256,8 @@ a design:
   such a stream, zeros, a copy, or a vector of 16 rows of a column of `Int32` or
   `Float32` that starts with a strip, as those of broadcasts and of the
   functions of `@fuse` do. That vector is loaded as two halves (`strip_load`);
+- a product that is added to a new tile of zeros which nothing else reads starts
+  its sums at zero in registers, and the zeros are not written (`fresh_sums`);
 - the result of a function of the sums is a tile of its own in columns, and
   the stream of results leaves it as it is;
 - everything else on a stream in strips goes through the same DMA: the host

@@ -131,14 +131,14 @@ stage overlaps one of the stages before it (see [`IRON.may_overlap`](@ref)):
 that stage begins another launch. Arrays that are the same place are one
 array of a launch (see [`IRON.same_place`](@ref)).
 """
-function plan_list(stages, before::Int)
+function plan_list(stages, before::Int, options::TileOptions = TileOptions())
     planned = PlannedLaunch[]
     arrays, fresh, tile_stages, floats = NPUArray[], Int[], TileStage[], Int[]
     checks, of = Tuple{Vector{Int}, Int}[], Int[]
     for (i, (dest, x)) in enumerate(stages)
         steps, spare = stage_steps(dest, x, length(stages) == 1)
         mine = NPUArray[a for (_, _, choice) in steps for call in choice.calls for a in array_arguments(call)]
-        if any(a -> any(b -> may_overlap(a, b), arrays), mine) || reloads_padding(tile_stages, arrays, steps)
+        if any(a -> any(b -> may_overlap(a, b), arrays), mine) || reloads_padding(tile_stages, arrays, steps, options)
             # An array of this stage overlaps one of the launch: what the
             # launch stores is in the buffer when it has ended. Or the stage
             # loads padding that the launch stores into, which the host fills
@@ -181,7 +181,7 @@ function plan_list(stages, before::Int)
 end
 
 # Whether the calls of the `steps` of a stage load padding that `stages` on `arrays` store into.
-function reloads_padding(stages::Vector{TileStage}, arrays::Vector{NPUArray}, steps)
+function reloads_padding(stages::Vector{TileStage}, arrays::Vector{NPUArray}, steps, options::TileOptions)
     isempty(stages) && return false
     all_stages, all_arrays = copy(stages), copy(arrays)
     for (_, _, choice) in steps, call in choice.calls
@@ -189,7 +189,7 @@ function reloads_padding(stages::Vector{TileStage}, arrays::Vector{NPUArray}, st
         push!(all_stages, TileStage(analyzed(call), call.grid, integer_values(call), places))
     end
     return try
-        length(launch_ranges(all_stages, all_arrays)) > 1
+        length(launch_ranges(all_stages, all_arrays, stages_borders(all_stages, all_arrays, options))) > 1
     catch e
         # Loads of one array with two padding modes, or a stage that no launch has.
         e isa KernelError || rethrow()

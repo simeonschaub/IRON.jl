@@ -22,4 +22,4 @@ IRON = {path = ".."}
 CodecZlib = "0.7"
 FFTW = "1"
 Flux = "0.16"
-NNlib = "0.9"
+NNlib = "0.9.53"

@@ -292,13 +292,16 @@ function subscripts!(kc::KernelContext, block::IR.Block, tile::IR.Value, indices
     return IR.Value[memref_index!(kc, block, i) for i in Iterators.reverse(indices)]
 end
 
+# Whether the type of `tile` says that it is a view that does not start with its buffer.
+is_strided(tile::IR.Value) = occursin("strided<", string(IR.type(tile)))
+
 # The buffer that the tile `tile` is in and the offset of its first element there (see
 # `CoreContext`). A tile that is no view is a buffer of its own. The type of a view that does not
 # start with its buffer says so (see `view_type`), and one that is not known to be a view, as
 # where a loop or a branch gave it, is an error: its offset would be lost.
 function view_base(kc::KernelContext, tile::IR.Value)
     in_core(kc) && haskey(kc.core.views, tile) && return kc.core.views[tile]
-    occursin("strided<", string(IR.type(tile))) &&
+    is_strided(tile) &&
         throw(KernelError("the place of a view of a tile is not known here: use the view where it is made"))
     return (tile, 0)
 end

@@ -843,7 +843,7 @@ function plan_text(planning, stages, lines::Vector{Symbol} = Symbol[])
         end
         # What is packed has memory for its tiles.
         all_arrays = NPUArray[l.arrays; map(p -> array_without_device(packed_shape(p)...), l.packed)]
-        for (b, reason) in launch_copies(launch_memory(l.stages, all_arrays), all_arrays)
+        for (b, reason) in launch_copies(launch_memory(l.stages, all_arrays, stages_borders(l.stages, all_arrays, planning.options.tiles)), all_arrays)
             q = findfirst(a -> same_place(a, all_arrays[b]), names)
             println(io, "  copies ", q === nothing ? "an array of its own" : "a$q", " every time: ", reason)
         end

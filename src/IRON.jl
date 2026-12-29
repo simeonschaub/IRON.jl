@@ -124,9 +124,11 @@ include("compiler/mlir/kept.jl")
 include("compiler/interpreter.jl")
 # After the interpreter, whose method table it adds to.
 include("device/transcendental.jl")
+include("device/fastmath.jl")
 include("compiler/compiler.jl")
 include("compiler/intrinsics.jl")
 include("compiler/builder.jl")
+include("compiler/pointers.jl")
 include("compiler/aiecc.jl")
 
 include("stream.jl")

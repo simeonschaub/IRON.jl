@@ -15,6 +15,13 @@ end
 struct OneShuffle{Mode} end
 (::OneShuffle{Mode})(a::Tile{T, Tuple{L}}, o::Tile{T, Tuple{L}}) where {Mode, T, L} = (vstore!(IRON.vshuffled(vload(Vec{L, T}, a, 1), Val(Mode)), o, 1); nothing)
 
+# The larger of `N` lanes and 3.
+struct LargerLanes{N} end
+function (::LargerLanes{N})(a::Tile{T}, o::Tile{T}) where {N, T}
+    vstore!(max(vload(Vec{N, T}, a, 1), Vec{N, T}(3)), o, 1)
+    return nothing
+end
+
 product_of_strips!(a, b, c) = (IRON.NPUTile.mac_strips!(c, a, b); nothing)
 
 # The operations whose signed and unsigned forms differ, on unsigned lanes.
@@ -182,6 +189,12 @@ end
     @test_throws "`vlt` does not compile for Vec{64, UInt16}" lower(Tuple{U16, U16}) do a, o
         x = vload(Vec{64, UInt16}, a, 1)
         vstore!(vselect(IRON.vlt(x, Vec{64, UInt16}(3)), Vec{64, UInt16}(1), x), o, 1)
+    end
+    # The core compiler takes lanes that do not fill a register apart to compare them.
+    for (T, bits) in ((Int8, 8), (Int16, 16), (Int32, 32)), parts in (1, 2, 4)
+        A, N = Tile{T, Tuple{64}}, 512 ÷ bits ÷ parts
+        N >= 8 || continue
+        @test occursin(Regex("arith\\.maxsi .*vector<$(512 ÷ bits)xi$bits>"), lower(LargerLanes{N}(), Tuple{A, A}))
     end
     # `>>` shifts signed lanes that fill a register, and nothing else.
     for (T, N) in ((Int8, 64), (Int16, 32), (Int32, 16))

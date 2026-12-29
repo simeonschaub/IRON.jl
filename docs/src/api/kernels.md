@@ -75,6 +75,7 @@ Base.:^(::Vec{N, Float32}, ::Vec{N, Float32}) where {N}
 Base.sinh(::Vec{N, Float32}) where {N}
 Base.asinh(::Vec{N, Float32}) where {N}
 Base.atan(::Vec{N, Float32}, ::Vec{N, Float32}) where {N}
+Base.FastMath.tanh_fast(::IRON.ShortLanes)
 ```
 
 ## Small matrices

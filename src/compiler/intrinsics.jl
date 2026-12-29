@@ -143,18 +143,48 @@ pointer_offset!(ctx::IR.Context, block::IR.Block, n::IR.Value) =
 function pointer_step!(kc::KernelContext, block::IR.Block, p::IR.Value, n, ::Type{T}) where {T}
     ctx = kc.ctx
     constant = n isa Integer
-    # The smallest `Int32` stands for the operand.
-    index = constant ? Int32(n * sizeof(T)) : typemin(Int32)
+    index = constant ? Int32(n * sizeof(T)) : STEP_OPERAND
     operands = constant ? IR.Value[p] : IR.Value[p, pointer_offset!(ctx, block, n isa IR.Value ? n : lookup!(kc, block, n))]
-    step = create_op(
-        "llvm.getelementptr", loc(ctx); operands, results = IR.Type[pointer_type(ctx)],
-        properties = [
-            "rawConstantIndices" => parse(IR.Attribute, "array<i32: $index>"; context = ctx),
-            "elem_type" => parse(IR.Attribute, constant ? "i8" : "i$(8 * sizeof(T))"; context = ctx),
-        ],
-    )
-    return push_result!(block, step)
+    return push_result!(block, pointer_step_op(ctx, operands, index, constant ? "i8" : "i$(8 * sizeof(T))"))
 end
+
+# What stands for an operand among the constant steps of a `llvm.getelementptr`.
+const STEP_OPERAND = typemin(Int32)
+
+# `operands` are the pointer and, if `index` is `STEP_OPERAND`, the number of elements to step.
+pointer_step_op(ctx::IR.Context, operands::Vector{IR.Value}, index::Int32, element::String) = create_op(
+    "llvm.getelementptr", loc(ctx); operands, results = IR.Type[pointer_type(ctx)],
+    properties = [
+        "rawConstantIndices" => parse(IR.Attribute, "array<i32: $index>"; context = ctx),
+        "elem_type" => parse(IR.Attribute, element; context = ctx),
+    ],
+)
+
+# The bytes that the address of an access to lanes of `type` is a multiple of.
+lane_alignment(type::IR.Type) = min(64, prod(size(type)) * something(element_bytes(type), 1))
+
+# The bytes of an element of the vectors `type`, or `nothing` for one that is not whole bytes or
+# of a type that is none of MLIR's own.
+function element_bytes(type::IR.Type)
+    element = eltype(type)
+    bits = API.mlirTypeIsAInteger(element) ? IR.bitwidth(element) :
+        API.mlirTypeIsAFloat(element) ? API.mlirFloatTypeGetWidth(element) : 1
+    return bits % 8 == 0 ? Int(bits ÷ 8) : nothing
+end
+
+# A load and a store of the lanes of a vector at a pointer, which is a multiple of
+# `lane_alignment`. Both say so. Where a load says nothing it promises the alignment of its
+# type, 128 bytes for two registers. Where a store says nothing `aiecc` goes by the element,
+# and takes the store of a vector of two halves apart into one of each element.
+pointer_load(ctx::IR.Context, pointer::IR.Value, type::IR.Type, at) = create_op(
+    "llvm.load", at; operands = IR.Value[pointer], results = IR.Type[type], properties = [stated_alignment(ctx, type)],
+)
+pointer_store(ctx::IR.Context, value::IR.Value, pointer::IR.Value, at) = create_op(
+    "llvm.store", at; operands = IR.Value[value, pointer],
+    properties = [stated_alignment(ctx, IR.type(value))],
+)
+stated_alignment(ctx::IR.Context, type::IR.Type) =
+    "alignment" => parse(IR.Attribute, "$(lane_alignment(type)) : i64"; context = ctx)
 
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, C, ::typeof(cursor), ops)
     ctx = kc.ctx
@@ -179,8 +209,7 @@ emit_intrinsic!(kc::KernelContext, block::IR.Block, C, ::typeof(stepped), ops) =
 
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, V, ::typeof(vload), ops)
     if value_type(kc, ops[2]) <: Cursor
-        operands = IR.Value[lookup!(kc, block, ops[2])]
-        return push_result!(block, create_op("llvm.load", loc(kc.ctx); operands, results = IR.Type[mlir_type(kc.ctx, V)]))
+        return push_result!(block, pointer_load(kc.ctx, lookup!(kc, block, ops[2]), mlir_type(kc.ctx, V), loc(kc.ctx)))
     end
     # The first operand is the vector type, known from the result.
     tile = lookup!(kc, block, ops[2])
@@ -196,7 +225,7 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vstore!
     tile = lookup!(kc, block, ops[2])
     V, stored = value_type(kc, ops[1]), value_type(kc, ops[2])
     if stored <: Cursor
-        push!(block, create_op("llvm.store", loc(kc.ctx); operands = IR.Value[value, tile]))
+        push!(block, pointer_store(kc.ctx, value, tile, loc(kc.ctx)))
         return nothing
     end
     mlir_type(kc.ctx, eltype(V)) == mlir_type(kc.ctx, eltype(stored)) || kernel_error(
@@ -442,6 +471,14 @@ for (f, name, float_op, int_op, unsigned_op) in (
         builder = T <: AbstractFloat ? $float_op : T <: Unsigned ? $unsigned_op : $int_op
         a, b = (lookup!(kc, block, o) for o in ops)
         result = mlir_type(kc.ctx, R)
+        # The vector unit compares integers a register at a time. The core compiler would take the
+        # lanes of a half or a quarter of one apart, so a register is compared that has them repeatedly.
+        copies = 512 ÷ (lanes(R) * bitwidth(T))
+        if $(f in (:vmax, :vmin)) && T <: Integer && copies in (2, 4)
+            whole = mlir_type(kc.ctx, Vec{copies * lanes(R), T})
+            filled(v) = push_result!(block, create_op("aievec.concat", loc(kc.ctx); operands = fill(v, copies), results = IR.Type[whole]))
+            return emit_half!(kc, block, R, push_result!(block, builder(filled(a), filled(b); result = whole, location = loc(kc.ctx))), 0)
+        end
         return push_result!(block, builder(a, b; result, location = loc(kc.ctx)))
     end
 end
@@ -640,6 +677,14 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vfma), 
     return push_result!(block, arith.addi(product, c; result, location = loc(kc.ctx)))
 end
 
+# The approximations of `@fastmath` (`src/device/fastmath.jl`).
+for (f, op) in ((:unit_tanh, "aievec.tanh"), (:unit_exp2, "aievec.exp2"))
+    @eval emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof($f), ops) = push_result!(
+        block,
+        create_op($op, loc(kc.ctx); operands = IR.Value[lookup!(kc, block, ops[1])], results = IR.Type[mlir_type(kc.ctx, T)]),
+    )
+end
+
 # --- negation, roots ------------------------------------------------------------
 
 # `arith.negf` is the vector unit's negation of an accumulator for these float
@@ -666,7 +711,31 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, V, ::typeof(vrsqrt)
     )
 end
 
+# The control word of a product of 8x8 blocks of `Int8` with sums of `Int32`, as `mul_8x8_8x8` of the
+# compiler's `aie2p_vmult.h` has it.
+const INT8_BLOCK_PRODUCT = Int32(776)
+
+# A product that is added to nothing. No operation of `vector` or `aievec` stands for it, and the
+# compiler keeps a register for the zeros of one that is added to zeros, so the compiler's own
+# function for it is called by name.
+function emit_block_product!(kc::KernelContext, block::IR.Block, T, a, b)
+    ctx = kc.ctx
+    type(s) = parse(IR.Type, s; context = ctx)
+    words(o, W) = push_result!(
+        block, vector.bitcast(
+            push_result!(block, vector.shape_cast(lookup!(kc, block, o); result = type("vector<64xi8>"), location = loc(ctx)));
+            result = type(W), location = loc(ctx),
+        )
+    )
+    # In the order of `vector.contract` below.
+    operands = IR.Value[words(b, "vector<16xi32>"), words(a, "vector<32xi16>"), lookup!(kc, block, INT8_BLOCK_PRODUCT)]
+    product = external_call!(kc, block, "llvm.aie2p.I512.I512.ACC2048.mul.conf", operands, type("vector<32xi64>"))
+    sums = push_result!(block, vector.bitcast(product; result = type("vector<64xi32>"), location = loc(ctx)))
+    return push_result!(block, vector.shape_cast(sums; result = mlir_type(ctx, T), location = loc(ctx)))
+end
+
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vmatmul), ops)
+    length(ops) == 2 && return emit_block_product!(kc, block, T, ops...)
     ctx = kc.ctx
     # Each operand takes its matrix shape for the multiply. That shape is the
     # transpose of the `Mat` (see `matrix_type`), so `a * b` over the storage is
@@ -753,7 +822,7 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vhalf),
     return emit_half!(kc, block, T, lookup!(kc, block, ops[1]), ops[2] === Val(1) ? 0 : 1)
 end
 
-# The first (`index = 0`) or the second half of `source`, a vector of 64 or 128 bytes, as a `T`.
+# The part `index` (from 0) of the size of a `T` of `source`, a vector of 64 or 128 bytes.
 emit_half!(kc::KernelContext, block::IR.Block, @nospecialize(T), source::IR.Value, index::Int) = push_result!(
     block, create_op(
         "aievec.ext", loc(kc.ctx);

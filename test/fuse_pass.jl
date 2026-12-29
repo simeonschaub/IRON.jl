@@ -327,6 +327,26 @@ pass_mixed!(y, A, x, W8, x8) = (y .= Float32.(A * x .+ W8 * x8); y)
     @test length(mixed.stages) == 2
 end
 
+pass_plain!(y, A, x, B, z, b) = (@.(y = BFloat16(max($(A * x) + $(B * z) + b, 0) * 2 - b)); y)
+pass_fastmath!(y, A, x, B, z, b) = (@fastmath(@.(y = BFloat16(max($(A * x) + $(B * z) + b, 0) * 2 - b))); y)
+pass_largest!(y, A, x, B, z, b) = (y .= BFloat16.(maximum(A * x .+ b; dims = 1)); y)
+pass_fast_largest!(y, A, x, B, z, b) = (@fastmath(y .= BFloat16.(maximum(A * x .+ b; dims = 1))); y)
+pass_fast_tanh!(y, A, x, b) = (@fastmath(y .= tanh.(BFloat16.(A * x .+ b))); y)
+@testset "`@fastmath` in a fused function" begin
+    y, A, x, b = host_array(BFloat16, 8, 4), host_array(BFloat16, 8, 16), host_array(BFloat16, 16, 4), host_array(BFloat16, 8)
+    B, z, row = host_array(BFloat16, 8, 32), host_array(BFloat16, 32, 4), host_array(BFloat16, 1, 4)
+    # Planned as without it, but for the line: one stage, with both products in it. (Within
+    # `@.` the macro replaces the operators too.)
+    stages(f, y) = [replace(s, r".* = npu.fused" => "", r"%\d+" => "%") for s in compile_fused(f, typeof((y, A, x, B, z, b))).stages]
+    @test length(stages(pass_fastmath!, y)) == 1 && stages(pass_fastmath!, y) == stages(pass_plain!, y)
+    @test length(stages(pass_fast_largest!, row)) == 1 && stages(pass_fast_largest!, row) == stages(pass_largest!, row)
+    # The functions that the vector unit approximates stay what they are.
+    @test occursin("tanh_fast", only(compile_fused(pass_fast_tanh!, typeof((y, A, x, b))).stages))
+    # So it is for an expression of a product that is made without the pass.
+    lazy_maximum(f) = IRON.fuse(Broadcast.instantiate(Broadcast.broadcasted(-, IRON.MatMul(A, x), f(IRON.MatMul(A, x); dims = 1))))[1]
+    @test lazy_maximum(Base.FastMath.maximum_fast) === lazy_maximum(maximum)
+end
+
 # An operation of a package that uses IRON, whose methods for planning are
 # defined again below, as in a session at the REPL.
 struct PassTwice{T, A <: NPUArray{T, 2}} <: IRON.Operation{T, 2}

@@ -208,37 +208,60 @@ except for the sign of a zero.
 | `max`, `min`, `clamp` | integer `max` and `min` of the same integers; do not propagate a NaN | the unit's, 16 or 32 lanes |
 | `x * y`, `x^2`, `abs2`, `x^p` | eight `BFloat16` multiply-accumulates a product, within a relative 3e-7 | one multiplication, rounded to `BFloat16`, 16 or 32 lanes |
 | `muladd`, `fma`, `evalpoly` | a product that starts from the third operand | one multiply-accumulate |
-| `inv`, `x / y` | Newton's iteration and a product, 3e-7; a quotient by a number is one product | as `Float32`, 16 lanes |
-| `inverse_sqrt` | the core's instruction for one number, lane after lane; 2e-7 | as `Float32`, 16 lanes |
-| `sqrt` | `x * inverse_sqrt(x)`, 5e-7; a NaN for a negative `x` | two multiply-accumulates with it, 16 lanes |
-| `round`, `floor`, `ceil`, `trunc` | the rounding of the unit's adder, `(abs(x) + 2^23) - 2^23`, corrected by one; exact | as `Float32`, 16 lanes |
+| `inv`, `x / y` | Newton's iteration and a product, 3e-7; a quotient by a number is one product | as `Float32` |
+| `inverse_sqrt` | the core's instruction for one number, lane after lane; 2e-7 | as `Float32` |
+| `sqrt` | `x * inverse_sqrt(x)`, 5e-7; a NaN for a negative `x` | two multiply-accumulates with it, 16 lanes, or 32 in two halves |
+| `round`, `floor`, `ceil`, `trunc` | the rounding of the unit's adder, `(abs(x) + 2^23) - 2^23`, corrected by one; exact | as `Float32` |
 | `round(Int32, x)` and the like, `Vec{16,Int32}(x)`, `Vec{16,Float32}(n)` | the core compiler's conversion, lane after lane; exact | to and from `Int16`, 16 or 32 lanes |
-| `exp`, `exp2` | a polynomial and a power of two from the bits, 1.2e-5 | the same in one limb, 16 lanes; 0.75 units in the last place |
-| `tanh` | from `expm1` and `inv`, within a relative 1e-5, for a small `x` too | from `exp` and `inv`, within a last place, 16 lanes |
-| `logistic` | from `exp` and `inv`, within 5e-6 of the value, and a relative 1.5e-5 where it is small, down to `x = -70` | as `Float32`, 16 lanes |
-| `log`, `log2`, `log10`, `log1p` | the exponent from the bits and a polynomial of the rest, 3e-6, next to one too | as `Float32`, 16 lanes; `log` in one limb, 0.75 units in the last place |
-| `expm1` | `2^k * (2^f - 1) + (2^k - 1)`, 6e-6, for a small `x` too | as `Float32`, 16 lanes |
-| `sin`, `cos`, `sincos`, `tan` | `x` less the nearest multiple of pi, in five limbs, and a polynomial; within 2.5e-6 up to 2e5 in magnitude, and next to a zero within a relative 2e-3 up to 2e4; a NaN beyond 2e5 | as `Float32`, 16 lanes |
-| `sinpi`, `cospi` | the same of `x` less the nearest integer; within 2.5e-6 up to 4e6 in magnitude | as `Float32`, 16 lanes |
-| `IRON.erf`, `IRON.erfc` | two polynomials, within 3e-6 of the value; `erfc` is `1 - erf(x)` | as `Float32`, 16 lanes |
-| `x^y` with a float | `exp2(y * log2(x))`, 1.2e-5 for `y` up to 4 in magnitude; a NaN for a negative `x` and for a NaN | as `Float32`, 16 lanes |
-| `sinh`, `cosh` | from `expm1`, `exp` and `inv`, 1.2e-5 | as `Float32`, 16 lanes |
-| `asinh`, `acosh`, `atanh` | from `log1p`, `sqrt` and `inv`, 3e-6; a NaN outside their domains | as `Float32`, 16 lanes |
-| `atan`, `atan(y, x)`, `asin`, `acos` | a quotient and a polynomial, within 3e-6 of the value | as `Float32`, 16 lanes |
+| `exp`, `exp2` | a polynomial and a power of two from the bits, 1.2e-5 | the same in one limb, within a last place, 16 or 32 lanes |
+| `tanh` | from `expm1` and `inv`, within a relative 1e-5, for a small `x` too | `x` times a polynomial of `x^2`, within a last place, 16 or 32 lanes |
+| `logistic` | from `exp` and `inv`, within 5e-6 of the value, and a relative 1.5e-5 where it is small, down to `x = -70` | an exponential times a polynomial, within a last place down to `x = -87`, 16 or 32 lanes |
+| `log`, `log2`, `log10`, `log1p` | the exponent from the bits and a polynomial of the rest, 3e-6, next to one too | as `Float32`; `log` in one limb, within a last place, 16 or 32 lanes |
+| `expm1` | `2^k * (2^f - 1) + (2^k - 1)`, 6e-6, for a small `x` too | as `Float32` |
+| `sin`, `cos`, `sincos`, `tan` | `x` less the nearest multiple of pi, in five limbs, and a polynomial; within 2.5e-6 up to 2e5 in magnitude, and next to a zero within a relative 2e-3 up to 2e4; a NaN beyond 2e5 | as `Float32` |
+| `sinpi`, `cospi` | the same of `x` less the nearest integer; within 2.5e-6 up to 4e6 in magnitude | as `Float32` |
+| `IRON.erf`, `IRON.erfc` | two polynomials, within 3e-6 of the value; `erfc` is `1 - erf(x)` | as `Float32` |
+| `x^y` with a float | `exp2(y * log2(x))`, 1.2e-5 for `y` up to 4 in magnitude; a NaN for a negative `x` and for a NaN | as `Float32` |
+| `sinh`, `cosh` | from `expm1`, `exp` and `inv`, 1.2e-5 | as `Float32` |
+| `asinh`, `acosh`, `atanh` | from `log1p`, `sqrt` and `inv`, 3e-6; a NaN outside their domains | as `Float32` |
+| `atan`, `atan(y, x)`, `asin`, `acos` | a quotient and a polynomial, within 3e-6 of the value | as `Float32` |
 
 Powers take an integer that is known when the kernel is compiled, and are
 products: `x^8` is three. `IRON.inverse_sqrt(x)` is `1 / sqrt(x)` and
 `IRON.logistic(x)` is `1 / (1 + exp(-x))`, on the host too. With NNlib loaded,
 `NNlib.sigmoid` of a vector is `logistic`, and `NNlib.tanh_fast` is
 `1 - 2 / (exp(2x) + 1)`, which is faster than `tanh` and within 5e-6 of the
-value, not a relative 1e-5. A function of `BFloat16` lanes that is computed as
-`Float32` works for 16 lanes only.
+value, not a relative 1e-5. `NNlib.swish` and `NNlib.gelu_tanh` of `BFloat16` lanes
+take 16 or 32 and are within a last place too, down to `x = -87` and `x = -10`: a
+smaller `x` is taken as that, and gives about `-1e-36` and `-1e-37`.
+
+The functions that are within a last place are not always the nearest `BFloat16`,
+which would take several times as long: convert to `Float32` lanes for more. They
+take 32 lanes in the time of 16. A function of 32 `BFloat16` lanes that is computed
+as `Float32` is computed in two halves.
+
+`@fastmath` makes `tanh`, `exp` and `exp2` of `BFloat16` lanes the approximations that the
+vector unit has instructions for, right to about four bits:
+
+```julia
+@fastmath c .= tanh.(a)
+```
+
+| `@fastmath` | relative error | 1024 elements, NPU2 (Strix) | without `@fastmath` |
+|:------------|:---------------|:---------------------------|:--------------------|
+| `tanh` | 8.2%, 1.8% beyond one | 137 cycles | 3365 cycles |
+| `exp` | 8.6% up to 10 in magnitude, 36% up to 87 | 111 cycles | 2533 cycles |
+| `exp2` | 6.2% | 137 cycles | 2376 cycles |
+
+It changes no other function of a vector and none of a number. A `sigmoid` or a softmax gets
+no coarse version by it: write one with these functions where four bits are enough.
 
 Three things differ from the host:
 
 - The negation of a zero is a positive zero, so nothing here gives a negative
   zero.
-- The unit's arithmetic takes a subnormal number as zero.
+- The unit's arithmetic takes a subnormal number as zero. `tanh` of `BFloat16`
+  lanes gives a zero of either sign for these, for `floatmin` and for `-0.0`.
 - Nothing is an error: `sqrt` of a negative lane is a NaN, and a float that an
   integer type cannot hold converts to an unspecified integer.
 

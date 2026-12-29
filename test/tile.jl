@@ -174,6 +174,10 @@ module TileKernels
         how === :bias && (c = c .+ S(9))
         how === :indexed && (w[3, 3] = Int8(1))
         c = nt.muladd_rounded(w, xs, c; shift = how === :computed ? n : shift)
+        how in (:relu, :twice) && (c = max.(c, S(0)))
+        how === :twice && (c = min.(c .- S(3), S(40)))
+        # A column of ones that is repeated has no other lanes than its own.
+        how === :column && (c = c .+ ones(S, 32, 1))
         nt.store(y, (nt.bid(2), nt.bid(1)), S === Int16 ? shift_round_saturate.(Int8, c, 4) : c)
         return nothing
     end
@@ -535,6 +539,18 @@ module TileKernels
         return nothing
     end
 
+    # Tiles that may have more rows than their arrays, on all three streams of a core. A sum over
+    # the rows needs the others to be zeros.
+    function small_images!(y, x, s, mode, tiles)
+        j = nt.bid(1)
+        t = nt.load(x, (1, j), tiles; padding_mode = mode)
+        nt.store(y, (1, j), t .+ nt.load(s, (1, 1), tiles) .+ sum(t; dims = 1))
+        return nothing
+    end
+    nt.memory_tile_padding(::typeof(small_images!)) = true
+    # The same without memory tiles that pad.
+    small_images_by_host!(args...) = small_images!(args...)
+
     const HINTED_LOAD_LINE = @__LINE__() + 2
     function hinted_load!(y, x, tiles)
         nt.store(y, (1, nt.bid(1)), nt.load(x, (1, nt.bid(1)), tiles; latency = 1))
@@ -637,6 +653,31 @@ module TileKernels
         for i in 1:nt.num_tiles(w, 1, (rows, parts))
             nt.store(y, (i, j), nt.load(w, (i, 1), (rows, parts)) * xs)
         end
+        return nothing
+    end
+
+    # Products added to a new tile in the ways of `how`: with
+    # `:zeros` and `:twice` the first sums start at zero, and otherwise a core reads what is there.
+    function started!(y, w, x, how, T, tiles)
+        tm, tn, tk = tiles
+        j = nt.bid(1)
+        ws, xs = nt.load(w, (1, 1), (tm, tk)), nt.load(x, (1, j), (tk, tn))
+        start = how === :ones ? ones(T, tm, tn) : zeros(T, tm, tn)
+        sums = muladd(ws, xs, start)
+        how === :twice && (sums = muladd(ws, xs, sums))
+        how === :read && (sums = sums .+ start)
+        nt.store(y, (1, j), sums)
+        return nothing
+    end
+    # The sums of a loop start at zero before it.
+    function started_before!(y, w, x, T, tiles)
+        tm, tn, tk = tiles
+        j = nt.bid(1)
+        sums = zeros(T, tm, tn)
+        for p in 1:nt.num_tiles(w, 2, (tm, tk))
+            sums = muladd(nt.load(w, (1, p), (tm, tk)), nt.load(x, (p, j), (tk, tn)), sums)
+        end
+        nt.store(y, (1, j), sums)
         return nothing
     end
 
@@ -906,6 +947,7 @@ module TileKernels
     scaled_sum(a, b) = a .* 0.5f0 .+ b
     narrowed_sum(a, b) = Int8.(a .+ b)
     doubled16(a, b) = twice16.(a) .+ b
+    exp_quotient(a, b) = exp.(a) ./ (b .+ 1)
     twice16(v::IRON.Vec{16}) = v + v
 
     # Three broadcasts one after the other: the first is read by the other
@@ -1862,7 +1904,7 @@ end
         kernel = IRON.tile_kernel(TileKernels.broadcast_of!, argtypes)
         code(; options...) = IRON.generate_mlir(IRON.canonical_program(IRON.TileDesign([IRON.core_plan(kernel, IRON.design_streams([kernel]))])); options...)
         plain = code(; unroll = false)
-        @test count("vector.load", plain) < count("vector.load", code())
+        @test count(r"(vector|llvm)\.load", plain) < count(r"(vector|llvm)\.load", code())
     end
 
     @testset "the transfers of a few iterations of a loop are waited for together" begin
@@ -1902,8 +1944,9 @@ end
     end
 
     @testset "lanes of a broadcast" begin
-        # The lanes of the vectors of the broadcast of `f` over tiles of `T`.
-        function lanes(f, T, shape; O = T)
+        # The lanes of the vectors of the broadcast of `f` over tiles of `T`, all the same but
+        # where a function computes 32 lanes in halves, which gives `pick` two numbers.
+        function lanes(f, T, shape; O = T, pick = only)
             A = nt.TileArray{T, 2}
             kernel = IRON.tile_kernel(
                 TileKernels.broadcast_of!, Tuple{nt.TileArray{O, 2}, A, A, typeof(nt.Constant(f)), typeof(nt.Constant(shape))}
@@ -1915,12 +1958,13 @@ end
                     V isa DataType && V <: IRON.Vec && push!(found, IRON.lanes(V))
                 end
             end
-            return only(unique(found))
+            return pick(unique(found))
         end
         # As many as fill a vector register with the widest element type.
         @test lanes(TileKernels.relu_sum, Int8, (64, 16)) == 64
         @test lanes(TileKernels.relu_sum, Int16, (64, 16)) == 32
         @test lanes(TileKernels.relu_sum, BFloat16, (64, 16)) == 32
+        @test lanes(TileKernels.exp_quotient, BFloat16, (64, 16); pick = maximum) == 32
         @test lanes(TileKernels.relu_sum, Float32, (64, 16)) == 16
         @test lanes(TileKernels.relu_sum, Int32, (64, 16)) == 16
         @test lanes(TileKernels.difference, Int16, (32, 16)) == 32
@@ -2179,6 +2223,15 @@ end
             @test design.streams.strips == strips && isempty(only(design.plans).work) == (how !== :indexed)
         end
         @test_throws "a multiple of 16" turned(:adjoint, (24, 16, 64))
+        # Sums that start at zero do so in registers, and the zeros are not written. Zeros that
+        # something else reads are, and those before a loop.
+        F32, B16 = nt.TileArray{Float32, 2}, nt.TileArray{BFloat16, 2}
+        for (S, T, Out) in ((Int32, I8, I32), (Float32, B16, F32)), (how, count) in ((:zeros, 1), (:twice, 1), (:ones, 0), (:read, 0))
+            started = IRON.tile_kernel(TileKernels.started!, Tuple{Out, T, T, typeof(nt.Constant(how)), Type{S}, C})
+            @test length(only(IRON.kernels_design([started]).plans).fresh) == count
+        end
+        before = IRON.tile_kernel(TileKernels.started_before!, Tuple{I32, I8, I8, Type{Int32}, C})
+        @test isempty(only(IRON.kernels_design([before]).plans).fresh)
         # Sums that every product rounds are in strips, with what is rounded to `Int8` at the end.
         rounded(S, how = :plain; shift = 5) = IRON.kernels_design(
             [IRON.tile_kernel(TileKernels.int8_rounded!, Tuple{I8, I8, I8, Int, Type{S}, typeof(nt.Constant(how)), typeof(nt.Constant(shift))})]
@@ -2187,6 +2240,19 @@ end
             design = rounded(S, how)
             @test design.streams.strips == ((64, 16), (32, 64), (32, 16)) && isempty(only(design.plans).work)
         end
+        # A broadcast over whole tiles in strips takes their elements as they are in memory.
+        for S in (Int8, Int16), (how, straight) in ((:plain, 0), (:relu, 2), (:twice, 2), (:column, 0))
+            plan = only(rounded(S, how).plans)
+            @test length(plan.straight) == straight && plan.straight ⊆ plan.strips
+        end
+        # Products that start at zero are not made one loop with others.
+        started = IRON.tile_kernel(TileKernels.started!, Tuple{I32, I8, I8, typeof(nt.Constant(:twice)), Type{Int32}, C})
+        plan = only(IRON.kernels_design([started]).plans)
+        products = IRON.RegionIR.Op[]
+        IRON.RegionIR.walk(op -> string(IRON.RegionIR.kind(ir(plan), op)) == "nputile.mac" && push!(products, op), ir(plan))
+        first_one, second = products
+        @test haskey(plan.fresh, first_one) && !haskey(plan.fresh, second)
+        @test !IRON.same_plan(plan, first_one, second, Dict())
         @test_throws "Exact sums, of `Int32`, take `muladd(a, b, c)`" rounded(Int32)
         @test_throws "sums of `Int8` or `Int16`" rounded(Float32)
         @test_throws "is not a constant, but it is part of the code of a core: write a number" rounded(Int8, :computed)
@@ -2436,6 +2502,48 @@ end
 # which needs the tools and no device. So it is a test of the runs without
 # the NPU (`IRON_TEST_NPU=0`, or a machine without one), and left out of the
 # runs with it, which hold the device and are not to build while they do.
+npu_present() || @testset "rows that memory tiles pad and cut" begin
+    function design(kernel!, T, rows; columns = 256, tiles = (64, 8), same = false, memory = nothing)
+        array(n) = memory === nothing ? host_array(zeros(T, rows, n)) :
+            IRON.first_elements(host_array(zeros(T, memory, n)), (rows, n), nt.PaddingMode.Zero)
+        x = array(columns)
+        y, s = same ? x : array(columns), array(tiles[2])
+        arguments = (y, x, s, nt.Constant(nt.PaddingMode.Zero), nt.Constant(tiles))
+        grid = (cld(columns, tiles[2]),)
+        return sprint(io -> nt.report(io, kernel!, arguments...; grid)), sprint(io -> IRON.@device_code_design io = io @npu grid = grid kernel!(arguments...))
+    end
+    padded(text) = count("const_pad_after = ", text)
+    by_memory_tiles((report, _)) = count("and a memory tile", report)
+    report, text = found = design(TileKernels.small_images!, BFloat16, 28)
+    @test by_memory_tiles(found) == 3
+    @test count("the host has 28 of its 64 rows, and a memory tile adds the others", report) == 2
+    @test count("the host has 28 of its 64 rows, and a memory tile leaves out the others", report) == 1
+    # The array is not padded, but for columns that it does not have.
+    @test !occursin("array padded", report)
+    @test occursin("array padded (28, 253) -> (28, 256)", first(design(TileKernels.small_images!, BFloat16, 28; columns = 253)))
+    # 36 elements of 16 bits behind each column.
+    @test occursin("const_pad_after = 36", text)
+    # Without the method for the kernel the host pads.
+    found = design(TileKernels.small_images_by_host!, BFloat16, 28)
+    @test by_memory_tiles(found) == 0 && padded(last(found)) == 0
+    @test !occursin("the host pads its rows", first(found))
+    # So it does what a memory tile cannot, and the report says why: rows that are no whole words, and more
+    # than 63 words of zeros. Of those a store has its rows left out all the same.
+    halves = design(TileKernels.small_images!, BFloat16, 27)
+    @test by_memory_tiles(halves) == 0 && count("the host pads its rows, not a memory tile: 27 rows are not whole words", first(halves)) == 3
+    few = design(TileKernels.small_images!, Float32, 60; tiles = (128, 4))
+    @test by_memory_tiles(few) == 1 && count("a memory tile adds up to 63 words", first(few)) == 2
+    @test by_memory_tiles(design(TileKernels.small_images!, Float32, 65; tiles = (128, 4))) == 3
+    @test by_memory_tiles(design(TileKernels.small_images!, BFloat16, 64)) == 0
+    @test by_memory_tiles(design(TileKernels.small_images!, BFloat16, 28; same = true)) == 3
+    # Arrays with memory for more rows have their padding there.
+    for memory in (64, 128)
+        report, text = design(TileKernels.small_images!, BFloat16, 28; memory)
+        @test !occursin("memory tile", report) && !occursin("array padded", report) && !occursin("copied for every launch", report)
+        @test padded(text) == 0
+    end
+end
+
 npu_present() || @testset "what a kernel compiles to" begin
     # Arrays without a device buffer: nothing here is launched.
     y, x = host_array(zeros(BFloat16, 128, 64)), host_array(zeros(BFloat16, 128, 64))
@@ -2530,6 +2638,24 @@ if npu_present()
                 quiet(() -> @npu grid = (4,) TileKernels.doubled_groups!(y, x, groups, nt.Constant((64, 4, last))))
                 by = [Float32(groups >= 3 && c > 16 * (groups - 1) ? last : 2) for _ in 1:1, c in axes(X, 2)]
                 @test Array(y) == BFloat16.(by .* Float32.(X))
+            end
+            # Tiles of more rows than the arrays have, padded by memory tiles and by the host, also
+            # where the last tile has columns that the arrays do not.
+            for (T, rows, tiles) in [(BFloat16, 28, (64, 8)), (Float32, 5, (16, 16)), (Int32, 24, (32, 8)), (BFloat16, 27, (32, 8))],
+                    columns in (32 * tiles[2], 32 * tiles[2] - 3), launched! in (TileKernels.small_images!, TileKernels.small_images_by_host!)
+
+                X, S = T.(rand(rng, -4:4, rows, columns)), T.(rand(rng, -4:4, rows, tiles[2]))
+                y, x, s = NPUArray(fill(T(9), rows, columns)), NPUArray(X), NPUArray(S)
+                quiet(() -> @npu grid = (32,) launched!(y, x, s, nt.Constant(nt.PaddingMode.Zero), nt.Constant(tiles)))
+                @test Array(y) == X .+ repeat(S, 1, 32)[:, 1:columns] .+ sum(X; dims = 1)
+            end
+            # Arrays with memory for more rows, all of them or one: their elements are not one after another.
+            for memory in (64, 128), padded in ((true, true, true), (true, false, false), (false, true, false), (false, false, true))
+                X, S = BFloat16.(rand(rng, -4:4, 28, 253)), BFloat16.(rand(rng, -4:4, 28, 8))
+                array(A, more) = more ? NPUArray(A; memory = (memory, cld(size(A, 2), 8) * 8), padding = nt.PaddingMode.Zero) : NPUArray(A)
+                y, x, s = map(array, (fill(BFloat16(9), 28, 253), X, S), padded)
+                quiet(() -> @npu grid = (32,) TileKernels.small_images!(y, x, s, nt.Constant(nt.PaddingMode.Zero), nt.Constant((64, 8))))
+                @test Array(y) == X .+ repeat(S, 1, 32)[:, 1:253] .+ sum(X; dims = 1)
             end
             # A struct of arrays and numbers, whose values are the launch's.
             W, X, B = ints(64, 64), ints(64, 64), ints(64)
@@ -2938,6 +3064,42 @@ if npu_present()
             y = NPUArray{BFloat16}(undef, 64, 64)
             quiet(() -> @npu grid = (4,) TileKernels.loop_number!(y, NPUArray(X)))
             @test Array(y) == BFloat16.(10 .* Float32.(X))
+        end
+
+        @testset "products whose sums start at zero" begin
+            G = 8
+            # Products that are written out and with a loop, of one to four columns of blocks.
+            for (tm, tn, tk) in ((32, 8, 16), (16, 8, 64), (32, 16, 8), (64, 16, 48), (32, 24, 32), (48, 32, 24), (32, 32, 64), (32, 24, 72), (32, 16, 128))
+                W, X = rand(rng, Int8, tm, tk), rand(rng, Int8, tk, tn * G)
+                y, w, x = NPUArray{Int32}(undef, tm, tn * G), NPUArray(W), NPUArray(X)
+                quiet(() -> @npu grid = (G,) TileKernels.started!(y, w, x, nt.Constant(:zeros), Int32, nt.Constant((tm, tn, tk))))
+                @test Array(y) == Int32.(W) * Int32.(X)
+            end
+            for (T, S) in ((Int8, Int32), (BFloat16, Float32)), how in (:zeros, :twice, :ones, :read)
+                numbers(dims...) = T === Int8 ? rand(rng, Int8, dims...) : ints(dims...)
+                W, X = numbers(32, 32), numbers(32, 16G)
+                y, w, x = NPUArray{S}(undef, 32, 16G), NPUArray(W), NPUArray(X)
+                quiet(() -> @npu grid = (G,) TileKernels.started!(y, w, x, nt.Constant(how), S, nt.Constant((32, 16, 32))))
+                @test Array(y) == (how === :twice ? 2 : 1) .* (S.(W) * S.(X)) .+ (how === :ones)
+            end
+            W, X = rand(rng, Int8, 32, 96), rand(rng, Int8, 96, 16G)
+            y, w, x = NPUArray{Int32}(undef, 32, 16G), NPUArray(W), NPUArray(X)
+            quiet(() -> @npu grid = (G,) TileKernels.started_before!(y, w, x, Int32, nt.Constant((32, 16, 32))))
+            @test Array(y) == Int32.(W) * Int32.(X)
+        end
+
+        @testset "functions of rounded products" begin
+            W, X = rand(rng, Int8, 64, 64), rand(rng, Int8, 64, 64)
+            w, x = NPUArray(W), NPUArray(X)
+            for S in (Int8, Int16), how in (:plain, :relu, :twice, :column)
+                y = NPUArray{Int8}(undef, 64, 64)
+                quiet(() -> @npu grid = (4, 2) TileKernels.int8_rounded!(y, w, x, 0, S, nt.Constant(how), nt.Constant(9)))
+                c = clamp.((Int32.(W) * Int32.(X) .+ Int32(1 << 8)) .>> 9, typemin(S), typemax(S))
+                how in (:relu, :twice) && (c = max.(c, 0))
+                how === :twice && (c = min.(c .- 3, 40))
+                how === :column && (c = (c .+ 1) .% S)
+                @test Array(y) == (S === Int16 ? clamp.((c .+ 8) .>> 4, -128, 127) : c)
+            end
         end
 
         @testset "products of tiles" begin

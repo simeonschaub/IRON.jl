@@ -94,7 +94,7 @@ function objectfifo_op(
         dims_to_stream::Vector{Tuple{Int, Int}} = Tuple{Int, Int}[],
         dims_from_stream::Vector{Tuple{Int, Int}} = Tuple{Int, Int}[],
         consumer_type::Union{Nothing, IR.Type} = nothing,
-        consumer_depth::Integer = depth, repeat::Integer = 1,
+        consumer_depth::Integer = depth, repeat::Integer = 1, pads = nothing,
     )
     # `consumerElemType` makes the consumers receive each object as several
     # smaller ones, and `repeat_count` makes the sender send each object that
@@ -102,6 +102,10 @@ function objectfifo_op(
     optional = Pair{String, IR.Attribute}[]
     consumer_type === nothing || push!(optional, "consumerElemType" => IR.Attribute(consumer_type))
     repeat == 1 || push!(optional, "repeat_count" => i32(repeat, ctx))
+    if pads !== nothing
+        text = join(("<const_pad_before = $a, const_pad_after = $b>" for (a, b) in pads), ", ")
+        push!(optional, "padDimensions" => parse(IR.Attribute, "#aie<bd_pad_layout_array[$text]>"; context = ctx))
+    end
     # A single depth applies to both ends; an array gives the producer's and then
     # each consumer's.
     elem_number = consumer_depth == depth ? i32(depth, ctx) : IR.Attribute(

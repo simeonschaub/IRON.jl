@@ -285,20 +285,6 @@ function fast_tanh(x::Vec{N, Float32}) where {N}
 end
 fast_tanh(x::Vec{N, BFloat16}) where {N} = tanh(x)
 
-# Below this magnitude a `BFloat16` is its own hyperbolic tangent, to less than
-# half of its last place.
-const TANH_SAME = 0.0625f0
-
-# `BFloat16` lanes need no more than `fast_tanh`, which is within 5e-6 of the
-# value: that is far less than their last place for all `x` but the small ones,
-# which are the result themselves.
-function Base.tanh(x::Vec{16, BFloat16})
-    none = zero(Vec{16, Float32})
-    far = Vec{16, BFloat16}(fast_tanh(Vec{16, Float32}(x)))
-    below, above = x < bf16_constant(none, bf16_bits(TANH_SAME)), bf16_constant(none, bf16_bits(-TANH_SAME)) < x
-    return vselect(below, vselect(above, x, far), far)
-end
-
 for f in (:log, :log2, :log10, :log1p, :expm1)
     @eval Base.$f(x::Vec{N, BFloat16}) where {N} = as_float32($f, x)
 end
@@ -643,9 +629,8 @@ const FloatPower = Union{Float16, BFloat16, Float32, Float64}
 Base.:^(x::Vec{N, Float32}, y::FloatPower) where {N} = x^Vec{N, Float32}(y)
 Base.:^(x::Real, y::Vec{N, Float32}) where {N} = Vec{N, Float32}(x)^y
 Base.:^(x::Vec{N, BFloat16}, y::Vec{N, BFloat16}) where {N} = as_float32(^, x, y)
-Base.:^(x::Vec{16, BFloat16}, y::FloatPower) =
-    Vec{16, BFloat16}(Vec{16, Float32}(x)^Vec{16, Float32}(y))
-Base.:^(x::Real, y::Vec{16, BFloat16}) = Vec{16, BFloat16}(Vec{16, Float32}(x)^Vec{16, Float32}(y))
+Base.:^(x::Vec{N, BFloat16}, y::FloatPower) where {N} = as_float32(v -> v^y, x)
+Base.:^(x::Real, y::Vec{N, BFloat16}) where {N} = as_float32(v -> x^v, y)
 Base.Experimental.@overlay IRONMethodTable Base.:^(x::Float32, y::Float32) =
     lane_value(Vec{16, Float32}(x)^Vec{16, Float32}(y))
 Base.Experimental.@overlay IRONMethodTable Base.:^(x::BFloat16, y::BFloat16) =
@@ -817,48 +802,174 @@ Base.Experimental.@overlay IRONMethodTable Base.atan(y::Float32, x::Float32) =
 Base.Experimental.@overlay IRONMethodTable Base.atan(y::BFloat16, x::BFloat16) =
     convert(BFloat16, atan(convert(Float32, y), convert(Float32, x)))
 
-# --- BFloat16 lanes in one limb ----------------------------------------------------------------
+# --- BFloat16 lanes ------------------------------------------------------------------------------
 
-# A `BFloat16` has eight significant bits, so its exponential and its logarithm
-# need no product of more than one limb each: the polynomial is that of the
-# `Float32` lanes, or a shorter one, with what Horner's rule has so far rounded
-# to a `BFloat16` at every step. The result is within 0.75 units in the last
-# place of the value, where that of the `Float32` lanes, rounded, is within half
-# of one.
+# A `BFloat16` has eight significant bits, so its functions need products of one
+# limb each, but for the last steps of some polynomials. The results are within
+# one unit in the last place of the value, where those of `Float32` lanes, rounded,
+# would be within little more than half of one. One instruction multiplies 32 lanes
+# as well as 16, so these functions take both.
+const ShortLanes = Union{Vec{16, BFloat16}, Vec{32, BFloat16}}
 
-# `2^y` rounded to a `BFloat16`, for `y` between the limits of `EXP2_RANGE`, with
-# the polynomial of `exp2_scaled`.
-function short_exp2(y::Vec{16, Float32})
-    B, I = Vec{16, BFloat16}, Vec{16, Int32}
-    none = zero(y)
-    rounded = y + ROUNDER
-    k = B(rounded - ROUNDER)
-    f = B(bf16_muladd(k, bf16_constant(y, bf16_bits(-1.0f0)), y))
-    p = bf16_muladd(f, bf16_constant(y, EXP2_LEADING), none + EXP2_POLYNOMIAL[1])
-    p = bf16_muladd(B(p), f, none + EXP2_POLYNOMIAL[2])
-    p = bf16_muladd(B(p), f, none + EXP2_POLYNOMIAL[3])
-    p = bf16_muladd(B(p), f, none + EXP2_POLYNOMIAL[4])
-    bits = vreinterpret(I, p) + (vreinterpret(I, rounded) << 23)
-    return B(vreinterpret(Vec{16, Float32}, bits))
-end
+widened(x::Vec{N, BFloat16}) where {N} = Vec{N, Float32}(x)
 
-# `x` between `limits`, which are `BFloat16`s: the unit compares those lanes,
+# The number `x`, a `BFloat16`, in as many lanes as `like` has.
+short_constant(like::Vec{N}, x::Float32) where {N} = bf16_constant(zero(Vec{N, Float32}), bf16_bits(x))
+
+# `x` between `low` and `high`, which are `BFloat16`s: the unit compares those lanes,
 # which it does not for `Float32`.
-function short_limited(x::Vec{16, BFloat16}, none::Vec{16, Float32}, limits::NTuple{2, Float32})
-    low, high = bf16_constant(none, bf16_bits(limits[1])), bf16_constant(none, bf16_bits(limits[2]))
-    return min(max(x, low), high)
+short_limited(x::ShortLanes, low::Float32, high::Float32) =
+    min(max(x, short_constant(x, low)), short_constant(x, high))
+
+# The two limbs of `x`, as `bf16_limbs` gives them, but with a multiply-accumulate in
+# place of the difference, which takes the unit's adder two instructions for 32 lanes.
+function short_limbs(x::Vec{N, Float32}) where {N}
+    high = Vec{N, BFloat16}(x)
+    return high, Vec{N, BFloat16}(bf16_muladd(high, short_constant(x, -1.0f0), x))
 end
-function Base.exp2(x::Vec{16, BFloat16})
-    none = zero(Vec{16, Float32})
-    one_limb = bf16_constant(none, bf16_bits(1.0f0))
-    return short_exp2(bf16_muladd(short_limited(x, none, EXP2_RANGE), one_limb, none))
+
+# `x * y`, with `y` in two limbs.
+function short_scaled(x::ShortLanes, y::Vec{N, Float32}) where {N}
+    high, low = short_limbs(y)
+    return bf16_muladd(low, x, bf16_muladd(high, x, zero(y)))
 end
-function Base.exp(x::Vec{16, BFloat16})
-    none = zero(Vec{16, Float32})
-    limited = short_limited(x, none, EXP_RANGE)
+
+# Horner's rule from `p` on in the one limb `f` of the variable, for the coefficients `c`
+# from the highest down.
+short_horner(p::Vec{N, Float32}, f::Vec{N, BFloat16}, c::Tuple{}) where {N} = p
+short_horner(p::Vec{N, Float32}, f::Vec{N, BFloat16}, c::Tuple) where {N} =
+    short_horner(bf16_muladd(Vec{N, BFloat16}(p), f, zero(p) + c[1]), f, Base.tail(c))
+
+# A step of it, `p * (f + low) + c`, with both factors in two limbs.
+function short_step(p::Vec{N, Float32}, f::Vec{N, BFloat16}, low::Vec{N, BFloat16}, c::Float32) where {N}
+    phigh, plow = short_limbs(p)
+    return bf16_muladd(plow, f, bf16_muladd(phigh, low, bf16_muladd(phigh, f, zero(p) + c)))
+end
+
+# The polynomial of `x` from its highest coefficient, `top`, the bits of a `BFloat16`,
+# down. The last two steps, which make most of the result, have two limbs.
+function short_polynomial(x::Vec{N, Float32}, top::UInt16, c::Tuple) where {N}
+    f, low = short_limbs(x)
+    p = bf16_muladd(f, bf16_constant(x, top), zero(x) + c[1])
+    p = short_horner(p, f, Base.front(Base.front(Base.tail(c))))
+    return short_step(short_step(p, f, low, c[end - 1]), f, low, c[end])
+end
+
+# `k` and `2^f` with `y = k + f`, for the nearest integer `k` to `y`, a `BFloat16`:
+# the polynomial is that of `exp2_scaled`.
+function short_exp2(y::Vec{N, Float32}) where {N}
+    B = Vec{N, BFloat16}
+    k = B((y + ROUNDER) - ROUNDER)
+    f = B(bf16_muladd(k, short_constant(y, -1.0f0), y))
+    p = bf16_muladd(f, bf16_constant(y, EXP2_LEADING), zero(y) + EXP2_POLYNOMIAL[1])
+    return k, short_horner(p, f, Base.tail(EXP2_POLYNOMIAL))
+end
+
+# `2^k * x`, rounded, for integers `k`. The exponent of a `BFloat16` begins at its bit
+# 7, and `128k + ROUNDER` has `128k` in its low 16 bits. `x` is zero only where `k` is.
+function with_exponent(k::ShortLanes, x::Vec{N, Float32}) where {N}
+    I = Vec{N, Int16}
+    exponent = bf16_muladd(k, short_constant(x, 128.0f0), zero(x) + ROUNDER)
+    bits = vreinterpret(I, Vec{N, BFloat16}(x)) + (vreinterpret(Vec{N, Int32}, exponent) % Int16)
+    return vreinterpret(Vec{N, BFloat16}, bits)
+end
+
+# `x` where it is positive infinity or a NaN, and `value` elsewhere, for negative infinity too.
+unless_infinite(value::V, x::V) where {V <: ShortLanes} = vselect(x < short_constant(x, Inf32), value, x)
+
+# `x * log2(e)`, the power of two that `exp(x)` is.
+function power_of_two(x::Vec{N, BFloat16}) where {N}
+    none = zero(Vec{N, Float32})
     e1, e2, e3 = vector_limbs(none, LOG2_E)
-    return short_exp2(bf16_muladd(limited, e1, bf16_muladd(limited, e2, bf16_muladd(limited, e3, none))))
+    return bf16_muladd(x, e1, bf16_muladd(x, e2, bf16_muladd(x, e3, none)))
 end
+
+Base.exp(x::ShortLanes) = with_exponent(short_exp2(power_of_two(short_limited(x, EXP_RANGE...)))...)
+Base.exp2(x::ShortLanes) = with_exponent(short_exp2(widened(short_limited(x, EXP2_RANGE...)))...)
+
+# tanh(x) = x p(x^2 - 5) up to the limit, from which on it rounds to one.
+# (`dev/transcendental_coefficients.jl`.)
+const SHORT_TANH_LIMIT = 3.484375f0
+const SHORT_TANH_MIDDLE = 5.0f0
+const SHORT_TANH_TOP = 0xb49a
+const SHORT_TANH_POLY = (
+    4.3743044f-6, -1.905245f-5, 3.5396148f-5, -0.00048473635f0,
+    0.005175456f0, -0.039892215f0, 0.43689278f0,
+)
+function Base.tanh(x::ShortLanes)
+    x = short_limited(x, -SHORT_TANH_LIMIT, SHORT_TANH_LIMIT)
+    return typeof(x)(short_scaled(x, short_polynomial(short_square(x, -SHORT_TANH_MIDDLE), SHORT_TANH_TOP, SHORT_TANH_POLY)))
+end
+
+# x^2 + c
+short_square(x::Vec{N, BFloat16}, c::Float32) where {N} = bf16_muladd(x, x, zero(Vec{N, Float32}) + c)
+
+# 1 / (1 + exp(-x)) is exp(min(x, 0)) h(|x|) with h(a) = 1 / (1 + exp(-a)), so that it
+# is as accurate where it is small. h is a polynomial of `a - middle`, up to the
+# limit from which on it is one. (`dev/transcendental_coefficients.jl`.)
+const SHORT_LOGISTIC_LIMIT = 7.0f0
+const SHORT_LOGISTIC_MIDDLE = 3.0f0
+const SHORT_LOGISTIC_TOP = 0x3819
+const SHORT_LOGISTIC_POLY = (
+    -0.00020578002f0, -0.00046917464f0, 0.0061483947f0,
+    -0.021426033f0, 0.04435438f0, 0.95300305f0,
+)
+
+# `k` and `l` with `2^k * l` the logistic function of `x`, for `y` with
+# `2^y = exp(min(x, 0))` and `top` and `p` the polynomial for `h` of `a`, the magnitude of `x`.
+function logistic_parts(y::Vec{N, Float32}, a::Vec{N, BFloat16}, middle::Float32, top::UInt16, p::Tuple) where {N}
+    k, power = short_exp2(y)
+    phigh, plow = short_limbs(power)
+    h = short_polynomial(Vec{N, Float32}(a) - middle, top, p)
+    hhigh, hlow = short_limbs(h)
+    return k, bf16_muladd(plow, hhigh, bf16_muladd(phigh, hlow, bf16_muladd(phigh, hhigh, zero(y))))
+end
+function logistic_parts(x::ShortLanes)
+    y = power_of_two(short_limited(x, -LOGISTIC_LIMIT, 0.0f0))
+    a = min(max(x, -x), short_constant(x, SHORT_LOGISTIC_LIMIT))
+    return logistic_parts(y, a, SHORT_LOGISTIC_MIDDLE, SHORT_LOGISTIC_TOP, SHORT_LOGISTIC_POLY)
+end
+logistic(x::ShortLanes) = with_exponent(logistic_parts(x)...)
+
+# `x * logistic(x)`, rounded once.
+function swish(x::ShortLanes)
+    k, l = logistic_parts(x)
+    return unless_infinite(with_exponent(k, short_scaled(max(x, short_constant(x, -LOGISTIC_LIMIT)), l)), x)
+end
+
+# `x * (1 + tanh(sqrt(2/pi) * (x + 0.044715x^3))) / 2`, rounded once. It is `x` times the
+# logistic function of `u` with `exp(u) = 2^v` and `v = x * (c + d * x^2)`. From an `x` of 3.5
+# on that function is one, and `x` below -10, where the result is -1e-37, is taken as -10.
+# The polynomial is one of the magnitude of `v`, not of `u`.
+const GELU_RANGE = (-10.0f0, 3.5f0)
+const GELU_C = sqrt(8 / big(pi)) / log(big(2))
+const GELU_LIMBS = constant_limbs(GELU_C, 2)
+const GELU_CUBE = constant_limbs(GELU_C * big"0.044715", 2)
+const SHORT_GELU_LIMIT = 10.0f0
+const SHORT_GELU_MIDDLE = 4.0f0
+const SHORT_GELU_TOP = 0x368c
+const SHORT_GELU_POLY = (
+    -4.12399f-5, -5.1689007f-5, 0.0021576649f0,
+    -0.012334687f0, 0.0381561f0, 0.9416948f0,
+)
+function gelu_tanh(x::ShortLanes)
+    limited = max(x, short_constant(x, GELU_RANGE[1]))
+    near = min(limited, short_constant(x, GELU_RANGE[2]))
+    none = zero(widened(x))
+    high, low = short_limbs(bf16_muladd(near, near, none))
+    c, d = vector_limbs(none, GELU_LIMBS), vector_limbs(none, GELU_CUBE)
+    # c + d x^2, the larger part of `c` last.
+    slope = bf16_muladd(high, d[1], bf16_muladd(low, d[1], bf16_muladd(high, d[2], widened(c[2])))) + widened(c[1])
+    y = short_scaled(near, slope)
+    v = typeof(x)(y)
+    a = min(max(v, -v), short_constant(x, SHORT_GELU_LIMIT))
+    k, l = logistic_parts(negative_part(y), a, SHORT_GELU_MIDDLE, SHORT_GELU_TOP, SHORT_GELU_POLY)
+    return unless_infinite(with_exponent(k, short_scaled(limited, l)), x)
+end
+
+# `min(y, 0)`: a negative float is a negative integer.
+negative_part(y::Vec{N, Float32}) where {N} =
+    vreinterpret(Vec{N, Float32}, min(vreinterpret(Vec{N, Int32}, y), zero(Vec{N, Int32})))
 
 # log(1 + r) = r + r^2 u(r) for r in [sqrt(1/2) - 1, sqrt(2) - 1], within a
 # relative 6.1e-5: u from its highest coefficient, a `BFloat16`, down.
@@ -866,18 +977,26 @@ end
 const SHORT_LOG_TOP = 0x3e37
 const SHORT_LOG_POLY = (-0.27004477f0, 0.33569735f0, -0.4995304f0)
 
-function Base.log(x::Vec{16, BFloat16})
-    B = Vec{16, BFloat16}
-    wide = Vec{16, Float32}(x)
-    none = zero(wide)
-    e, r, bits = log_split(wide)
-    # `r` has the bits of `x` that follow its first, so it is a `BFloat16`.
+# The bits of the smallest `m`, 0.7109375, and the sign and exponent of a `BFloat16`.
+const SHORT_LOG_LOW = 0x3f36 % Int16
+const SHORT_EXPONENT = 0xff80 % Int16
+const LN2_OVER_128 = constant_limbs(log(big(2)) / 128, 2)
+
+# log(x) = k log(2) + log(1 + r) for `x = 2^k * (1 + r)`.
+function Base.log(x::ShortLanes)
+    B, I, none = typeof(x), Vec{lanes(typeof(x)), Int16}, zero(widened(x))
+    bits = vreinterpret(I, x)
+    # `128k`, where the exponent is in the bits, is a `BFloat16` too, and `r` is one.
+    exponent = (bits - SHORT_LOG_LOW) & SHORT_EXPONENT
+    k, r = B(exponent), widened(vreinterpret(B, bits - exponent)) - 1.0f0
     f = B(r)
-    u = bf16_muladd(f, bf16_constant(wide, SHORT_LOG_TOP), none + SHORT_LOG_POLY[1])
-    u = bf16_muladd(B(u), f, none + SHORT_LOG_POLY[2])
-    u = bf16_muladd(B(u), f, none + SHORT_LOG_POLY[3])
-    u = bf16_muladd(B(u), f, none)
+    u = bf16_muladd(f, bf16_constant(none, SHORT_LOG_TOP), none + SHORT_LOG_POLY[1])
+    u = short_horner(u, f, (SHORT_LOG_POLY[2], SHORT_LOG_POLY[3], 0.0f0))
     l = bf16_muladd(B(u), f, r)
-    k, step = B(e), vector_limbs(wide, LN2)
-    return B(log_special(bits, bf16_muladd(k, step[1], bf16_muladd(k, step[2], l))))
+    step = vector_limbs(none, LN2_OVER_128)
+    value = unless_infinite(B(bf16_muladd(k, step[1], bf16_muladd(k, step[2], l))), x)
+    # Zero and subnormal numbers count as zero; what is below them has no logarithm.
+    least = floatmin(Float32)
+    value = vselect(x < short_constant(x, least), short_constant(x, -Inf32), value)
+    return vselect(x <= short_constant(x, -least), short_constant(x, NaN32), value)
 end

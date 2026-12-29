@@ -41,6 +41,77 @@ function chosen_view!(a, b, Cursor)
     return nothing
 end
 
+# The lanes of `a` plus those of `b`, 32 at a time, through cursors.
+function adds_through_cursors!(a, b, c)
+    vstore!(vload(Vec{32, BFloat16}, IRON.cursor(a, 0)) + vload(Vec{32, BFloat16}, IRON.cursor(b, 0)), IRON.cursor(c, 0))
+    return nothing
+end
+
+# Loops whose subscripts are and are not those of a pointer that is stepped.
+function adds_columns!(a::Tile{Int32, Tuple{M, N}}, b, c) where {M, N}
+    for j in 1:N, i in 1:16:M
+        vstore!(vload(Vec{16, Int32}, a, i, j) + vload(Vec{16, Int32}, b, i, j), c, i, j)
+    end
+    return nothing
+end
+function copies_planes!(a::Tile{Int32, Tuple{M, N, K}}, b, c) where {M, N, K}
+    for k in 1:K, j in 1:N, i in 1:16:M
+        vstore!(vload(Vec{16, Int32}, a, i, j, k), c, i, j, k)
+    end
+    return nothing
+end
+function copies_unaligned!(a::Tile{Int32, Tuple{M, N}}, b, c) where {M, N}
+    for i in 1:8:(M - 15)
+        vstore!(vload(Vec{16, Int32}, a, i, 1), c, 1, 1)
+    end
+    return nothing
+end
+function copies_squares!(a::Tile{Int32, Tuple{M, N}}, b, c) where {M, N}
+    for i in 0:1
+        vstore!(vload(Vec{16, Int32}, a, 16 * i * i + 1, 1), c, 1, 1)
+    end
+    return nothing
+end
+function copies_two!(a::Tile{Int32, Tuple{M, N}}, b, c) where {M, N}
+    for i in 1:32:M
+        vstore!(vload(Vec{16, Int32}, a, i, 1), c, i, 1)
+        vstore!(vload(Vec{16, Int32}, a, i + 16, 1), c, i + 16, 1)
+    end
+    return nothing
+end
+
+# Vectors of two registers from 64 bytes past a multiple of their size on.
+function copies_wide!(a::Tile{Int32, Tuple{M, N}}, b, c) where {M, N}
+    for i in 17:32:(M - 31)
+        vstore!(vload(Vec{32, Int32}, a, i, 1), c, i, 1)
+    end
+    return nothing
+end
+function copies_wide_cursor!(a, b, c)
+    vstore!(vload(Vec{32, Int32}, IRON.cursor(a, 16)), IRON.cursor(c, 16))
+    return nothing
+end
+function copies_half!(a::Tile{Int32, Tuple{M, N}}, b, c) where {M, N}
+    for i in 1:8:M
+        vstore!(vload(Vec{8, Int32}, a, i, 1), c, i, 1)
+    end
+    return nothing
+end
+
+# A loop that carries a sum next to its pointers, from a column that the core reads, and that
+# loads from a view and stores where it loads.
+function sums_column!(a::Tile{Int32, Tuple{M, N}}, b, c) where {M, N}
+    j = Int(@inbounds b[1, 1])
+    part = IRON.tile_view(Tile{Int32, Tuple{32}}, a, 32)
+    sum = zero(Vec{16, Int32})
+    for i in 1:16:32
+        sum += vload(Vec{16, Int32}, a, i, j)
+        vstore!(vload(Vec{16, Int32}, c, i, 1) + vload(Vec{16, Int32}, part, i), c, i, 1)
+    end
+    vstore!(sum, c, 1, 2)
+    return nothing
+end
+
 # A core program: hold one output tile across `KT` input pairs.
 function accumulate_core(a, b, c, ::Val{KT}) where {KT}
     ct = acquire!(c)
@@ -331,6 +402,56 @@ end
     @test_throws "no transpose for" lower(wide_transpose, Tuple{T16, T16})
 end
 
+# The code of a core that calls `kernel` with two tiles `T` of input and one of output.
+function core_code(kernel, T)
+    fa, fb, fc = ObjectFifo{T}("a"), ObjectFifo{T}("b"), ObjectFifo{T}("c")
+    rt = Runtime()
+    start!(rt, Worker(kernel, [consumer(fa), consumer(fb), producer(fc)]))
+    fill!(rt, producer(fa), 1)
+    fill!(rt, producer(fb), 2)
+    drain!(rt, consumer(fc), 3)
+    return generate_mlir(Program(npu2, rt, [T, T, T]))
+end
+
+@testset "stores through cursors" begin
+    # `aiecc` would take a store that says nothing of its alignment apart.
+    ir = core_code(adds_through_cursors!, Tile{BFloat16, Tuple{32}})
+    @test count("llvm.load", ir) == 2 && count(r"\"llvm.store\".*alignment = 64", ir) == 1
+end
+
+@testset "the code of an address is the same each time" begin
+    # The cache of designs goes by it, and values have another hash each time. The address of
+    # a plane and that of a column in it are two terms.
+    codes = [core_code(copies_planes!, Tile{Int32, Tuple{32, 4, 4}}) for _ in 1:20]
+    @test allequal(codes) && count("llvm.load", codes[1]) == 1
+end
+
+@testset "the alignment of accesses through pointers" begin
+    # Of a vector of two registers only one is known to be aligned, in loops and through
+    # cursors, and of a smaller vector its size.
+    for (kernel, bytes) in ((copies_wide!, 64), (copies_wide_cursor!, 64), (copies_half!, 32))
+        ir = core_code(kernel, Tile{Int32, Tuple{128, 2}})
+        @test count(Regex("\"llvm\\.(load|store)\".*alignment = $bytes "), ir) == count(r"llvm\.(load|store)", ir) == 2
+    end
+end
+
+@testset "pointers that loops carry" begin
+    T = Tile{Int32, Tuple{32, 4}}
+    ir = core_code(adds_columns!, T)
+    @test count("llvm.load", ir) == 2 && count("llvm.store", ir) == 1
+    @test !occursin("vector.load", ir) && !occursin("vector.store", ir)
+    # An address that is not known to be aligned, one that is not linear, and two that are
+    # a constant apart.
+    for kernel in (copies_unaligned!, copies_squares!, copies_two!)
+        ir = core_code(kernel, T)
+        @test occursin("vector.load", ir) && !occursin("llvm.load", ir)
+    end
+    # Pointers for `a`, for the view of it, and one for the load from `c` and the store there.
+    ir = core_code(sums_column!, T)
+    @test occursin(r"iter_args\(.*\) -> \(vector<16xi32>, !llvm.ptr, !llvm.ptr, !llvm.ptr\)", ir)
+    @test count("llvm.load", ir) == 3 && count("llvm.store", ir) == 1
+end
+
 @testset "multi-tile designs" begin
     # A view whose place in its buffer is lost is refused.
     for cursors in (true, false)
@@ -526,6 +647,76 @@ end
     @test_throws "not a positive whole number of 32-bit words" generate_mlir(program(2048, [-256, 256]))
     @test_throws "not a positive whole number of 32-bit words" generate_mlir(program(8192, [1026, 1024]; T = Bytes))
     @test_throws "not a positive whole number of 32-bit words" generate_mlir(program(1 << 23, [1 << 20 + 1, 256]))
+end
+
+@testset "memory tiles that pad and cut runs" begin
+    Host, Core = Tile{Int16, Tuple{8 * 28}}, Tile{Int16, Tuple{8 * 64}}
+    pass_on!(a, b) = (copyto!(b, a); nothing)
+    # Two workers on one link: 8 runs of 28 elements from the host for each, which have 64 at a core.
+    function program(; resize = 28 => 64, options...)
+        rt = Runtime()
+        of_in = ObjectFifo{Tile{Int16, Tuple{2 * 8 * 28}}}("in")
+        of_out = ObjectFifo{Tile{Int16, Tuple{2 * 8 * 64}}}("out"; resize = 64 => 28)
+        ins = [ObjectFifo{Core}("in$i"; resize, options...) for i in 1:2]
+        outs = [ObjectFifo{Core}("out$i") for i in 1:2]
+        foreach((a, b) -> start!(rt, Worker(pass_on!, [consumer(a), producer(b)])), ins, outs)
+        link!(rt, of_in => ins)
+        link!(rt, outs => of_out)
+        fill!(rt, producer(of_in), 1)
+        drain!(rt, consumer(of_out), 2)
+        return Program(npu2, rt, [Tile{Int16, Tuple{2 * 8 * 28}}, Tile{Int16, Tuple{2 * 8 * 28}}])
+    end
+    # What the memory tile sends, by the lowering of `aiecc`: for each buffer descriptor of the FIFO
+    # `name`, the elements of its object in their order, with 0 for one of padding.
+    function sent(text, name)
+        lowered = read(
+            pipeline(`$(IRON.mlir_aie_jll.artifact_dir)/bin/aie-opt --aie-place-tiles --aie-objectFifo-stateful-transform`; stdin = IOBuffer(text)), String,
+        )
+        numbers(s) = parse.(Int, (m.match for m in eachmatch(r"\d+", s)))
+        found = Vector{Int}[]
+        for m in eachmatch(Regex("aie\\.dma_bd\\(%$(name)_*buf\\d+ : memref<\\w+> offset = (\\d+) len = (\\d+) sizes = \\[(.*?)\\] strides = \\[(.*?)\\](.*)\\)"), lowered)
+            offset, len = parse(Int, m[1]), parse(Int, m[2])
+            (runs, from), (apart, _) = numbers(m[3]), numbers(m[4])
+            after = last([0; numbers(m[5])])
+            elements = Int[]
+            for r in 1:runs
+                append!(elements, offset + (r - 1) * apart .+ (1:from))
+                append!(elements, zeros(Int, after))
+            end
+            # The hardware goes on until it has sent `len`: with more than the walk has, it starts again.
+            push!(found, [elements[mod1(k, length(elements))] for k in 1:len])
+        end
+        return found
+    end
+    text = generate_mlir(program())
+    # The part of each core, 28 of 64 elements in a run, and zeros behind them.
+    padded(first) = reduce(vcat, ([first + 28 * (r - 1) .+ (1:28); zeros(Int, 36)] for r in 1:8))
+    @test sort(unique(sent(text, "in__cons"))) == [padded(0), padded(8 * 28)]
+    # The results of each core, without the last 36 elements of a run.
+    cut(first) = reduce(vcat, (first + 64 * (r - 1) .+ (1:28) for r in 1:8))
+    @test sort(unique(sent(text, "out"))) == [cut(0), cut(8 * 64)]
+    @test_throws "are not whole 32-bit words" program(; resize = 27 => 64)
+    @test_throws "not a whole number of runs of 60 elements" program(; resize = 28 => 60)
+    @test_throws "takes no `to_stream`, `consumer` or `repeat`" program(; repeat = 2)
+    # At most 63 words of zeros.
+    @test_throws "cannot send 1 runs of 224 elements" begin
+        rt = Runtime()
+        of_in, of_core = ObjectFifo{Host}("in"), ObjectFifo{Core}("core"; resize = 224 => 512)
+        of_out = ObjectFifo{Core}("out")
+        start!(rt, Worker(pass_on!, [consumer(of_core), producer(of_out)]))
+        link!(rt, of_in => of_core)
+        fill!(rt, producer(of_in), 1)
+        drain!(rt, consumer(of_out), 2)
+        generate_mlir(Program(npu2, rt, [Host, Core]))
+    end
+    @test_throws "so it must be the output of a link" begin
+        rt = Runtime()
+        of_in, of_out = ObjectFifo{Core}("in"; resize = 28 => 64), ObjectFifo{Core}("out")
+        start!(rt, Worker(pass_on!, [consumer(of_in), producer(of_out)]))
+        fill!(rt, producer(of_in), 1)
+        drain!(rt, consumer(of_out), 2)
+        generate_mlir(Program(npu2, rt, [Core, Core]))
+    end
 end
 
 @testset "unsupported multi-tile designs are rejected" begin

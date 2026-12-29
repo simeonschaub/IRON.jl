@@ -231,17 +231,18 @@ function same_core_code(a::TileKernel, b::TileKernel)
 end
 
 """
-    compiled_tile_design(kernels; options, held = 1, kept = false) -> CompiledTileDesign
+    compiled_tile_design(kernels; options, held = 1, kept = false, borders = NO_BORDERS) -> CompiledTileDesign
 
 The design that runs `kernels` (analyzed tile kernels) with the
 [`TileOptions`](@ref) given, compiled, whose memory
 tiles hold `held` tiles of a row (see [`launch_held`](@ref)), and, with `kept`, keep what the
-cores of a column share (see [`launch_kept`](@ref)). A design
-that does not fit a core is an error that names what does not fit.
+cores of a column share (see [`launch_kept`](@ref)). They pad and cut the rows of `borders`
+(see [`launch_borders`](@ref)). A design that does not fit a core is an error that names what
+does not fit.
 """
-function compiled_tile_design(kernels::Vector{TileKernel}; options::TileOptions, held::Int = 1, kept::Bool = false)
+function compiled_tile_design(kernels::Vector{TileKernel}; options::TileOptions, held::Int = 1, kept::Bool = false, borders = NO_BORDERS)
     return try
-        built_tile_design(kernels; options, held, kept, small = true)
+        built_tile_design(kernels; options, held, kept, borders, small = true)
     catch e
         e isa Union{ProgramOverflow, StackShortfall} || rethrow()
         throw(unfit_error(kernels, e))
@@ -261,12 +262,12 @@ end
 # that does not fit is made smaller, and slower, before that is thrown.
 function built_tile_design(
         kernels::Vector{TileKernel}; options::TileOptions, rows::Bool = over_rows(kernels, options), held::Int = 1, kept::Bool = false,
-        small::Bool = false,
+        borders = NO_BORDERS, small::Bool = false,
     )
-    key = (options.unroll, map(kernel_identity, kernels)..., rows, kept, held, options.columns, small)
+    key = (options.unroll, map(kernel_identity, kernels)..., rows, kept, borders, held, options.columns, small)
     # A build takes `aiecc` a while: only the tasks that ask for this design wait for it.
     return once!(TILE_DESIGNS, key) do
-        design, compiled = fitting_design(compiled_design, kernels, small; rows, held, kept, options)
+        design, compiled = fitting_design(compiled_design, kernels, small; rows, held, kept, borders, options)
         CompiledTileDesign(
             design, compiled, shim_columns(compiled.checkpoint.design),
             Dict{UInt, Int}(kernel_identity(k) => i for (i, k) in enumerate(kernels)),
@@ -280,8 +281,10 @@ end
 # of `TileOptions`), which is the code that fit before those loops computed several vectors in
 # an iteration, and then, with `small`, with all of it as small as the compiler makes it, which
 # is slower still.
-function fitting_design(build, kernels::Vector{TileKernel}, small::Bool; rows::Bool, held::Int, kept::Bool, options::TileOptions)
-    design = TileDesign(core_plans(kernels); rows, held, kept, cols = options.columns)
+function fitting_design(
+        build, kernels::Vector{TileKernel}, small::Bool; rows::Bool, held::Int, kept::Bool, borders = NO_BORDERS, options::TileOptions,
+    )
+    design = TileDesign(core_plans(kernels); rows, held, kept, borders, cols = options.columns)
     return design, fitting_build((unroll, flags) -> build(design; unroll, flags), small, options.unroll)
 end
 
@@ -518,7 +521,7 @@ end
 # The launches that run `stages` on `arrays` (see `launch_ranges`), on `design` or on one made for all
 # of their kernels, so that the NPU is configured once.
 function launched_ranges(stages::Vector{TileStage}, arrays::Vector{NPUArray}, design::Union{Nothing, CompiledTileDesign}, options::TileOptions)
-    ranges = launch_ranges(stages, arrays)
+    ranges = launch_ranges(stages, arrays, design === nothing ? stages_borders(stages, arrays, options) : design.design.borders)
     design === nothing && length(ranges) > 1 && (design = launch_design(stages, arrays, options))
     floats(range) = sum(s -> count(==(Float32), s.kernel.argtypes.parameters), stages[range]; init = 0)
     return map(ranges) do range
@@ -580,24 +583,34 @@ function launch_design(stages::Vector{TileStage}, arrays::Vector{NPUArray}, opti
     return compiled_tile_design(kernels; options, stages_memory(kernels, stages, arrays, options)...)
 end
 
-# What the memory tiles hold of a row, and whether they keep what a column shares, for `stages` on
-# `arrays`: the keywords `held` and `kept` of a design.
+# The plan of each of `stages` by itself, on arrays of the sizes of `arrays`.
+function plain_plans(stages::Vector{TileStage}, arrays)
+    memory = memory_of(arrays)
+    return LaunchPlan[
+        plan_launch(
+            stage.kernel; sizes = [size(arrays[b]) for b in stage.arrays], stage.grid, stage.integers,
+            reach = grid_reach(stage.grid, in_place(stage, memory)),
+        ) for stage in stages
+    ]
+end
+
+# The `borders` of the design that is made for `stages` on `arrays`.
+function stages_borders(stages::Vector{TileStage}, arrays, options::TileOptions)
+    kernels = unique(kernel_identity, TileKernel[s.kernel for s in stages])
+    asks_borders(kernels, options) || return NO_BORDERS
+    return launch_borders(kernels, plain_plans(stages, arrays), map(stage_buffers, stages), arrays, options)
+end
+
+# What the memory tiles hold of a row, whether they keep what a column shares, and the rows that they
+# pad or cut, for `stages` on `arrays`: the keywords `held`, `kept` and `borders` of a design.
 function stages_memory(kernels::Vector{TileKernel}, stages::Vector{TileStage}, arrays, options::TileOptions)
-    sizes, memory = map(size, arrays), memory_of(arrays)
-    held = launch_held(
-        kernels, (
-            plan_launch(
-                stage.kernel; sizes = [sizes[b] for b in stage.arrays], stage.grid, stage.integers,
-                reach = grid_reach(stage.grid, in_place(stage, memory)),
-            ) for stage in stages
-        ), options,
-    )
-    keeps_shared(kernels, options) || return (; held, kept = false)
-    (; plans, buffers, padded) = launch_memory(stages, arrays)
+    held, borders = launch_held(kernels, plain_plans(stages, arrays), options), stages_borders(stages, arrays, options)
+    keeps_shared(kernels, options) || return (; held, borders, kept = false)
+    (; plans, buffers, padded) = launch_memory(stages, arrays, borders)
     launched = StageLaunch[
         StageLaunch(1, plan, of, Dict{Int, Int}(arg => 0 for arg in keys(of))) for (plan, of) in zip(plans, buffers)
     ]
-    return (; held, kept = launch_kept(kernels, launched, Int[prod(dims) for dims in padded], held, options))
+    return (; held, borders, kept = launch_kept(kernels, launched, Int[prod(dims) for dims in padded], held, options))
 end
 
 # The kind that the kernel of each of `stages` is in `design`.
@@ -611,18 +624,21 @@ function stage_kinds(design::CompiledTileDesign, stages::Vector{TileStage})
 end
 
 # The plans of `stages` on arrays of `sizes`, and the size every array needs to hold all tiles
-# whole, at least that of `least`; `buffers` has the array of each argument of each stage, and
-# `memory` says which arrays share memory. A stage sees an array as padded as any stage needs it, so
-# they are planned until the sizes settle.
-function padded_plans(stages::Vector{TileStage}, buffers::Vector{Dict{Int, Int}}, sizes::Vector, memory, least::Vector = sizes)
+# whole, at least that of `least`, but for the rows that memory tiles pad or cut on a design with
+# `borders`; `buffers` has the array of each argument of each stage, and `memory` says which arrays
+# share memory. A stage sees an array as padded as any stage needs it, so they are planned until the
+# sizes settle.
+function padded_plans(stages::Vector{TileStage}, buffers::Vector{Dict{Int, Int}}, sizes::Vector, memory, borders, least::Vector = sizes)
     padded = Any[least...]
     while true
-        plans = LaunchPlan[
-            plan_launch(
+        plans = LaunchPlan[]
+        for (stage, of) in zip(stages, buffers)
+            plan = plan_launch(
                 stage.kernel; sizes = [sizes[of[arg]] for arg in stage.kernel.arrays], stage.grid, stage.integers,
                 reach = grid_reach(stage.grid, in_place(stage, memory)), buffers = [padded[of[arg]] for arg in stage.kernel.arrays],
-            ) for (stage, of) in zip(stages, buffers)
-        ]
+            )
+            push!(plans, bordered_plan(plan, borders))
+        end
         settled = true
         for (planned, of) in zip(plans, buffers), m in planned.mappings
             b = of[m.access.arg]
@@ -660,16 +676,17 @@ is_direct(a::NPUArray, needed::Dims, mode::Symbol) = needed == size(a) ||
 # The plans of `stages` on `arrays`, which array each argument of a stage is (`buffers`), and for every
 # array: the padding mode of its loads (`padding`), the size that holds all tiles whole (`needed`), the
 # size of the memory that the launch uses (`padded`), and whether that is the array itself and not a
-# padded copy (`direct`).
-function launch_memory(stages::Vector{TileStage}, arrays)
+# padded copy (`direct`). On a design with `borders` that is all as the host sees it, whose tiles
+# there end with the rows of the array.
+function launch_memory(stages::Vector{TileStage}, arrays, borders)
     buffers = map(stage_buffers, stages)
     padding, sizes, memory = loaded_padding(stages, buffers, arrays), map(size, arrays), memory_of(arrays)
-    plans, needed = padded_plans(stages, buffers, sizes, memory)
+    plans, needed = padded_plans(stages, buffers, sizes, memory, borders)
     padded = needed
     direct = Bool[is_direct(a, needed[b], padding[b]) for (b, a) in enumerate(arrays)]
     if any(b -> direct[b] && has_padding(arrays[b]), eachindex(arrays))
         # The elements of these are as far apart as their memory has them.
-        plans, padded = padded_plans(stages, buffers, sizes, memory, Any[d ? memory_size(a) : size(a) for (d, a) in zip(direct, arrays)])
+        plans, padded = padded_plans(stages, buffers, sizes, memory, borders, Any[d ? memory_size(a) : size(a) for (d, a) in zip(direct, arrays)])
     end
     return (; plans, buffers, padding, needed, padded, direct)
 end
@@ -728,16 +745,17 @@ function reload_reason(plans, found)
 end
 
 # The plans of `stages` and their `padding_reloads`.
-function stage_reloads(stages::Vector{TileStage}, arrays)
-    (; plans, buffers) = launch_memory(stages, arrays)
+function stage_reloads(stages::Vector{TileStage}, arrays, borders)
+    (; plans, buffers) = launch_memory(stages, arrays, borders)
     return plans, padding_reloads(plans, buffers, memory_of(arrays))
 end
 
 # The stages of each launch that `stages` run as: all of them, unless one loads padding that an
-# earlier one stores into (see `padding_reloads`), which the host then fills between the two.
-function launch_ranges(stages::Vector{TileStage}, arrays)
+# earlier one stores into (see `padding_reloads`), which the host then fills between the two. `borders`
+# are those of their design.
+function launch_ranges(stages::Vector{TileStage}, arrays, borders)
     length(stages) == 1 && return [1:1]
-    starts = Int[1; map(f -> f.stage, last(stage_reloads(stages, arrays)))]
+    starts = Int[1; map(f -> f.stage, last(stage_reloads(stages, arrays, borders)))]
     return UnitRange{Int}[first:(next - 1) for (first, next) in zip(starts, [starts[2:end]; length(stages) + 1])]
 end
 
@@ -762,7 +780,7 @@ launch_copies(memory, arrays) =
 # are: see `make_launch`.
 function launch_parts(design::CompiledTileDesign, kinds, stages::Vector{TileStage}, arrays; whole_stores::Bool = false)
     memory = memory_of(arrays)
-    (; plans, buffers, padding, needed, padded, direct) = launch_memory(stages, arrays)
+    (; plans, buffers, padding, needed, padded, direct) = launch_memory(stages, arrays, design.design.borders)
     reloads = padding_reloads(plans, buffers, memory)
     isempty(reloads) || throw(
         KernelError(

@@ -755,7 +755,10 @@ function tile_plan(planning, run::TileRun, arrays::Vector{NPUArray})
                     map(s -> s.grid, stages), map(s -> own_bytes(s.kernel, map(b -> size(arrays[b]), s.arrays)), stages),
                     shared_weight(design_streams(kernels)), options.columns,
                 )
-                built_tile_design(kernels; options, rows, (rows ? stages_memory(kernels, stages, arrays, options) : (;))...)
+                built_tile_design(
+                    kernels; options, rows,
+                    (rows || asks_borders(kernels, options) ? stages_memory(kernels, stages, arrays, options) : (;))...,
+                )
             else
                 compiled_tile_design(shared.design; options)
             end

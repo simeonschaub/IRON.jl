@@ -143,7 +143,7 @@ end
     end
 
     @testset "stages that load padding which others store into" begin
-        ranges(f, args...) = ((stages, arrays) = IRON.launched_stages(f, args); IRON.launch_ranges(stages, arrays))
+        ranges(f, args...) = ((stages, arrays) = IRON.launched_stages(f, args); IRON.launch_ranges(stages, arrays, IRON.NO_BORDERS))
         zero_, any_ = nt.PaddingMode.Zero, nt.PaddingMode.Undetermined
         three(size) = ntuple(_ -> host_array(Float32, size...), 3)
         @test ranges(last_row_program!, three((100, 60))..., zero_) == [1:1, 2:2]
