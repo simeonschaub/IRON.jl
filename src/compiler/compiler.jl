@@ -283,8 +283,23 @@ function subscripts!(kc::KernelContext, block::IR.Block, tile::IR.Value, indices
     return IR.Value[memref_index!(kc, block, i) for i in Iterators.reverse(indices)]
 end
 
-# Whether the type of `tile` says that it is a view that does not start with its buffer.
-is_strided(tile::IR.Value) = occursin("strided<", string(IR.type(tile)))
+# Whether `type`, of a tile, says that it is a view that does not start with its buffer.
+starts_inside(type::IR.Type) = occursin("strided<", string(type))
+
+const LOST_PLACE = "the place of a view of a tile is not known here: use the view where it is made"
+
+# Where a branch or a loop passes values on, the types on all ways have to be the same, and that of
+# a view says where it starts (see `view_type`). `ways` are the values, or their types, on each way.
+function check_places(ways...)
+    types = map(way -> IR.Type[x isa IR.Value ? IR.type(x) : x for x in way], ways)
+    for slot in zip(types...)
+        allequal(slot) || !any(starts_inside, slot) || kernel_error(
+            "views of a tile from different places meet after a branch, or a loop carries a view \
+            from inside a tile: $LOST_PLACE"
+        )
+    end
+    return nothing
+end
 
 # The buffer that the tile `tile` is in and the offset of its first element there (see
 # `CoreContext`). A tile that is no view is a buffer of its own. The type of a view that does not
@@ -292,8 +307,7 @@ is_strided(tile::IR.Value) = occursin("strided<", string(IR.type(tile)))
 # where a loop or a branch gave it, is an error: its offset would be lost.
 function view_base(kc::KernelContext, tile::IR.Value)
     in_core(kc) && haskey(kc.core.views, tile) && return kc.core.views[tile]
-    is_strided(tile) &&
-        throw(KernelError("the place of a view of a tile is not known here: use the view where it is made"))
+    starts_inside(IR.type(tile)) && kernel_error(LOST_PLACE)
     return (tile, 0)
 end
 
@@ -853,6 +867,8 @@ function build_body!(kc::KernelContext, r::RegionIR.Region)
     return block, inner
 end
 
+block_arguments(block::IR.Block) = IR.Value[IR.argument(block, i) for i in 1:IR.nargs(block)]
+
 # Emit the scf.yield closing a structured region, which passes its values to `slots`.
 function emit_yield!(kc::KernelContext, block::IR.Block, r::RegionIR.Region, slots)
     ir = kc.ir
@@ -886,7 +902,8 @@ function emit_for!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
 
     r = RegionIR.region(ir, op, :body)
     body, inner = build_body!(kc, r)
-    emit_yield!(inner, body, r, results)
+    yields = emit_yield!(inner, body, r, results)
+    check_places(inits, Iterators.drop(block_arguments(body), 1), yields)
 
     mop = scf.for_(
         lower, upper, step, inits;
@@ -911,7 +928,9 @@ function emit_while!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
     payload = read_slots!(test_kc, test, RegionIR.operands(ir, term, :payload), RegionIR.arguments(ir, after))
     push!(test, scf.condition(cond, payload; location = loc(kc.ctx)))
     body, body_kc = build_body!(kc, after)
-    emit_yield!(body_kc, body, after, carried)
+    yields = emit_yield!(body_kc, body, after, carried)
+    check_places(inits, block_arguments(test), yields)
+    check_places(payload, block_arguments(body))
 
     mop = scf.while_(
         inits; results = IR.Type[IR.type(v) for v in payload],
@@ -931,7 +950,7 @@ function emit_if!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
     results = RegionIR.results(ir, op)
     then_yields = emit_yield!(then_kc, then_block, then_r, results)
     else_block, else_kc = build_body!(kc, else_r)
-    emit_yield!(else_kc, else_block, else_r, results)
+    check_places(then_yields, emit_yield!(else_kc, else_block, else_r, results))
 
     mop = scf.if_(
         cond_value;
@@ -996,8 +1015,8 @@ function throwing_call(ir::RegionIR.IR)
     return found
 end
 
-# What the call `op` of `f`, which never returns, is an error of, and whether it
-# says so itself: 0 if it does, and 1 otherwise.
+# The error of the call `op` of `f`, which never returns: 0 if it says what is wrong with the
+# kernel and 1 otherwise, and its message.
 function thrown_by(ir::RegionIR.IR, op::RegionIR.Op, @nospecialize(f))
     if f === kernel_problem
         message = RegionIR.known_constant(ir, only(RegionIR.operands(ir, op, :args)))

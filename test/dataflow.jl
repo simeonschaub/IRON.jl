@@ -39,6 +39,32 @@ function chosen_view!(a, b, Cursor)
     return nothing
 end
 
+# Loops that carry views: of two places, and of one that is not the start of the tile.
+const CARRIED_VIEW_LINE = @__LINE__() + 6
+function carries_views!(a, b, c)
+    v = IRON.tile_view(Tile{Int32, Tuple{32}}, a, 0)
+    for i in 1:4
+        c[i, 1] = v[i]
+        v = IRON.tile_view(Tile{Int32, Tuple{32}}, a, 32)
+    end
+    return nothing
+end
+function carries_view!(a, b, c)
+    v = w = IRON.tile_view(Tile{Int32, Tuple{32}}, a, 32)
+    for i in 1:4
+        c[i, 1] = v[i]
+        v = b[i, 1] > 3 ? v : w
+    end
+    return nothing
+end
+
+# A load `N` elements after the start of a view that starts `Offset` elements into `a`.
+loads_in_view(::Val{Offset}, ::Val{N}) where {Offset, N} = function (a, b, c)
+    start = IRON.cursor(IRON.tile_view(Tile{Int32, Tuple{32}}, a, Offset), 0)
+    vstore!(vload(Vec{16, Int32}, IRON.stepped(start, N)), IRON.cursor(c, 0))
+    return nothing
+end
+
 # The lanes of `a` plus those of `b`, 32 at a time, through cursors.
 function adds_through_cursors!(a, b, c)
     vstore!(vload(Vec{32, BFloat16}, IRON.cursor(a, 0)) + vload(Vec{32, BFloat16}, IRON.cursor(b, 0)), IRON.cursor(c, 0))
@@ -423,9 +449,26 @@ end
         start!(rt, Worker(cursors ? (a, b) -> chosen_view!(a, b, true) : (a, b) -> chosen_view!(a, b, false), [consumer(fa), producer(fb)]))
         fill!(rt, producer(fa), 1)
         drain!(rt, consumer(fb), 2)
-        @test_throws "place of a view" generate_mlir(Program(npu2, rt, [Tile{Int32, Tuple{64}}, Tile{Int32, Tuple{16}}]))
+        @test_throws ["from different places meet", "place of a view", "at $(@__FILE__):"] generate_mlir(Program(npu2, rt, [Tile{Int32, Tuple{64}}, Tile{Int32, Tuple{16}}]))
     end
-    # So is one that is not within its tile, or of other elements.
+    # So are views of different places that a loop carries, also if only their elements are read.
+    @test_throws ["a loop carries a view", "at $(@__FILE__):$CARRIED_VIEW_LINE"] core_code(carries_views!, Tile{Int32, Tuple{32, 4}})
+    @test_throws ["a loop carries a view", "at $(@__FILE__):"] core_code(carries_view!, Tile{Int32, Tuple{32, 4}})
+    # An access says no more of its alignment than the place of the view and of the cursor in it allow.
+    for (offset, n, bytes) in ((0, 0, 64), (8, 0, 32), (8, 8, 64), (16, 4, 16), (3, 0, 4))
+        ir = core_code(loads_in_view(Val(offset), Val(n)), Tile{Int32, Tuple{64}})
+        @test occursin(Regex("\"llvm\\.load\".*alignment = $bytes "), ir) && occursin(r"\"llvm\.store\".*alignment = 64 ", ir)
+    end
+    # An access by subscripts of such a view says nothing, and is not given a pointer.
+    ir = core_code(Tile{Int32, Tuple{64}}) do a, b, c
+        part = IRON.tile_view(Tile{Int32, Tuple{32}}, a, 8)
+        for i in 1:16:32
+            vstore!(vload(Vec{16, Int32}, part, i), c, i)
+        end
+        return nothing
+    end
+    @test count("vector.load", ir) == 1 && !occursin("llvm.load", ir) && count("llvm.store", ir) == 1
+    # A view that is not within its tile is refused too, or one of other elements.
     T = Tile{Int32, Tuple{32}}
     @test_throws "does not lie within a tile of 32" core_code(T) do a, b, c
         IRON.tile_view(Tile{Int32, Tuple{16}}, c, 24)[1] = a[1]

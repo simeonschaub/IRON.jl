@@ -104,7 +104,8 @@ Write the lanes of the [`Vec`](@ref) or [`Mat`](@ref) `v` to `tile` starting at
 A place in the memory of a core that a loop moves along, as seen from inside a kernel: a
 pointer to an element of `T`. [`cursor`](@ref) makes one from a tile, [`stepped`](@ref)
 one further on, and [`vload`](@ref) and [`vstore!`](@ref) take one in place of a tile and
-its subscripts, with the same rules for the address.
+its subscripts. The address has to be a multiple of 64 bytes, or of the vector's size if that is
+less. Only a cursor at a constant place that is not is noticed: its accesses are right, and slow.
 
 A load and a step of its address by a constant are one instruction of a core. The compiler
 of the cores finds that in a loop that carries a cursor, and not in one that computes

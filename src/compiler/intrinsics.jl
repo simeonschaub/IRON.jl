@@ -133,14 +133,17 @@ emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(kernel_problem),
 
 # --- views of tiles -----------------------------------------------------------
 
+# The sizes and strides of the memref of a tile of type `T`, outermost dimension first.
+view_shape(@nospecialize(T::Type{<:Tile})) =
+    reverse(Int[size(T)...]), reverse(cumprod(Int[1; collect(Int, size(T))[1:(end - 1)]]))
+
 # The memref type of a tile of type `T` that starts `offset` elements into a
 # buffer: contiguous where it starts with it, and strided, with the strides of
 # its own dimensions, from an offset that is not zero. `offset` is `nothing`
 # where it is known at run time only.
 function view_type(ctx::IR.Context, @nospecialize(T::Type{<:Tile}), offset::Union{Int, Nothing})
     offset === 0 && return memref_type(ctx, T)
-    dims = reverse(Int[size(T)...])
-    strides = reverse(cumprod(Int[1; collect(Int, size(T))[1:(end - 1)]]))
+    dims, strides = view_shape(T)
     return parse(
         IR.Type,
         "memref<$(join(dims, "x"))x$(mlir_eltype(ctx, eltype(T))), \
@@ -171,8 +174,7 @@ function emit_view!(kc::KernelContext, block::IR.Block, @nospecialize(T::Type{<:
         b = offset isa Int ? lookup!(kc, block, offset) : offset
         push_result!(block, arith.addi(a, b; result = IR.type(a), location = loc(ctx)))
     end
-    dims = reverse(Int[size(T)...])
-    strides = reverse(cumprod(Int[1; collect(Int, size(T))[1:(end - 1)]]))
+    dims, strides = view_shape(T)
     i64s(v) = IR.Attribute(API.mlirDenseI64ArrayGet(ctx, length(v), collect(Int64, v)))
     i32s(v) = IR.Attribute(API.mlirDenseI32ArrayGet(ctx, length(v), collect(Int32, v)))
     static = total isa Int
@@ -217,9 +219,18 @@ function pointer_type(ctx::IR.Context)
     return parse(IR.Type, "!llvm.ptr"; context = ctx)
 end
 
-# `n` as the 64-bit integer that pointers are computed with.
-pointer_offset!(ctx::IR.Context, block::IR.Block, n::IR.Value) =
-    push_result!(block, arith.index_cast(n; out = parse(IR.Type, "i64"; context = ctx), location = loc(ctx)))
+# The functions here that take `add!` give it the operations they make: it puts one into the
+# code and returns its result.
+
+# The `index` `n` as the 64-bit integer that pointers are computed with.
+as_i64!(add!, ctx::IR.Context, n::IR.Value, at) =
+    add!(arith.index_cast(n; out = parse(IR.Type, "i64"; context = ctx), location = at))
+
+# The pointer to the start of the buffer that the tile `tile` is in.
+function buffer_pointer!(add!, ctx::IR.Context, tile::IR.Value, at)
+    address = add!(memref.extract_aligned_pointer_as_index(tile; aligned_pointer = IR.IndexType(; context = ctx), location = at))
+    return add!(create_op("llvm.inttoptr", at; operands = IR.Value[as_i64!(add!, ctx, address, at)], results = IR.Type[pointer_type(ctx)]))
+end
 
 # The pointer `n` elements of `T` after `p`. A constant is part of the operation, which is
 # what makes a load and the step after it one instruction.
@@ -227,7 +238,7 @@ function pointer_step!(kc::KernelContext, block::IR.Block, p::IR.Value, n, ::Typ
     ctx = kc.ctx
     constant = n isa Integer
     index = constant ? Int32(n * sizeof(T)) : STEP_OPERAND
-    operands = constant ? IR.Value[p] : IR.Value[p, pointer_offset!(ctx, block, n isa IR.Value ? n : lookup!(kc, block, n))]
+    operands = constant ? IR.Value[p] : IR.Value[p, as_i64!(op -> push_result!(block, op), ctx, n isa IR.Value ? n : lookup!(kc, block, n), loc(ctx))]
     return push_result!(block, pointer_step_op(ctx, operands, index, constant ? "i8" : "i$(8 * sizeof(T))"))
 end
 
@@ -255,44 +266,52 @@ function element_bytes(type::IR.Type)
     return bits % 8 == 0 ? Int(bits ÷ 8) : nothing
 end
 
-# A load and a store of the lanes of a vector at a pointer, which is a multiple of
-# `lane_alignment`. Both say so. Where a load says nothing it promises the alignment of its
-# type, 128 bytes for two registers. Where a store says nothing `aiecc` goes by the element,
-# and takes the store of a vector of two halves apart into one of each element.
-pointer_load(ctx::IR.Context, pointer::IR.Value, type::IR.Type, at) = create_op(
-    "llvm.load", at; operands = IR.Value[pointer], results = IR.Type[type], properties = [stated_alignment(ctx, type)],
+# A load and a store of the lanes of a vector at a pointer, which is a multiple of `alignment`
+# bytes. Both say so. Where a load says nothing it promises the alignment of its type, 128 bytes
+# for two registers. Where a store says nothing `aiecc` goes by the element, and takes the store
+# of a vector of two halves apart into one of each element.
+pointer_load(ctx::IR.Context, pointer::IR.Value, type::IR.Type, at, alignment::Int = lane_alignment(type)) = create_op(
+    "llvm.load", at; operands = IR.Value[pointer], results = IR.Type[type], properties = [stated_alignment(ctx, alignment)],
 )
-pointer_store(ctx::IR.Context, value::IR.Value, pointer::IR.Value, at) = create_op(
-    "llvm.store", at; operands = IR.Value[value, pointer],
-    properties = [stated_alignment(ctx, IR.type(value))],
-)
-stated_alignment(ctx::IR.Context, type::IR.Type) =
-    "alignment" => parse(IR.Attribute, "$(lane_alignment(type)) : i64"; context = ctx)
+pointer_store(ctx::IR.Context, value::IR.Value, pointer::IR.Value, at, alignment::Int = lane_alignment(IR.type(value))) =
+    create_op("llvm.store", at; operands = IR.Value[value, pointer], properties = [stated_alignment(ctx, alignment)])
+stated_alignment(ctx::IR.Context, bytes::Int) = "alignment" => parse(IR.Attribute, "$bytes : i64"; context = ctx)
 
-function emit_intrinsic!(kc::KernelContext, block::IR.Block, C, ::typeof(cursor), ops)
-    ctx = kc.ctx
-    address = push_result!(
-        block, memref.extract_aligned_pointer_as_index(
-            lookup!(kc, block, ops[1]); aligned_pointer = IR.IndexType(; context = ctx), location = loc(ctx),
-        )
-    )
-    start = push_result!(
-        block, create_op("llvm.inttoptr", loc(ctx); operands = IR.Value[pointer_offset!(ctx, block, address)], results = IR.Type[pointer_type(ctx)])
-    )
-    # The aligned pointer of a view is that of the buffer it is a view of.
-    _, offset = view_base(kc, lookup!(kc, block, ops[1]))
-    offset === 0 || (start = pointer_step!(kc, block, start, offset, C.parameters[1]))
-    return pointer_step!(kc, block, start, ops[2], C.parameters[1])
+# The bytes that the address of an access to lanes of `type` at the cursor `pointer` is a multiple
+# of: those of `lane_alignment`, or fewer where the place of the cursor is known and says so.
+function cursor_alignment(kc::KernelContext, pointer::IR.Value, type::IR.Type)
+    _, offset = in_core(kc) ? get(kc.core.views, pointer, (pointer, nothing)) : (pointer, nothing)
+    return offset isa Int ? gcd(lane_alignment(type), offset * something(element_bytes(type), 1)) : lane_alignment(type)
 end
 
-emit_intrinsic!(kc::KernelContext, block::IR.Block, C, ::typeof(stepped), ops) =
-    pointer_step!(kc, block, lookup!(kc, block, ops[1]), ops[2], C.parameters[1])
+function emit_intrinsic!(kc::KernelContext, block::IR.Block, C, ::typeof(cursor), ops)
+    tile = lookup!(kc, block, ops[1])
+    # The aligned pointer of a view is that of the buffer it is a view of.
+    base, offset = view_base(kc, tile)
+    start = buffer_pointer!(op -> push_result!(block, op), kc.ctx, tile, loc(kc.ctx))
+    return cursor_at!(kc, block, cursor_at!(kc, block, start, (base, 0), offset, C), (base, offset), ops[2], C)
+end
+
+function emit_intrinsic!(kc::KernelContext, block::IR.Block, C, ::typeof(stepped), ops)
+    pointer = lookup!(kc, block, ops[1])
+    place = in_core(kc) ? get(kc.core.views, pointer, (pointer, nothing)) : (pointer, nothing)
+    return cursor_at!(kc, block, pointer, place, ops[2], C)
+end
+
+# The cursor of type `C` that is `n` elements after `pointer`, whose place is `place`: its buffer and
+# offset there. The core remembers the place of the new one if it is known (see `cursor_alignment`).
+function cursor_at!(kc::KernelContext, block::IR.Block, pointer::IR.Value, (base, before), n, @nospecialize(C))
+    n === 0 || (pointer = pointer_step!(kc, block, pointer, n, C.parameters[1]))
+    in_core(kc) && before isa Int && n isa Integer && (kc.core.views[pointer] = (base, before + Int(n)))
+    return pointer
+end
 
 # --- vector memory ------------------------------------------------------------
 
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, V, ::typeof(vload), ops)
     if value_type(kc, ops[2]) <: Cursor
-        return push_result!(block, pointer_load(kc.ctx, lookup!(kc, block, ops[2]), mlir_type(kc.ctx, V), loc(kc.ctx)))
+        pointer, type = lookup!(kc, block, ops[2]), mlir_type(kc.ctx, V)
+        return push_result!(block, pointer_load(kc.ctx, pointer, type, loc(kc.ctx), cursor_alignment(kc, pointer, type)))
     end
     # The first operand is the vector type, known from the result.
     tile = lookup!(kc, block, ops[2])
@@ -308,7 +327,7 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vstore!
     tile = lookup!(kc, block, ops[2])
     V, stored = value_type(kc, ops[1]), value_type(kc, ops[2])
     if stored <: Cursor
-        push!(block, pointer_store(kc.ctx, value, tile, loc(kc.ctx)))
+        push!(block, pointer_store(kc.ctx, value, tile, loc(kc.ctx), cursor_alignment(kc, tile, IR.type(value))))
         return nothing
     end
     mlir_type(kc.ctx, eltype(V)) == mlir_type(kc.ctx, eltype(stored)) || kernel_error(

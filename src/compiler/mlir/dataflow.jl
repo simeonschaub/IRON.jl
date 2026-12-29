@@ -692,11 +692,12 @@ mutable struct CoreContext
     # value of each, the buffer it is a view of and the offset of its first element
     # in that buffer, an `Int` or an MLIR value. A `memref.reinterpret_cast` places its
     # result from the start of a buffer, not from the start of the memref it is
-    # given, so a view of a view is made from the buffer.
-    const views::Dict{IR.Value, Tuple{IR.Value, Any}}
+    # given, so a view of a view is made from the buffer. Cursors at a place that is known
+    # when the core is compiled are here too.
+    const views::Dict{IR.Value, Tuple{IR.Value, Union{Int, IR.Value}}}
 end
 CoreContext(design::DesignContext, endpoints = Dict{String, String}()) =
-    CoreContext(design, false, endpoints, Dict{IR.Value, Tuple{IR.Value, Any}}())
+    CoreContext(design, false, endpoints, Dict{IR.Value, Tuple{IR.Value, Union{Int, IR.Value}}}())
 
 # The core body of a worker: an unbounded scf.for, so the core loops forever and is
 # paced by FIFO backpressure. Each iteration either acquires one tile per endpoint,
