@@ -54,6 +54,12 @@ function adds_columns!(a::Tile{Int32, Tuple{M, N}}, b, c) where {M, N}
     end
     return nothing
 end
+function copies_planes!(a::Tile{Int32, Tuple{M, N, K}}, b, c) where {M, N, K}
+    for k in 1:K, j in 1:N, i in 1:16:M
+        vstore!(vload(Vec{16, Int32}, a, i, j, k), c, i, j, k)
+    end
+    return nothing
+end
 function copies_unaligned!(a::Tile{Int32, Tuple{M, N}}, b, c) where {M, N}
     for i in 1:8:(M - 15)
         vstore!(vload(Vec{16, Int32}, a, i, 1), c, 1, 1)
@@ -411,6 +417,13 @@ end
     # `aiecc` would take a store that says nothing of its alignment apart.
     ir = core_code(adds_through_cursors!, Tile{BFloat16, Tuple{32}})
     @test count("llvm.load", ir) == 2 && count(r"\"llvm.store\".*alignment = 64", ir) == 1
+end
+
+@testset "the code of an address is the same each time" begin
+    # The cache of designs goes by it, and values have another hash each time. The address of
+    # a plane and that of a column in it are two terms.
+    codes = [core_code(copies_planes!, Tile{Int32, Tuple{32, 4, 4}}) for _ in 1:20]
+    @test allequal(codes) && count("llvm.load", codes[1]) == 1
 end
 
 @testset "the alignment of accesses through pointers" begin

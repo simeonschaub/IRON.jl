@@ -21,18 +21,27 @@
     LinearForm(constant, terms)
 
 The integer `constant + sum(factor * value for (value, factor) in terms)` of a
-core, where the values are those that are not computed further here.
+core, where the values are those that are not computed further here. The terms
+are in the order in which the code has them: the hash of a value is another in
+each session, and with it the order of a `Dict`, but the code made of the terms
+is to be the same, as the cache of designs goes by it.
 """
 struct LinearForm
     constant::Int
-    terms::Dict{IR.Value, Int}
+    terms::Vector{Pair{IR.Value, Int}}
 end
-LinearForm(constant::Int) = LinearForm(constant, Dict{IR.Value, Int}())
+LinearForm(constant::Int) = LinearForm(constant, Pair{IR.Value, Int}[])
 
 Base.:*(k::Int, f::LinearForm) =
-    k == 0 ? LinearForm(0) : LinearForm(k * f.constant, Dict(v => k * n for (v, n) in f.terms))
-Base.:+(f::LinearForm, g::LinearForm) =
-    LinearForm(f.constant + g.constant, filter!(p -> p.second != 0, mergewith(+, f.terms, g.terms)))
+    k == 0 ? LinearForm(0) : LinearForm(k * f.constant, [v => k * n for (v, n) in f.terms])
+function Base.:+(f::LinearForm, g::LinearForm)
+    terms = copy(f.terms)
+    for (value, factor) in g.terms
+        i = findfirst(term -> term.first == value, terms)
+        i === nothing ? push!(terms, value => factor) : (terms[i] = value => terms[i].second + factor)
+    end
+    return LinearForm(f.constant + g.constant, filter!(term -> term.second != 0, terms))
+end
 
 # The integer that `value` always is, or `nothing`.
 function constant_index(value::IR.Value)
@@ -48,7 +57,7 @@ is_defined_in(value::IR.Value, block::IR.Block) =
 function linear_form(value::IR.Value, body::IR.Block)
     constant = constant_index(value)
     constant === nothing || return LinearForm(constant)
-    (IR.is_block_arg(value) || !is_defined_in(value, body)) && return LinearForm(0, Dict(value => 1))
+    (IR.is_block_arg(value) || !is_defined_in(value, body)) && return LinearForm(0, [value => 1])
     op = IR.op_owner(value)
     IR.name(op) in ("arith.addi", "arith.subi", "arith.muli") || return nothing
     a, b = linear_form(IR.operand(op, 1), body), linear_form(IR.operand(op, 2), body)
@@ -150,10 +159,12 @@ function carry_pointers!(ctx::IR.Context, core::CoreContext, loop::IR.Operation)
     order = keytype(groups)[]
     for op in body
         access = lane_access(core, op, body)
+        access === nothing && continue
+        terms = Dict(access.offset.terms)
         # An offset from another value that the loop carries is not known before it.
-        (access === nothing || !haskey(access.offset.terms, counter)) && continue
-        any(v -> v != counter && is_defined_in(v, body), keys(access.offset.terms)) && continue
-        key = (access.base, access.offset.terms)
+        haskey(terms, counter) || continue
+        any(v -> v != counter && is_defined_in(v, body), keys(terms)) && continue
+        key = (access.base, terms)
         haskey(groups, key) || push!(order, key)
         push!(get!(Vector{LaneAccess}, groups, key), access)
     end
