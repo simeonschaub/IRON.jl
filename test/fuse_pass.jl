@@ -798,6 +798,15 @@ end
     program = only(keys(keeps))
     @test program === invokelatest(pass_code, pass_calls_changed!, x, W, x).program
     @test only(values(program.entries)).key.world == Base.get_world_counter()
+    # The launches of a list that were made while the method was defined are not found again.
+    keys_now() = only(invokelatest(pass_keys, () -> pass_calls_changed!(host_array(BFloat16, 8, 4), W, x)))
+    key = keys_now()
+    empty!(program.entries)
+    entry = IRON.once!(program.entries, key) do
+        @eval pass_changed(v) = max(v, zero(v)) - 1.0f0
+        IRON.Entry(key, IRON.EntryLaunch[], false)
+    end
+    @test entry.key === key && !isequal(key, keys_now()) && isempty(program.entries)
 end
 
 @testset "`stage_lists` leaves the arrays as they are" begin
