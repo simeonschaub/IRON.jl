@@ -28,8 +28,8 @@ this context lacks the dialect; `aie-opt` accepts either.
 ```@autodocs
 Modules = [IRON]
 Public = false
-Filter = Main.internal
-Pages = Main.sources("compiler/mlir/aie.jl", "compiler/mlir/dataflow.jl", "compiler/mlir/kept.jl")
+Filter = x -> !(x isa Union{Function, Type}) || parentmodule(x) === IRON
+Pages = ["src/compiler/mlir/aie.jl", "src/compiler/mlir/dataflow.jl", "src/compiler/mlir/kept.jl"]
 ```
 
 ## Access patterns
@@ -37,6 +37,6 @@ Pages = Main.sources("compiler/mlir/aie.jl", "compiler/mlir/dataflow.jl", "compi
 ```@autodocs
 Modules = [IRON]
 Public = false
-Filter = Main.internal
-Pages = Main.sources("compiler/mlir/access.jl")
+Filter = x -> !(x isa Union{Function, Type}) || parentmodule(x) === IRON
+Pages = ["src/compiler/mlir/access.jl"]
 ```

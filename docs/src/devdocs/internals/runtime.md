@@ -13,8 +13,8 @@ launches (`src/array.jl`, `src/runtime.jl`, `src/stream.jl`,
 ```@autodocs
 Modules = [IRON]
 Public = false
-Filter = Main.internal
-Pages = Main.sources("array.jl", "runtime.jl")
+Filter = x -> !(x isa Union{Function, Type}) || parentmodule(x) === IRON
+Pages = ["src/array.jl", "src/runtime.jl"]
 ```
 
 ## Tables of a session
@@ -22,8 +22,8 @@ Pages = Main.sources("array.jl", "runtime.jl")
 ```@autodocs
 Modules = [IRON]
 Public = false
-Filter = Main.internal
-Pages = Main.sources("cache.jl")
+Filter = x -> !(x isa Union{Function, Type}) || parentmodule(x) === IRON
+Pages = ["src/cache.jl"]
 ```
 
 ## Streams of launches
@@ -31,8 +31,8 @@ Pages = Main.sources("cache.jl")
 ```@autodocs
 Modules = [IRON]
 Public = false
-Filter = Main.internal
-Pages = Main.sources("stream.jl")
+Filter = x -> !(x isa Union{Function, Type}) || parentmodule(x) === IRON
+Pages = ["src/stream.jl"]
 ```
 
 ## The `aiecc` driver
@@ -40,8 +40,8 @@ Pages = Main.sources("stream.jl")
 ```@autodocs
 Modules = [IRON]
 Public = false
-Filter = Main.internal
-Pages = Main.sources("compiler/aiecc.jl")
+Filter = x -> !(x isa Union{Function, Type}) || parentmodule(x) === IRON
+Pages = ["src/compiler/aiecc.jl"]
 ```
 
 ### Lock instructions that are too close
@@ -54,8 +54,8 @@ flags (`src/compiler/locks.jl`).
 ```@autodocs
 Modules = [IRON]
 Public = false
-Filter = Main.internal
-Pages = Main.sources("compiler/locks.jl")
+Filter = x -> !(x isa Union{Function, Type}) || parentmodule(x) === IRON
+Pages = ["src/compiler/locks.jl"]
 ```
 
 ### Instructions under the wrong mode
@@ -71,6 +71,6 @@ instruction doesn't find its mode again with other flags
 ```@autodocs
 Modules = [IRON]
 Public = false
-Filter = Main.internal
-Pages = Main.sources("compiler/modes.jl")
+Filter = x -> !(x isa Union{Function, Type}) || parentmodule(x) === IRON
+Pages = ["src/compiler/modes.jl"]
 ```

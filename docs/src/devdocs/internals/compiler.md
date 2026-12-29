@@ -13,8 +13,8 @@ How the Julia function of a core becomes the body of an `aie.core`
 ```@autodocs
 Modules = [IRON]
 Public = false
-Filter = Main.internal
-Pages = Main.sources("compiler/compiler.jl", "compiler/interpreter.jl", "compiler/intrinsics.jl", "compiler/builder.jl", "compiler/pointers.jl", "compiler/bfp16.jl", "device/intrinsics.jl")
+Filter = x -> !(x isa Union{Function, Type}) || parentmodule(x) === IRON
+Pages = ["src/compiler/compiler.jl", "src/compiler/interpreter.jl", "src/compiler/intrinsics.jl", "src/compiler/builder.jl", "src/compiler/pointers.jl", "src/compiler/bfp16.jl", "src/device/intrinsics.jl"]
 ```
 
 ## Tiles, FIFO handles and vectors
@@ -22,8 +22,8 @@ Pages = Main.sources("compiler/compiler.jl", "compiler/interpreter.jl", "compile
 ```@autodocs
 Modules = [IRON]
 Public = false
-Filter = Main.internal
-Pages = Main.sources("device/tile.jl", "device/fifo.jl", "device/vec.jl")
+Filter = x -> !(x isa Union{Function, Type}) || parentmodule(x) === IRON
+Pages = ["src/device/tile.jl", "src/device/fifo.jl", "src/device/vec.jl"]
 ```
 
 ## Microfloats, packed codes and MX blocks
@@ -31,8 +31,8 @@ Pages = Main.sources("device/tile.jl", "device/fifo.jl", "device/vec.jl")
 ```@autodocs
 Modules = [IRON]
 Public = false
-Filter = Main.internal
-Pages = Main.sources("device/microfloat.jl", "device/packed.jl", "device/unpack.jl", "device/mx.jl", "packed.jl", "mx.jl", "quantized.jl", "bfp16.jl")
+Filter = x -> !(x isa Union{Function, Type}) || parentmodule(x) === IRON
+Pages = ["src/device/microfloat.jl", "src/device/packed.jl", "src/device/unpack.jl", "src/device/mx.jl", "src/packed.jl", "src/mx.jl", "src/quantized.jl", "src/bfp16.jl"]
 ```
 
 ## MLIR helpers
@@ -40,6 +40,6 @@ Pages = Main.sources("device/microfloat.jl", "device/packed.jl", "device/unpack.
 ```@autodocs
 Modules = [IRON]
 Public = false
-Filter = Main.internal
-Pages = Main.sources("compiler/mlir/utils.jl")
+Filter = x -> !(x isa Union{Function, Type}) || parentmodule(x) === IRON
+Pages = ["src/compiler/mlir/utils.jl"]
 ```

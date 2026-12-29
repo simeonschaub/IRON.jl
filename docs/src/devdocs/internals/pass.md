@@ -14,8 +14,8 @@ expressions of the stages are on the page of [fusion](fusion.md).
 ```@autodocs
 Modules = [IRON]
 Public = false
-Filter = Main.internal
-Pages = Main.sources("fuse/operation.jl")
+Filter = x -> !(x isa Union{Function, Type}) || parentmodule(x) === IRON
+Pages = ["src/fuse/operation.jl"]
 ```
 
 ## Stages and their launches
@@ -23,8 +23,8 @@ Pages = Main.sources("fuse/operation.jl")
 ```@autodocs
 Modules = [IRON]
 Public = false
-Filter = Main.internal
-Pages = Main.sources("fuse/stages.jl", "fuse/planner.jl", "fuse/products.jl")
+Filter = x -> !(x isa Union{Function, Type}) || parentmodule(x) === IRON
+Pages = ["src/fuse/stages.jl", "src/fuse/planner.jl", "src/fuse/products.jl"]
 ```
 
 ## The list of a call
@@ -32,8 +32,8 @@ Pages = Main.sources("fuse/stages.jl", "fuse/planner.jl", "fuse/products.jl")
 ```@autodocs
 Modules = [IRON]
 Public = false
-Filter = Main.internal
-Pages = Main.sources("fuse/transform.jl")
+Filter = x -> !(x isa Union{Function, Type}) || parentmodule(x) === IRON
+Pages = ["src/fuse/transform.jl"]
 ```
 
 ## The pass
@@ -41,6 +41,6 @@ Pages = Main.sources("fuse/transform.jl")
 ```@autodocs
 Modules = [IRON]
 Public = false
-Filter = Main.internal
-Pages = Main.sources("fuse/overlays.jl", "fuse/sites.jl", "fuse/stores.jl", "fuse/pass.jl", "fuse/checks.jl", "fuse/compile.jl", "fuse/program.jl", "fuse/folds.jl")
+Filter = x -> !(x isa Union{Function, Type}) || parentmodule(x) === IRON
+Pages = ["src/fuse/overlays.jl", "src/fuse/sites.jl", "src/fuse/stores.jl", "src/fuse/pass.jl", "src/fuse/checks.jl", "src/fuse/compile.jl", "src/fuse/program.jl", "src/fuse/folds.jl"]
 ```

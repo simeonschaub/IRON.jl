@@ -13,8 +13,8 @@ whole path.
 ```@autodocs
 Modules = [IRON, IRON.NPUTile]
 Public = false
-Filter = Main.internal
-Pages = Main.sources("tile/language.jl", "tile/windows.jl", "tile/reductions.jl", "tile/search.jl", "tile/quantized.jl", "tile/integers.jl", "tile/strips.jl", "tile/bfp16.jl", "tile/dialect.jl", "tile/broadcasts.jl")
+Filter = x -> !(x isa Union{Function, Type}) || parentmodule(x) in (IRON, IRON.NPUTile)
+Pages = ["src/tile/language.jl", "src/tile/windows.jl", "src/tile/reductions.jl", "src/tile/search.jl", "src/tile/quantized.jl", "src/tile/integers.jl", "src/tile/strips.jl", "src/tile/bfp16.jl", "src/tile/dialect.jl", "src/tile/broadcasts.jl"]
 ```
 
 ## The analysis of the indices
@@ -22,8 +22,8 @@ Pages = Main.sources("tile/language.jl", "tile/windows.jl", "tile/reductions.jl"
 ```@autodocs
 Modules = [IRON, IRON.NPUTile]
 Public = false
-Filter = Main.internal
-Pages = Main.sources("tile/arguments.jl", "tile/analysis.jl", "tile/motion.jl", "tile/fills.jl")
+Filter = x -> !(x isa Union{Function, Type}) || parentmodule(x) in (IRON, IRON.NPUTile)
+Pages = ["src/tile/arguments.jl", "src/tile/analysis.jl", "src/tile/motion.jl", "src/tile/fills.jl"]
 ```
 
 ## The code of a core
@@ -31,8 +31,8 @@ Pages = Main.sources("tile/arguments.jl", "tile/analysis.jl", "tile/motion.jl", 
 ```@autodocs
 Modules = [IRON, IRON.NPUTile]
 Public = false
-Filter = Main.internal
-Pages = Main.sources("tile/lower.jl", "tile/conversions.jl", "tile/repeats.jl", "tile/unroll.jl", "tile/layouts.jl")
+Filter = x -> !(x isa Union{Function, Type}) || parentmodule(x) in (IRON, IRON.NPUTile)
+Pages = ["src/tile/lower.jl", "src/tile/conversions.jl", "src/tile/repeats.jl", "src/tile/unroll.jl", "src/tile/layouts.jl"]
 ```
 
 ## The design and the launch
@@ -40,6 +40,6 @@ Pages = Main.sources("tile/lower.jl", "tile/conversions.jl", "tile/repeats.jl", 
 ```@autodocs
 Modules = [IRON, IRON.NPUTile]
 Public = false
-Filter = Main.internal
-Pages = Main.sources("tile/sequence.jl", "tile/design.jl", "tile/launch.jl", "tile/library.jl", "tile/reflection.jl")
+Filter = x -> !(x isa Union{Function, Type}) || parentmodule(x) in (IRON, IRON.NPUTile)
+Pages = ["src/tile/sequence.jl", "src/tile/design.jl", "src/tile/launch.jl", "src/tile/library.jl", "src/tile/reflection.jl"]
 ```

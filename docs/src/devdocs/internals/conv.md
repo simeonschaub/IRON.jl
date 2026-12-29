@@ -14,8 +14,8 @@ NPUArray(::Union{IRON.Conv, IRON.Pooled})
 ```@autodocs
 Modules = [IRON]
 Public = false
-Filter = Main.internal
-Pages = Main.sources("fuse/operations/conv.jl")
+Filter = x -> !(x isa Union{Function, Type}) || parentmodule(x) === IRON
+Pages = ["src/fuse/operations/conv.jl"]
 ```
 
 ## Core programs
@@ -23,6 +23,6 @@ Pages = Main.sources("fuse/operations/conv.jl")
 ```@autodocs
 Modules = [IRON]
 Public = false
-Filter = Main.internal
-Pages = Main.sources("nn/kernels.jl")
+Filter = x -> !(x isa Union{Function, Type}) || parentmodule(x) === IRON
+Pages = ["src/nn/kernels.jl"]
 ```

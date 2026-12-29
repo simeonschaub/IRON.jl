@@ -11,8 +11,8 @@ What `@fuse` builds on (`src/fuse`). [The `npu` dialect](@ref) is the reference 
 ```@autodocs
 Modules = [IRON]
 Public = false
-Filter = Main.internal
-Pages = Main.sources("fuse/macro.jl", "fuse/broadcast.jl", "fuse/operations/matmul.jl", "fuse/operations/columns.jl")
+Filter = x -> !(x isa Union{Function, Type}) || parentmodule(x) === IRON
+Pages = ["src/fuse/macro.jl", "src/fuse/broadcast.jl", "src/fuse/operations/matmul.jl", "src/fuse/operations/columns.jl"]
 ```
 
 ## The dialect
@@ -20,8 +20,8 @@ Pages = Main.sources("fuse/macro.jl", "fuse/broadcast.jl", "fuse/operations/matm
 ```@autodocs
 Modules = [IRON]
 Public = false
-Filter = Main.internal
-Pages = Main.sources("fuse/dialect.jl")
+Filter = x -> !(x isa Union{Function, Type}) || parentmodule(x) === IRON
+Pages = ["src/fuse/dialect.jl"]
 ```
 
 ## Recording and functions
@@ -29,8 +29,8 @@ Pages = Main.sources("fuse/dialect.jl")
 ```@autodocs
 Modules = [IRON]
 Public = false
-Filter = Main.internal
-Pages = Main.sources("fuse/record.jl", "fuse/epilogue.jl")
+Filter = x -> !(x isa Union{Function, Type}) || parentmodule(x) === IRON
+Pages = ["src/fuse/record.jl", "src/fuse/epilogue.jl"]
 ```
 
 ## Runs and launches
@@ -38,8 +38,8 @@ Pages = Main.sources("fuse/record.jl", "fuse/epilogue.jl")
 ```@autodocs
 Modules = [IRON]
 Public = false
-Filter = Main.internal
-Pages = Main.sources("fuse/launch.jl")
+Filter = x -> !(x isa Union{Function, Type}) || parentmodule(x) === IRON
+Pages = ["src/fuse/launch.jl"]
 ```
 
 ## Shared designs
@@ -47,8 +47,8 @@ Pages = Main.sources("fuse/launch.jl")
 ```@autodocs
 Modules = [IRON]
 Public = false
-Filter = Main.internal
-Pages = Main.sources("fuse/shared.jl")
+Filter = x -> !(x isa Union{Function, Type}) || parentmodule(x) === IRON
+Pages = ["src/fuse/shared.jl"]
 ```
 
 ## Stages on tile kernels
@@ -56,8 +56,8 @@ Pages = Main.sources("fuse/shared.jl")
 ```@autodocs
 Modules = [IRON]
 Public = false
-Filter = Main.internal
-Pages = Main.sources("fuse/templates.jl", "fuse/kernels.jl", "fuse/forms.jl", "fuse/planning.jl", "fuse/cost.jl", "fuse/choice.jl", "fuse/tile_launch.jl")
+Filter = x -> !(x isa Union{Function, Type}) || parentmodule(x) === IRON
+Pages = ["src/fuse/templates.jl", "src/fuse/kernels.jl", "src/fuse/forms.jl", "src/fuse/planning.jl", "src/fuse/cost.jl", "src/fuse/choice.jl", "src/fuse/tile_launch.jl"]
 ```
 
 ## Code of fused functions
@@ -65,6 +65,6 @@ Pages = Main.sources("fuse/templates.jl", "fuse/kernels.jl", "fuse/forms.jl", "f
 ```@autodocs
 Modules = [IRON]
 Public = false
-Filter = Main.internal
-Pages = Main.sources("fuse/lower.jl")
+Filter = x -> !(x isa Union{Function, Type}) || parentmodule(x) === IRON
+Pages = ["src/fuse/lower.jl"]
 ```
