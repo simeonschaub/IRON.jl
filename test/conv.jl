@@ -333,6 +333,18 @@ end
     end
     try
         @test launch_ranges(back) == [1:2]
+        # Kernels of an odd number of elements that the convolution before computes, alone and many.
+        for (n, count) in ((3, 4), (3, 512), (5, 2))
+            images, x, w = host_array(BFloat16, 8, 8, 2, 64), host_array(BFloat16, n, n, 1, count), host_array(BFloat16, 1, 1, 1, 2)
+            K = host_array(BFloat16, n, n, 2, count)
+            computed = statements_of() do
+                @fuse begin
+                    K .= BFloat16.(conv(x, w))
+                    BFloat16.(conv(images, K))
+                end
+            end
+            @test reduce(vcat, launch_ranges(computed)) == 1:2
+        end
         # A `reshape` of what an earlier convolution stores is another array,
         # whose stand-in would be filled before the launch. One to the size it
         # has is the array itself.

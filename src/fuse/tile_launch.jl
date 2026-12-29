@@ -604,6 +604,13 @@ function stand_ins(infos::Vector{StageInfo}, calls::Vector{Vector{FusedStage}})
     return found
 end
 
+# Whether what is in one piece of a tile of `m` is whole words, where its array has the size `needed`.
+function has_whole_words(m::TileMapping, needed::Dims)
+    shape = m.access.shape
+    apart = something(findfirst(d -> shape[d] != needed[d], eachindex(shape)), length(shape))
+    return prod(shape[1:apart]) * sizeof(m.access.eltype) % 4 == 0
+end
+
 # Whether the arrays of the stages `infos`, which are localized and whose calls
 # of tile kernels are `calls`, can be those of one launch: it has a host buffer
 # for each, none that the launch pads is on a buffer with another array, and
@@ -651,6 +658,13 @@ function arrays_share(planning, infos::Vector{StageInfo}, calls::Vector{Vector{F
         return (@refused planning "a launch takes at most $(TILE_BUFFERS - 1) arrays"; false)
     all(arrays -> length(arrays) == 1 || isdisjoint(arrays, padded), values(on_buffer)) ||
         return (@refused planning "an array that is loaded with padding shares its memory with another array of the launch, such as a `reshape` of it"; false)
+    # An array has room for the whole tiles of all stages, so those of one may be apart that are
+    # one run in an array of its own.
+    needed = Dict{Int, Dims}()
+    moved = [(m, of[m.access.arg]) for (plan, of) in zip(plans, places) for m in plan.mappings if haskey(of, m.access.arg)]
+    foreach(((m, q),) -> needed[q] = max.(get(needed, q, m.padded), m.padded), moved)
+    all(((m, q),) -> has_whole_words(m, needed[q]) || !has_whole_words(m, m.padded), moved) ||
+        return (@refused planning "a stage pads an array of which another one reads or writes tiles of an odd number of rows"; false)
     reloads = padding_reloads(plans, places, 1:TILE_BUFFERS)
     isempty(reloads) || return (@refused planning "the host pads an array between two launches: $(reload_reason(plans, first(reloads)))"; false)
     return true
