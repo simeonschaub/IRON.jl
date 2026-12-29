@@ -863,6 +863,29 @@ module TileKernels
         return nothing
     end
     # A tile of the part of an image that is `i` rows and `j` columns from its first, for each of them.
+    # A convolution of 12 x 12 x 2 images with 5 x 5 kernels, a block of two rows of its result at
+    # a time, of which each is pooled and inserted into a tile that is stored once.
+    function pooled_blocks_inserted!(y, w, b, x)
+        n = nt.bid(1)
+        image, weights = nt.load(x, (1, 1, 1, n), (32, 12, 2, 1)), nt.load(w, (1, 1, 1, 1), (5, 5, 2, 16))
+        bias = nt.load(b, (1, 1), (1, 16))
+        pooled = zeros(BFloat16, 4, 4, 16, 1)
+        for block in 1:4
+            patches = zeros(BFloat16, 8, 2, 5, 5, 2)
+            for ci in 1:2, kh in 1:5, kw in 1:5
+                part = nt.extract(image, (6 - kw, 4 - kh + 2block, ci), (8, 2, 1); step = (1, 1, 1))
+                patches = nt.insert(patches, (1, 1, kw, kh, ci), part)
+            end
+            products = muladd(reshape(patches, 16, 50), reshape(weights, 50, 16), zeros(Float32, 16, 16))
+            sums = BFloat16.(products .+ bias)
+            largest = maximum(reshape(sums, 2, 4, 2, 1, 16); dims = (1, 3))
+            pooled = nt.insert(pooled, (1, block, 1, 1), max.(reshape(largest, 4, 1, 16), 0))
+        end
+        nt.store(y, (1, 1, 1, n), pooled)
+        return nothing
+    end
+    nt.memory_tile_padding(::typeof(pooled_blocks_inserted!)) = true
+
     function patches_of_images!(y, x, tiles)
         M, N, C = tiles
         n = nt.bid(1)
@@ -3458,6 +3481,17 @@ if npu_present()
                 quiet(() -> @npu grid = (4,) TileKernels.turned_blocks!(y, x, nt.Constant((U, B, N))))
                 @test Array(y) == reshape(reverse(reshape(X, U, B, :); dims = 2), U * B, :)
             end
+        end
+
+        @testset "blocks of maxima that are inserted" begin
+            X, W, B = BFloat16.(rand(rng, -2:2, 12, 12, 2, 32)), BFloat16.(rand(rng, -2:2, 5, 5, 2, 16)), BFloat16.(rand(rng, -3:3, 1, 16))
+            y, w, b, x = NPUArray(fill(BFloat16(99), 4, 4, 16, 32)), NPUArray(W), NPUArray(B), NPUArray(X)
+            quiet(() -> @npu grid = (32,) TileKernels.pooled_blocks_inserted!(y, w, b, x))
+            sums = [sum(Float32.(X[i .+ (4:-1:0), j .+ (4:-1:0), :, n]) .* W[:, :, :, c]) + B[c] for i in 1:8, j in 1:8, c in 1:16, n in 1:32]
+            largest = [max(maximum(sums[(2i - 1):2i, (2j - 1):2j, c, n]), 0) for i in 1:4, j in 1:4, c in 1:16, n in 1:32]
+            # The core compiler of this toolchain loads some elements of a result before it is
+            # stored: https://github.com/Xilinx/llvm-aie, pass `aie-ptr-mod-opt`.
+            @test Array(y) == BFloat16.(largest) broken = pkgversion(IRON.AIE_LLVM_Toolchain_jll) <= v"22.0.0+3"
         end
 
         @testset "functions of rounded products" begin
