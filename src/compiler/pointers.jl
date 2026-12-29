@@ -146,6 +146,20 @@ function lane_access(core::CoreContext, op::IR.Operation, body::Union{Nothing, I
     return LaneAccess(op, base, offset)
 end
 
+# The operations in `block` and in the regions of these, each after those in it.
+function nested_operations!(found::Vector{IR.Operation}, block::IR.Block)
+    for op in block
+        for region in op, inner in region
+            nested_operations!(found, inner)
+        end
+        push!(found, op)
+    end
+    return found
+end
+
+# The operation that `new` makes, before `op`: its result.
+before!(op::IR.Operation, new::IR.Operation) = (IR.insert_before!(IR.block(op), op, new); IR.result(new, 1))
+
 # The most pointers that a loop is given: a core has eight registers for them.
 const CARRIED_POINTERS = 6
 

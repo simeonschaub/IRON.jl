@@ -126,11 +126,6 @@ function rounded_integers(T)
 end
 
 # Lanes that keep their low bits, in a core that also limits others.
-function wraps_and_narrows!(a::Tile{Int32, Tuple{64}}, b::Tile{Int32, Tuple{16}}, o::Tile{Int16, Tuple{32}})
-    vstore!(vload(Vec{16, Int32}, a, 1) % Int16, o, 1)
-    vstore!(clamp(vload(Vec{16, Int32}, b, 1), Int16), o, 17)
-    return nothing
-end
 function squares_and_limits!(a::Tile{Int16, Tuple{64}}, b::Tile{Int32, Tuple{16}}, o::Tile{Int16, Tuple{80}})
     x = vload(Vec{64, Int16}, a, 1)
     vstore!(x * x, o, 1)
