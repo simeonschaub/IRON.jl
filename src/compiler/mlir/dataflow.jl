@@ -686,8 +686,9 @@ What the kernels of one core of a design share while they are compiled.
 """
 mutable struct CoreContext
     const design::DesignContext
-    # Whether the core has a `vsrs` that shifts, and so rounds halves upwards.
-    shifts::Bool
+    # How the operations of the core need the vector unit to round halves, which is one
+    # setting of a core: `:up`, `:even`, or `nothing` if either will do (see `round_halves!`).
+    halves::Union{Nothing, Symbol}
     # The names of the core's endpoints that have others than their FIFOs, by the
     # FIFO's: those that a memory tile's program feeds (see `kept_endpoint`).
     const endpoints::Dict{String, String}
@@ -699,7 +700,7 @@ mutable struct CoreContext
     const views::Dict{IR.Value, Tuple{IR.Value, Any}}
 end
 CoreContext(design::DesignContext, endpoints = Dict{String, String}()) =
-    CoreContext(design, false, endpoints, Dict{IR.Value, Tuple{IR.Value, Any}}())
+    CoreContext(design, nothing, endpoints, Dict{IR.Value, Tuple{IR.Value, Any}}())
 
 # The core body of a worker: an unbounded scf.for, so the core loops forever and is
 # paced by FIFO backpressure. Each iteration either acquires one tile per endpoint,
@@ -730,7 +731,7 @@ function emit_core_body!(ctx::IR.Context, core::CoreContext, @nospecialize(w::Wo
     # round. Unless a `vsrs` shifts, and so needs that rounding, the core rounds
     # halves to even, as the host does. The register is set once, here: the
     # compiler does not keep a setting in step with the operations around it.
-    core.shifts || round_to_even!(ctx, core, body, device)
+    core.halves === :up || round_to_even!(ctx, core, body, device)
     push!(loop_body, scf.yield(IR.Value[]; location = loc(ctx)))
     push!(
         body, scf.for_(

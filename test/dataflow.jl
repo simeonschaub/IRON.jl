@@ -158,6 +158,28 @@ end
 wide_transpose(a::Tile{Int16, Tuple{8, 8}}, c::Tile{Int16, Tuple{8, 8}}) =
     vstore!(transpose(vload(Mat{8, 8, Int16}, a, 1, 1)), c, 1, 1)
 
+float_product(a::Tile{T, Tuple{R, K}}, b::Tile{T, Tuple{K, C}}, c::Tile{Float32, Tuple{R, C}}) where {T, R, K, C} =
+    vstore!(muladd(vload(Mat{R, K, T}, a, 1, 1), vload(Mat{K, C, T}, b, 1, 1), vload(Mat{R, C, Float32}, c, 1, 1)), c, 1, 1)
+
+# Narrows integers by a shift and multiplies floats, in one core.
+struct NarrowAndMultiply{Shift} <: Function end
+function (::NarrowAndMultiply{Shift})(x, i, o, c) where {Shift}
+    vstore!(vsrs(Vec{32, Int16}, vload(Vec{32, Int32}, i, 1), Int32(Shift)), o, 1)
+    vstore!(vmatmul(vload(Mat{4, 8, BFloat16}, x, 1), vload(Mat{8, 4, BFloat16}, x, 33), zero(Mat{4, 4, Float32})), c, 1)
+    return nothing
+end
+function narrow_and_multiply_program(shift)
+    tiles = (Tile{BFloat16, Tuple{64}}, Tile{Int32, Tuple{32}}, Tile{Int16, Tuple{32}}, Tile{Float32, Tuple{16}})
+    x, i, o, c = (ObjectFifo{T}(name; depth = 1) for (T, name) in zip(tiles, ("x", "i", "o", "c")))
+    rt = Runtime()
+    start!(rt, Worker(NarrowAndMultiply{shift}(), [consumer(x), consumer(i), producer(o), producer(c)]))
+    fill!(rt, producer(x), 1)
+    fill!(rt, producer(i), 2)
+    drain!(rt, consumer(o), 3)
+    drain!(rt, consumer(c), 4)
+    return Program(npu2, rt, [tiles...])
+end
+
 # A 2x2 version of the whole-array multiply from A': the memory tiles take A' `run`
 # rows at a time and hold a whole band of B, replayed for each of the `bands` of A.
 function retiled_matmul_program(; m = 16, k = 16, n = 16, run = 32, K = 64, bands = 3)
@@ -400,6 +422,18 @@ end
     @test count("vector.contract", ir) == 1
     T16 = Tile{Int16, Tuple{8, 8}}
     @test_throws "no transpose for" lower(wide_transpose, Tuple{T16, T16})
+    # The multiplier rounds the factors of floats where the first is 8x8.
+    float_tiles(T, R, K, C) = Tuple{Tile{T, Tuple{R, K}}, Tile{T, Tuple{K, C}}, Tile{Float32, Tuple{R, C}}}
+    @test count("vector.contract", lower(float_product, float_tiles(BFloat16, 4, 8, 4))) == 1
+    for (T, C) in ((BFloat16, 8), (BFloat16, 4), (Float32, 8))
+        @test_throws "share an exponent" lower(float_product, float_tiles(T, 8, 8, C))
+    end
+end
+
+@testset "one rounding in a core" begin
+    # A core sets its rounding once, and these two need it different.
+    @test_throws "round halves in two ways" generate_mlir(narrow_and_multiply_program(1))
+    @test occursin("aievec.srs", generate_mlir(narrow_and_multiply_program(0)))
 end
 
 # The code of a core that calls `kernel` with two tiles `T` of input and one of output.

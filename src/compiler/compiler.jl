@@ -331,6 +331,19 @@ const NARROW_FLOATS = (Float16, BFloat16)
 const FLOAT_ARITH = (Base.add_float, Base.sub_float, Base.mul_float, Base.div_float)
 const FLOAT_CONVERSIONS = (Base.fpext, Base.fptrunc, Base.sitofp, Base.uitofp, Base.fptosi, Base.fptoui)
 
+# Note that an operation of the core needs halves rounded `how`, `:up` or `:even`: it is an
+# error if another one needs the other way. A core makes that setting once, at its start.
+function round_halves!(kc::KernelContext, how::Symbol)
+    in_core(kc) || return nothing
+    kc.core.halves in (nothing, how) || kernel_error(
+        "a core cannot round halves in two ways: the shift of `vsrs` rounds them up, and a matrix \
+        product of floats needs them rounded to even. Give the two to different \
+        workers, or to different launches"
+    )
+    kc.core.halves = how
+    return nothing
+end
+
 # Make the core that `block` is code of round halves to even from here on (see
 # `rounding_setter`). Nothing for a device whose setter is not known.
 function round_to_even!(ctx::IR.Context, core::CoreContext, block::IR.Block, device)
