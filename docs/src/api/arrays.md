@@ -19,6 +19,7 @@ Base.unsafe_wrap(::Type{Array}, ::NPUArray)
 aligned_array
 synchronize
 @sync
+part_in_large_pages
 ```
 
 ## Matrix products

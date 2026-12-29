@@ -601,7 +601,7 @@ end
     end
 
     @testset "memory in large pages" begin
-        for nbytes in (IRON.LARGE_PAGE, IRON.LARGE_PAGE + IRON.SMALL_PAGE, 3 * IRON.LARGE_PAGE - IRON.SMALL_PAGE)
+        for nbytes in (IRON.LARGE_PAGE, IRON.LARGE_PAGE + IRON.PAGE_SIZE, 3 * IRON.LARGE_PAGE - IRON.PAGE_SIZE)
             p = IRON.map_large_pages(nbytes)
             # A system without large pages gives none.
             p === nothing && continue

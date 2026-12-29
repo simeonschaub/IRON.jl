@@ -136,9 +136,8 @@ end
 # has no whole large page to be in, and measured on NPU2 (Strix), it gains nothing
 # from one.
 
-# The bytes of a large page, which starts at a multiple of them, and of a small one.
+# The bytes of a large page, which starts at a multiple of them.
 const LARGE_PAGE = 2^21
-const SMALL_PAGE = 4096
 
 # Of `mmap` and `madvise` on Linux.
 const PROT_READ_WRITE = Cint(0x03)
@@ -148,7 +147,7 @@ const MADV_HUGEPAGE = Cint(14)
 
 unmap(p::Ptr{Cvoid}, nbytes::Integer) = (@ccall munmap(p::Ptr{Cvoid}, nbytes::Csize_t)::Cint; nothing)
 
-# Map `nbytes`, a multiple of `SMALL_PAGE`, from a multiple of `LARGE_PAGE` on, with
+# Map `nbytes`, a multiple of `PAGE_SIZE`, from a multiple of `LARGE_PAGE` on, with
 # the advice to have them in large pages. Those lie within the mapping, so that its
 # last bytes are in small pages and no more memory is used than asked for. `nothing`
 # if the system does not do it.
@@ -178,7 +177,7 @@ end
 # The memory is given back with the buffer (see `end_buffer!`), which is after
 # every run that uses it (see `Work`), and never for what a lost run may still use.
 function large_buffer(dev, nbytes::Int)
-    whole = cld(nbytes, SMALL_PAGE) * SMALL_PAGE
+    whole = cld(nbytes, PAGE_SIZE) * PAGE_SIZE
     p = map_large_pages(whole)
     p === nothing && return nothing
     bo = try
@@ -192,10 +191,15 @@ function large_buffer(dev, nbytes::Int)
     return SharedBuffer(bo; mapping = (p, whole))
 end
 
-# How much of the memory of `a` is in large pages, from 0 to 1, for timings: the
-# system gives small pages without a word when it has no large ones, and a launch
-# may then take much longer. Linux says it of whole mappings, so for an array that
-# shares its mapping with other memory this is the most it can be.
+"""
+    IRON.part_in_large_pages(a::NPUArray) -> Float64
+
+How much of the memory of `a` is in large pages (2 MiB), from 0 to 1. IRON asks for
+them for arrays of 2 MiB or more, but the system gives small ones without a word when
+it has none left, and a launch may then take much longer: worth a look when a
+launch is timed. Linux says it of whole mappings, so for an array that shares its
+mapping with other memory this is the most it can be.
+"""
 function part_in_large_pages(a::NPUArray)
     isempty(a) && return 0.0
     start, stop = memory_range(a.data)
@@ -806,16 +810,17 @@ const RUN_COUNTS = RunCounts(0, 0, 0.0, WeakRef(nothing), 0)
 """
     IRON.run_counts() -> (; runs, switches, designs, seconds)
 
-What this session has run on the NPU since [`IRON.reset_run_counts!`](@ref): the
-number of runs of a design submitted, which is the number of launches; how many
-of them were submitted on another design than the run before, for which the NPU
-loads that design first; the number of designs that hold a hardware context now;
-and the time the runs that have been seen to end took, from their start until
-that was seen, in seconds, with a time when several runs were under way counted
-once: call [`IRON.synchronize`](@ref) first for all that were submitted. That
-includes the NPU's loading of a design that is not the one of the
-run before, and not what a design's first run does before it starts: opening
-the design and its hardware context.
+What this session has run on the NPU since [`IRON.reset_run_counts!`](@ref):
+
+  - `runs`: the runs of a design that were submitted, one for each launch.
+  - `switches`: how many of them were on another design than the run before. The
+    NPU loads that design first.
+  - `designs`: the designs that hold a hardware context now.
+  - `seconds`: the time from the start of the runs until they were seen to have
+    ended, where a time with several runs under way counts once. It includes the
+    loading of a design at a switch, but not the opening of a design and its
+    hardware context at its first run. Call [`IRON.synchronize`](@ref) first, so
+    that all runs count.
 """
 function run_counts()
     designs = @lock DEVICE_LOCK count(w -> w.value !== nothing, OPEN_DESIGNS)

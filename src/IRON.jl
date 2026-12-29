@@ -135,7 +135,7 @@ export shift_round_saturate
 export QuantizedMatrix
 
 public compile, run!, instructions, close_design!, CompiledProgram, Sequence
-public on_host, aligned_array, synchronize, @sync, run_counts, reset_run_counts!
+public on_host, aligned_array, synchronize, @sync, run_counts, reset_run_counts!, part_in_large_pages
 public inverse_sqrt, logistic, erf, erfc
 
 # XRT aborts a process that ends while a run is under way.
