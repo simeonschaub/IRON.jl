@@ -273,8 +273,9 @@ function run_network(name, network, params, x, labels, batch)
             dense = time_ms(() -> lenet_dense!(a, npu); clock = npu_clock)
             upload = time_ms(() -> copyto!(images[10000], xb))
             @printf(
-                "         batch 10000 by launch: convolutions %.2f ms (median %.2f) at %d MHz, dense layers %.2f ms (median %.2f) at %d MHz; copying the images to the NPU %.2f ms\n",
+                "         batch 10000 by launch: convolutions %.2f ms (median %.2f) at %d MHz, dense layers %.2f ms (median %.2f) at %d MHz; copying the images to the NPU %.2f ms; %s of the images in large pages\n",
                 convolutions.min, convolutions.median, convolutions.clock, dense.min, dense.median, dense.clock, upload.min,
+                large_pages(images[10000]),
             )
         end
     end

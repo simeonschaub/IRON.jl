@@ -202,6 +202,26 @@ function large_buffer(dev, nbytes::Int)
     return SharedBuffer(bo; mapping = (p, whole))
 end
 
+# How much of the memory of `a` is in large pages, from 0 to 1, for timings: the
+# system gives small pages without a word when it has no large ones, and a launch
+# may then take much longer. Linux says it of whole mappings, so for an array that
+# shares its mapping with other memory this is the most it can be.
+function part_in_large_pages(a::NPUArray)
+    isempty(a) && return 0.0
+    start, stop = memory_range(a.data)
+    kilobytes, inside = 0, false
+    for line in eachline("/proc/self/smaps")
+        range = match(r"^([0-9a-f]+)-([0-9a-f]+) ", line)
+        if range !== nothing
+            from, to = parse.(UInt, range.captures; base = 16)
+            inside = from < stop && start < to
+        elseif inside && startswith(line, "AnonHugePages:")
+            kilobytes += parse(Int, split(line)[2])
+        end
+    end
+    return min(1.0, 1024 * kilobytes / sizeof(a.data))
+end
+
 # Allocate an NPU-resident, host-mapped buffer of shape `dims`, its contents left
 # uninitialized. Data buffers are host-only in bank 0, the default the Python
 # XRTTensor uses; the caller fills and syncs it. The mapping is wrapped as a

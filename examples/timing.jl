@@ -22,6 +22,10 @@ function npu_clock()
     return Int(reinterpret(UInt32, buffer[41:44])[1])
 end
 
+# How much of each array is in large pages, such as "100% 0%", to print with a time:
+# launches on large arrays take longer where the system had only small ones.
+large_pages(arrays...) = join((string(round(Int, 100 * IRON.part_in_large_pages(a)), "%") for a in arrays), " ")
+
 # The minimum and median time of `calls` calls of `f` and the launches they submit,
 # in ms, and the clock at the minimum, after `warmup` seconds of calling it: the
 # driver raises the NPU's clock under load.

@@ -611,6 +611,21 @@ end
             IRON.unmap(p, nbytes)
             @test !is_mapped(p) && !is_mapped(p + nbytes - 1)
         end
+        # How much of an array is in them: none before it is touched, and none where the
+        # system is told to give small ones.
+        for small in (false, true)
+            nbytes = 2 * IRON.LARGE_PAGE
+            p = IRON.map_large_pages(nbytes)
+            p === nothing && continue
+            MADV_NOHUGEPAGE = Cint(15)
+            small && @ccall madvise(p::Ptr{Cvoid}, nbytes::Csize_t, MADV_NOHUGEPAGE::Cint)::Cint
+            bytes = NPUArray{UInt8, 1}(nothing, unsafe_wrap(Array, Ptr{UInt8}(p), nbytes))
+            @test IRON.part_in_large_pages(bytes) == 0
+            fill!(bytes.data, 0x01)
+            @test IRON.part_in_large_pages(bytes) in (small ? (0,) : (0, 0.5, 1))
+            IRON.unmap(p, nbytes)
+        end
+        @test IRON.part_in_large_pages(NPUArray{UInt8, 1}(nothing, UInt8[])) == 0
         # More than there are addresses for.
         @test IRON.map_large_pages(2^50) === nothing
     end
@@ -774,6 +789,7 @@ if npu_present()
             # The system gives large pages only where it can, so this is of the memory
             # it was asked for.
             @test in_large_pages(x) skip = !large_pages_given()
+            @test 0 <= IRON.part_in_large_pages(x) <= 1
             copyto!(x, repeat(x0, rows ÷ length(x0), 3))
             y = NPUArray(zeros(Int32, rows))
             IRON.run!(one, part(x), part(y); async = true)
