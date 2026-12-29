@@ -260,7 +260,16 @@ vector unit has instructions for, right to about four bits:
 | `exp2` | 6.2% | 137 cycles | 2376 cycles |
 
 It changes no other function of a vector and none of a number. A `sigmoid` or a softmax gets
-no coarse version by it: write one with these functions where four bits are enough.
+no coarse version by it: write one with these functions where four bits are enough. This is
+`swish.(a)`, off by up to 0.021 and a zero for `x` from -6 down, in 853 cycles for 1024
+elements in place of 4489:
+
+```julia
+@fastmath c .= 0.5f0 .* a .* (1.0f0 .+ tanh.(0.5f0 .* a))
+```
+
+Write `0.5f0 .* a` in the broadcast: in a function of one element `0.5f0 * x` is a `Float32`,
+whose `tanh` stays accurate.
 
 Three things differ from the host:
 
