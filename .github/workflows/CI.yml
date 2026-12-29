@@ -49,6 +49,7 @@ jobs:
     permissions:
       actions: write # needed to allow julia-actions/cache to proactively delete old caches that it has created
       contents: write
+      pull-requests: read # needed to deploy previews of pull requests
       statuses: write
     steps:
       - uses: actions/checkout@v7

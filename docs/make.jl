@@ -64,4 +64,5 @@ makedocs(;
 deploydocs(;
     repo = "github.com/simeonschaub/IRON.jl",
     devbranch = "main",
+    push_preview = true,
 )
