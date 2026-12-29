@@ -1315,6 +1315,21 @@ module TileKernels
         return nothing
     end
 
+    # Halves of columns put one at a time into a tile, which another loop then reads.
+    function upper_halves!(y, x, tiles)
+        M, N = tiles
+        j = nt.bid(1)
+        t, halves, doubled = nt.load(x, (1, j), (M, N)), zeros(eltype(x), M, N), zeros(eltype(x), M, N)
+        for c in 1:N
+            halves = nt.insert(halves, (1, c), nt.extract(t, (1, c), (M ÷ 2, 1)))
+        end
+        for c in 1:N
+            doubled = nt.insert(doubled, (1, c), nt.extract(halves, (1, c), (M, 1)) .* eltype(x)(2))
+        end
+        nt.store(y, (1, j), doubled)
+        return nothing
+    end
+
     # A tile that every iteration of a loop makes anew, without reading the
     # one of before, and that is used after the loop.
     function made_anew!(y, x, w, repeats::Int, tiles)
@@ -2200,6 +2215,14 @@ end
             TileKernels.rows_apart!, Tuple{nt.TileArray{Int16, 2}, nt.TileArray{Int16, 2}, typeof(nt.Constant(TileKernels.tripled_sum)), typeof(nt.Constant((64, 4, 128)))},
         )
         @test tripled isa IRON.TileKernel
+    end
+
+    @testset "a carried tile that is read through views" begin
+        # The first loop is made anew with pointers, and the views in the second are of its result.
+        y, x = host_array(BFloat16, 64, 32), host_array(BFloat16, 64, 32)
+        kernel = IRON.analyzed(IRON.tile_call(TileKernels.upper_halves!, (y, x, nt.Constant((64, 8))); grid = (4,)))
+        ir = generate_mlir(IRON.canonical_program(IRON.kernels_design([kernel])))
+        @test occursin(r"\) -> \(?memref<", ir) && occursin("llvm.load", ir)
     end
 
     @testset "a tile filled with a value that is computed" begin

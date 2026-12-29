@@ -221,6 +221,9 @@ function carry_pointers!(ctx::IR.Context, core::CoreContext, loop::IR.Operation)
     for i in eachindex(inits)
         API.mlirValueReplaceAllUsesOfWith(IR.result(loop, i), IR.result(carrying, i))
     end
+    # A tile that the loop carries may be what views of tiles are of.
+    renewed = Dict{Any, IR.Value}(IR.result(loop, i) => IR.result(carrying, i) for i in eachindex(inits))
+    isempty(renewed) || map!(((base, start),) -> (get(renewed, base, base), get(renewed, start, start)), values(core.views))
     IR.rmfromparent!(loop)
     return nothing
 end
