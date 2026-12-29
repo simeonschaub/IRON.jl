@@ -1116,6 +1116,14 @@ module TileKernels
         return nothing
     end
 
+    function muladd_of_floats_in_loop!(y, x, n::Int, tiles)
+        t = Float32.(nt.load(x, (1, nt.bid(1)), tiles))
+        for _ in 1:n
+            t = muladd(t, t, t)
+        end
+        nt.store(y, (1, nt.bid(1)), BFloat16.(t))
+        return nothing
+    end
     function muladd_of_floats!(y, x, tiles)
         t = Float32.(nt.load(x, (1, nt.bid(1)), tiles))
         nt.store(y, (1, nt.bid(1)), BFloat16.(muladd(t, t, t)))
@@ -1313,7 +1321,7 @@ end
         I8, I32 = nt.TileArray{Int8, 2}, nt.TileArray{Int32, 2}
         for rows in (24, 8)
             message = kernel_error(() -> IRON.tile_kernel(TileKernels.int8_product!, Tuple{I32, I8, I8, typeof(nt.Constant((rows, 16, 64)))}))
-            @test occursin("throws before it stores anything: a product of tiles of `Int8` is one of", message)
+            @test occursin("a product of tiles of `Int8` is one of", message)
             @test occursin("with `M` a multiple of 16", message) && occursin("tile.jl", message) && !occursin("stores nothing", message)
         end
         @test IRON.tile_kernel(TileKernels.int8_product!, Tuple{I32, I8, I8, typeof(nt.Constant((16, 16, 64)))}) isa IRON.TileKernel
@@ -1640,6 +1648,8 @@ end
         @test occursin("has the padding mode `Nan`, which is for arrays of floats", problem)
         @test occursin("is reduced over are positive integers, not (0,)", message(TileKernels.sum_over_nothing!))
         @test occursin("`muladd` of tiles takes matrices of `BFloat16`", message(TileKernels.muladd_of_floats!))
+        looped = kernel_error(() -> IRON.tile_kernel(TileKernels.muladd_of_floats_in_loop!, Tuple{A(2), A(2), Int, typeof(nt.Constant((16, 16)))}))
+        @test occursin("`muladd` of tiles takes matrices of `BFloat16`", looped) && occursin("tile.jl:", looped)
     end
 
     @testset "a core is not sent what is a constant" begin

@@ -611,6 +611,13 @@ function tile_kernel_ir(@nospecialize(f), @nospecialize(argtypes); splice = noth
         RegionIR.setlayer!(ir, TileKernelLayer(distinct))
     end
     problems = String[string(problem, " (", kernel_line(ir, op), ")") for (op, problem) in RegionIR.layer_problems(ir.ext, ir)]
+    # Calls of `kernel_problem` that a loop or a condition may skip: without one
+    # around them the kernel always throws.
+    RegionIR.walk(ir) do op
+        called(ir, op) === kernel_problem || return
+        message = RegionIR.known_constant(ir, only(RegionIR.operands(ir, op, :args)))
+        push!(problems, string(something(message, "a function is called with arguments it does not take"), " (", kernel_line(ir, op), ")"))
+    end
     isempty(problems) || throw(KernelError(kernel_problems(f, problems)))
     return ir
 end
