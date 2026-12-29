@@ -1875,7 +1875,9 @@ if npu_present()
                 IRON.synchronize()
                 @test IRON.run_counts().runs == runs
                 @test isapprox(Array(p), wanted; rtol = 1.0e-4, atol = 1.0e-7)
-                @test all(s -> abs(s - 1) <= 1.0f-6, sum(Array(p); dims = 1))
+                # A lane adds the exponentials of 2048 rows one after the other, 128 of them, each sum
+                # rounded: that alone is up to 1.1e-6.
+                @test all(s -> abs(s - 1) <= 2.0f-6, sum(Array(p); dims = 1))
                 # Either way gives the same.
                 other = NPUArray{Float32}(undef, M, N)
                 M <= 2048 && quiet(() -> IRON.with_options(() -> (@fuse other .= softmax(a * b; dims = 1)); apart = runs == 1))
