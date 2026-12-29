@@ -95,17 +95,18 @@ function emit_part_offset!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
     ir, ctx = kc.ir, kc.ctx
     S = RegionIR.type(ir, RegionIR.operand(ir, op, :tile))
     T = RegionIR.type(ir, RegionIR.kind(ir, op) == k"nputile.insert" ? RegionIR.operand(ir, op, :value) : RegionIR.result(ir, op))
+    shape = part_size(T, S)
     fixed, computed = 0, nothing
     stride = 1
     op_of(f, a, b) = push_result!(block, f(a, b; result = IR.type(a), location = loc(ctx)))
     for (d, o) in enumerate(RegionIR.operands(ir, op, :index))
-        step = size(T)[d] * stride
+        step = shape[d] * stride
         i = constant_operand(ir, o)
         if i !== nothing
             fixed += (i - 1) * step
         else
             term = op_of(arith.subi, read_operand!(kc, block, o), lookup!(kc, block, 1))
-            term = op_of(arith.muli, term, lookup!(kc, block, size(T)[d]))
+            term = op_of(arith.muli, term, lookup!(kc, block, shape[d]))
             stride == 1 || (term = op_of(arith.muli, term, lookup!(kc, block, stride)))
             computed = computed === nothing ? term : op_of(arith.addi, computed, term)
         end
@@ -120,6 +121,8 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(constan
     check_shift(shift, "the `shift` of a `shift_round_saturate` of tiles", 31)
     return lookup!(kc, block, Int32(shift))
 end
+
+emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(part_start), ops) = lookup!(kc, block, ops[1])
 
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(tile_view), ops)
     S = value_type(kc, ops[2])
@@ -1447,12 +1450,19 @@ function core_pool(plans)
     return pool
 end
 
-# Whether the part `V` of the matrix `T` at the element `offset`, a number or
-# what a core computes, has all its columns at multiples of a vector.
-function part_of_vectors(@nospecialize(T), @nospecialize(V), offset)
-    (length(size(T)) == 2 && length(size(V)) == 2 && offset isa Int) || return false
-    L = NPUTile.copy_lanes(eltype(T))
-    return first(size(T)) % L == 0 && first(size(V)) % L == 0 && offset % L == 0
+# The tile `T` and a part `V` of it that is not contiguous as matrices with the columns of the part.
+function inserted_matrices(@nospecialize(V), @nospecialize(T))
+    part, E = part_matrix(V, T), eltype(T)
+    return Tile{E, Tuple{part.stride, length(T) ÷ part.stride}}, Tile{E, Tuple{part.size...}}
+end
+
+# The lanes of the vectors that the matrix `V` is copied with to a part of the matrix `T`: all columns of
+# the part start at a multiple of that, as the part starts at a multiple of its own rows in a column.
+# The core loads and stores 16 bytes and more at a time; with fewer it copies single elements.
+function part_lanes(@nospecialize(T), @nospecialize(V))
+    rows = gcd(first(size(T)), first(size(V)))
+    L = min(rows & -rows, NPUTile.copy_lanes(eltype(T)))
+    return L * sizeof(eltype(T)) >= 16 ? L : 1
 end
 
 # Emit `f(arguments...)` into `block`, where an argument is a constant, or a
@@ -1617,9 +1627,12 @@ function emit_tile_op!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
             if contiguous(size(V), size(T))
                 emit_helper!(kc, block, copyto!, V => emit_view!(kc, block, V, into, offset), V => lookup!(kc, block, value))
             else
+                # Both as matrices with the columns of the part.
+                TM, VM = inserted_matrices(V, T)
+                as(M, D, x) = M === D ? x : emit_view!(kc, block, M, x, 0)
                 emit_helper!(
-                    kc, block, copy_part!, T => into, V => lookup!(kc, block, value), offset isa Int ? offset : Int => offset,
-                    Val(part_of_vectors(T, V, offset)),
+                    kc, block, copy_part!, TM => as(TM, T, into), VM => as(VM, V, lookup!(kc, block, value)),
+                    offset isa Int ? offset : Int => offset, Val(part_lanes(TM, VM)),
                 )
             end
         end

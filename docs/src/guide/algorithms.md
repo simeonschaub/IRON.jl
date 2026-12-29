@@ -47,12 +47,11 @@ The column "Faster" compares the time with copies to the host's.
   FFT of 512 points 9 stages. The host's vectors of 16 `Float32` do that at the
   speed of its memory. For the FFT, the copies and the reordering of the result
   on the host take three times as long as the launch.
-- **A convolution is faster still as one product of tiles.** `conv_pooled!` in
-  the example takes 13,400 cycles of a core for an image of 28 x 28 with 6
-  kernels, a bias, `relu` and the pooling, at 10000 images, against 2.8 times
-  that for the kernel behind `conv`; for 12 x 12 x 6 with 16 kernels it is
-  18,500 cycles, against 1.2 times that. It is not what `conv` runs yet: its
-  rows are whole vectors, which the host has to pad and cut.
+- **A convolution is faster still as one product of tiles.** For 10000 images of
+  28 x 28 with 6 kernels, a bias, `relu` and the pooling, a launch of
+  `conv_pooled!` in the example takes 2.3 ms, against 6.9 ms for the same with
+  `conv`; for 12 x 12 x 6 with 16 kernels it takes 2.4 ms, against 3.8 ms. It is
+  not what `conv` runs yet.
 - **The Lorenz system loses by a factor of 1.6 though no data moves.** A step of
   16 trajectories takes 722 cycles on a core, for 31 products and 37 sums of
   `Float32`, which the vector unit computes from parts; the host has them as
@@ -71,17 +70,14 @@ The column "Faster" compares the time with copies to the host's.
 | Lorenz | 722 cycles a step of 16 trajectories | about 350 instructions of the vector unit, one a cycle, counted from the operations of a step |
 | FFT | 33 cycles a point | 12.9 cycles with 16 lanes of `Float32`, counted the same way. AMD's library reaches 1.76 cycles a point with 16-bit integers and a kernel written by hand (Vitis DSP library 2024.2, `fft_ifft_dit_1ch`, 512 points, AIE-ML) |
 | Blur as a product | 1.2 (`Int8`) and 2.3 (`BFloat16`) cycles a pixel for the product, 7.1 and 12.4 with the pass along the rows | the bytes: 2 to 6 MB a launch move in 0.04 to 0.1 ms |
-| Convolution, 256 images | 0.30 to 0.47 ms a launch with `nt.conv!`; pooled, with a bias and `relu`, 0.22 to 0.27 ms | as one product of tiles 0.12 to 0.14 ms (`conv_patches!` in the example), pooled 0.14 to 0.17 ms (`conv_pooled!`); the host pads the images and cuts the results for both, which costs more than the launch today |
-| Pooled convolution as a product, 10000 images | 13,400 (28 x 28 x 1 to 6) and 18,500 (12 x 12 x 6 to 16) cycles an image | 3,900 and 10,400 cycles for the products alone, at 29.5 multiplications a cycle |
+| Convolution, 256 images | pooled, with a bias and `relu`, 0.26 (28 x 28 x 1 to 6) and 0.18 ms (12 x 12 x 6 to 16) a launch with `conv` | as one product of tiles 0.13 and 0.14 ms (`conv_pooled!` in the example), whose images the memory tiles pad |
+| Pooled convolution as a product | 10,800 (28 x 28 x 1 to 6) and 12,200 (12 x 12 x 6 to 16) cycles an image | 2,900 and 5,200 cycles for the products alone, at 29.5 multiplications a cycle |
 
 None of these kernels reaches its limit. Those with a limit in cycles take 1.5 to
-3.4 times as long, for three reasons:
+3.7 times as long, for two reasons:
 
 - **Work around the products.** A convolution copies the image into patches and
   pools the results, and nearest neighbors searches each row for its smallest.
-- **Vectors that are not full.** A row of the result takes whole vectors of 16:
-  of the products of the two convolutions above, 75% and 50% are for positions
-  that the result has.
 - **`Float32` arithmetic.** A product of `Float32`, as in the FFT and the Lorenz
   system, is several instructions.
 
@@ -101,6 +97,3 @@ floating point reach 137 multiplications a cycle on each core of the whole array
 - Keep data in `NPUArray`s between launches. `IRON.on_host` gives the host's
   view of an array without a copy; a flush of the cache costs about 0.01 ms a
   megabyte, 0.02 ms after a write.
-- A part at a step starts at a row that is known when the kernel is compiled.
-  For several of them in turn, fold over a tuple of constants (`filled` in
-  `examples/algorithms/conv.jl`) and not over a loop's counter.

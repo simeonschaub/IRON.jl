@@ -13,7 +13,6 @@
 using IRON
 import IRON.NPUTile as nt
 using BFloat16s: BFloat16
-using LinearAlgebra: mul!
 
 # What is added to the score of a key that is not to be seen.
 const HIDDEN = -1.0f30
@@ -72,72 +71,37 @@ end
     return keys, values, nt.extract(flat, (2 * d + 1,), (kb,))
 end
 
-# What is added to the scores of query `j`: `hidden` has an element for each
-# key, or a column for each query.
-@inline hidden_scores(hidden::Tile{BFloat16, Tuple{KB}}, j::Int) where {KB} = vload(Vec{KB, BFloat16}, hidden, 1)
-@inline hidden_scores(hidden::Tile{BFloat16, Tuple{KB, TN}}, j::Int) where {KB, TN} = vload(Vec{KB, BFloat16}, hidden, 1, j)
-
 """
     attend_block(weighted, largest, total, queries, keys, values, hidden) -> (weighted, largest, total)
 
 One block of 16 keys in the softmax of one head. `queries` holds a query in
 each column, `keys` a key in each row and `values` a value in each column;
-`hidden` is added to the scores. `largest` and `total`, tiles of one row, are
-the largest score and the sum of the weights of each query so far, and
-`weighted` the weighted values so far, divided by that sum: before the first
-block, `HIDDEN`, zeros and zeros. The three are returned as they are after the
-block.
+`hidden` is added to the scores, an element for each key or a column for each
+query. `largest` and `total`, tiles of one row, are the largest score and the
+sum of the weights of each query so far, and `weighted` the weighted values so
+far, divided by that sum: before the first block, `HIDDEN`, zeros and zeros.
+The three are returned as they are after the block.
 
     for k in 1:blocks
         keys, values, hidden = cached(nt.load(kv, (1, k), (rows, 1)), h, tiles)
         weighted, largest, total = attend_block(weighted, largest, total, queries, keys, values, hidden)
     end
 
-The copies cost nothing in such a loop: a core computes in the memory of a
-tile that the kernel does not use afterwards.
+Nothing is copied in such a loop: a core computes in the memory of a tile that
+the kernel does not use afterwards.
 """
-@inline function attend_block(weighted::Tile, largest::Tile, total::Tile, queries::Tile, keys::Tile, values::Tile, hidden::Tile)
-    state = (copy(weighted), copy(largest), copy(total))
-    attend_block!(state..., queries, keys, values, hidden)
-    return state
-end
-
-@inline function attend_block!(
-        weighted::Tile{Float32, Tuple{DH, TN}}, largest::Tile{Float32, Tuple{1, TN}},
-        total::Tile{Float32, Tuple{1, TN}}, queries::Tile{BFloat16, Tuple{DH, TN}},
-        keys::Tile{BFloat16, Tuple{KB, DH}}, values::Tile{BFloat16, Tuple{DH, KB}}, hidden::Tile{BFloat16},
-    ) where {DH, TN, KB}
-    (KB == 16 && DH % 16 == 0) || throw(
-        IRON.KernelError("attention takes keys in blocks of 16 and heads of a multiple of 16 rows, not $KB and $DH")
-    )
-    V = Vec{16, Float32}
-    scores = muladd(keys, queries, zeros(Float32, KB, TN))
-    sharpness = inv(sqrt(Float32(DH)))
-    weights = Tile{BFloat16}(undef, KB, TN)
-    # A query at a time: its scores are a vector, and what is kept of it is
-    # in all lanes of one, of which `lanes` passes on the first.
-    lanes = Tile{Float32}(undef, 16)
-    for j in 1:TN
-        score = vload(V, scores, 1, j) * sharpness + V(hidden_scores(hidden, j))
-        before = vbroadcast(V, largest[1, j])
-        top = max(before, IRON.reduce_lanes(max, score))
-        # What was summed for a smaller maximum shrinks.
-        kept = vbroadcast(V, total[1, j]) * exp(before - top)
-        weight = exp(score - top)
-        sum = kept + IRON.reduce_lanes(+, weight)
-        share = inv(sum)
-        vstore!(Vec{16, BFloat16}(weight * share), weights, 1, j)
-        for b in 0:(DH ÷ 16 - 1)
-            vstore!(vload(V, weighted, b * 16 + 1, j) * (kept * share), weighted, b * 16 + 1, j)
-        end
-        vstore!(top, lanes, 1)
-        largest[1, j] = lanes[1]
-        vstore!(sum, lanes, 1)
-        total[1, j] = lanes[1]
-    end
-    # `weighted += values * weights`.
-    mul!(weighted, values, weights, true, true)
-    return nothing
+@inline function attend_block(weighted, largest, total, queries, keys, values, hidden)
+    kb, tn = size(keys, 1), size(queries, 2)
+    sharpness = inv(sqrt(Float32(size(queries, 1))))
+    scores = muladd(keys, queries, zeros(Float32, kb, tn)) .* sharpness .+ Float32.(hidden)
+    top = max.(largest, maximum(scores; dims = 1))
+    # What was summed for a smaller maximum shrinks.
+    kept = total .* exp.(largest .- top)
+    weights = exp.(scores .- top)
+    summed = kept .+ sum(weights; dims = 1)
+    share = inv.(summed)
+    weighted = muladd(values, BFloat16.(weights .* share), weighted .* (kept .* share))
+    return weighted, top, summed
 end
 
 # --- the kernels ----------------------------------------------------------------------------

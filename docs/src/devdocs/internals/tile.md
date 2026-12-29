@@ -23,7 +23,7 @@ Pages = Main.sources("tile/language.jl", "tile/windows.jl", "tile/reductions.jl"
 Modules = [IRON, IRON.NPUTile]
 Public = false
 Filter = Main.internal
-Pages = Main.sources("tile/arguments.jl", "tile/analysis.jl", "tile/motion.jl")
+Pages = Main.sources("tile/arguments.jl", "tile/analysis.jl", "tile/motion.jl", "tile/fills.jl")
 ```
 
 ## The code of a core

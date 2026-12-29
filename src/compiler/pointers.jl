@@ -15,7 +15,9 @@
 # A loop with two accesses to one buffer that are a constant apart keeps all its
 # subscripts: the copies of a body that `emit_unrolled!` makes, and two columns of
 # one tile. Such a loop has other work while an address is computed, and with
-# pointers an unrolled sum of `BFloat16` lanes took longer.
+# pointers an unrolled sum of `BFloat16` lanes took longer. Addresses from a mask are
+# the exception (see `is_masked`): these accesses share a pointer that is moved by
+# the constant.
 
 """
     LinearForm(constant, terms)
@@ -54,7 +56,7 @@ is_defined_in(value::IR.Value, block::IR.Block) =
 
 # `value`, which code of `body` uses, in terms of what is not computed in `body`
 # and of the arguments of `body`; `nothing` where it is not linear in these.
-function linear_form(value::IR.Value, body::IR.Block)
+function linear_form(value::IR.Value, body::Union{Nothing, IR.Block})
     constant = constant_index(value)
     constant === nothing || return LinearForm(constant)
     (IR.is_block_arg(value) || !is_defined_in(value, body)) && return LinearForm(0, [value => 1])
@@ -82,6 +84,10 @@ function known_residue(value::IR.Value)
         return (first, gcd(m, step, n))
     end
     op = IR.op_owner(value)
+    if IR.name(op) == "arith.andi"
+        mask = constant_index(IR.operand(op, 2))
+        return mask === nothing || mask == 0 ? (0, 1) : (0, mask & -mask)
+    end
     IR.name(op) in ("arith.addi", "arith.subi", "arith.muli") || return (0, 1)
     (a, m), (b, n) = known_residue(IR.operand(op, 1)), known_residue(IR.operand(op, 2))
     IR.name(op) == "arith.addi" && return (a + b, gcd(m, n))
@@ -114,7 +120,7 @@ end
 # The access that `op` of `body` is, if its address is linear and known to be a
 # multiple of `lane_alignment`. The core compiler takes an access at any other address
 # apart, by its subscripts, and a load or a store through a pointer states the alignment.
-function lane_access(core::CoreContext, op::IR.Operation, body::IR.Block)
+function lane_access(core::CoreContext, op::IR.Operation, body::Union{Nothing, IR.Block})
     first_index = IR.name(op) == "vector.load" ? 2 : IR.name(op) == "vector.store" ? 3 : return nothing
     type = IR.type(first_index == 2 ? IR.result(op, 1) : IR.operand(op, 1))
     bytes = element_bytes(type)
@@ -147,7 +153,25 @@ function carry_pointers!(ctx::IR.Context, core::CoreContext, body::IR.Block)
     for op in nested_operations!(IR.Operation[], body)
         IR.name(op) == "scf.for" && carry_pointers!(ctx, core, op)
     end
+    # The other accesses at rows that a mask gives go through a pointer of their own, which says
+    # that it is aligned: the core compiler does not find that out, and would load lane by lane.
+    for op in nested_operations!(IR.Operation[], body)
+        access = lane_access(core, op, nothing)
+        access === nothing && continue
+        any(is_masked ∘ first, access.offset.terms) || continue
+        through_pointer!(ctx, op, start_pointer!(ctx, op, access.base, access.offset, nothing))
+    end
     return nothing
+end
+
+is_defined_in(::IR.Value, ::Nothing) = false
+
+# Whether `value` is computed from an `arith.andi`.
+function is_masked(value::IR.Value)
+    IR.is_op_res(value) || return false
+    op = IR.op_owner(value)
+    IR.name(op) == "arith.andi" && return true
+    return IR.name(op) in ("arith.addi", "arith.subi", "arith.muli") && any(is_masked, IR.operands(op))
 end
 
 function carry_pointers!(ctx::IR.Context, core::CoreContext, loop::IR.Operation)
@@ -169,16 +193,18 @@ function carry_pointers!(ctx::IR.Context, core::CoreContext, loop::IR.Operation)
         push!(get!(Vector{LaneAccess}, groups, key), access)
     end
     1 <= length(order) <= CARRIED_POINTERS || return nothing
-    all(allequal(access.offset.constant for access in group) for group in values(groups)) || return nothing
+    shared(key) = any(is_masked, keys(last(key))) || allequal(access.offset.constant for access in groups[key])
+    all(shared, order) || return nothing
 
     starts, nexts = IR.Value[], IR.Value[]
     yield = IR.terminator(body)
     for key in order
         base, terms = key
-        push!(starts, start_pointer!(ctx, loop, base, first(groups[key]).offset, counter))
+        nearest = minimum(access.offset.constant for access in groups[key])
+        push!(starts, start_pointer!(ctx, loop, base, LinearForm(nearest, first(groups[key]).offset.terms), counter))
         pointer = IR.push_argument!(body, pointer_type(ctx); location = IR.location(loop))
         for access in groups[key]
-            through_pointer!(ctx, access.op, pointer)
+            through_pointer!(ctx, access.op, moved_pointer!(ctx, access.op, pointer, access.offset.constant - nearest))
         end
         push!(nexts, moved_pointer!(ctx, yield, pointer, step * terms[counter]))
     end
@@ -202,7 +228,7 @@ end
 # The pointer to `offset` bytes after the start of `base`, before `loop`, where the
 # `counter` of the loop is its lower bound. The bytes are added to the pointer and not to
 # the address as a number, whose sums the core compiler cannot always make a pointer of.
-function start_pointer!(ctx::IR.Context, loop::IR.Operation, base::IR.Value, offset::LinearForm, counter::IR.Value)
+function start_pointer!(ctx::IR.Context, loop::IR.Operation, base::IR.Value, offset::LinearForm, counter::Union{Nothing, IR.Value})
     at, index = IR.location(loop), IR.IndexType(; context = ctx)
     i64(value) = before!(loop, arith.index_cast(value; out = parse(IR.Type, "i64"; context = ctx), location = at))
     address = before!(loop, memref.extract_aligned_pointer_as_index(base; aligned_pointer = index, location = at))

@@ -815,10 +815,10 @@ module TileKernels
         tm, border = tiles
         j = nt.bid(1)
         t = nt.load(nt.eachtile(x, (tm + border, 1); step = (tm, 1)), (1, j))
-        out = nt.Tile{eltype(t)}(undef, tm, 3)
-        out = nt.insert(out, (1, 1), identity.(nt.extract(t, (1, 1), (tm, 1); step = (1, 1))))
-        out = nt.insert(out, (1, 2), identity.(nt.extract(t, (2, 1), (tm, 1); step = (1, 1))))
-        out = nt.insert(out, (1, 3), identity.(nt.extract(t, (4, 1), (tm, 1); step = (1, 1))))
+        out = zeros(eltype(t), tm, 3)
+        out = nt.insert(out, (1, 1), nt.extract(t, (1, 1), (tm, 1); step = (1, 1)))
+        out = nt.insert(out, (1, 2), nt.extract(t, (2, 1), (tm, 1); step = (1, 1)))
+        out = nt.insert(out, (1, 3), nt.extract(t, (4, 1), (tm, 1); step = (1, 1)))
         nt.store(y, (1, j), out)
         return nothing
     end
@@ -843,7 +843,119 @@ module TileKernels
         nt.store(y, (1, j), sums)
         return nothing
     end
-    # What a part at a step is not: a tile to store, and rows that are computed.
+    # The sum of parts that start at rows given by the grid and by the counter of a loop.
+    function moving_rows!(y, x, tiles)
+        tm, tn, border = tiles
+        j = nt.bid(1)
+        t = nt.load(x, (1, 1), (tm + border, tn))
+        sums = zeros(eltype(t), tm, tn)
+        for i in 1:9
+            sums = sums .+ nt.extract(t, (i + j - 1, 1), (tm, tn); step = (1, tn))
+        end
+        nt.store(y, (1, j), sums)
+        return nothing
+    end
+    # A row that is an element of the tile.
+    function rows_from_memory!(y, x, tiles)
+        tm, tn, border = tiles
+        t = nt.load(x, (1, 1), (tm + border, tn))
+        nt.store(y, (1, nt.bid(1)), nt.extract(t, (unsafe_trunc(Int, t[1, 1]), 1), (tm, tn); step = (1, tn)))
+        return nothing
+    end
+    # A tile of the part of an image that is `i` rows and `j` columns from its first, for each of them.
+    function patches_of_images!(y, x, tiles)
+        M, N, C = tiles
+        n = nt.bid(1)
+        image = nt.load(x, (1, 1, 1, n), (M + 16, N + 2, C, 1))
+        patches = zeros(BFloat16, M, N, 3, 2, C)
+        for c in 1:C, j in 1:2, i in 1:3
+            patches = nt.insert(patches, (1, 1, i, j, c), nt.extract(image, (i, j, c), (M, N, 1); step = (1, 1, 1)))
+        end
+        nt.store(y, (1, 1, 1, n), reshape(patches, M, N * 6, C, 1))
+        return nothing
+    end
+    # The two halves of the columns of each matrix, of which the second is negated.
+    function two_halves!(y, x)
+        n = nt.bid(1)
+        t = nt.load(x, (1, 1, 1, n), (16, 4, 6, 1))
+        results = nt.insert(zeros(BFloat16, 16, 8, 6, 1), (1, 1, 1), t .+ BFloat16(1))
+        nt.store(y, (1, 1, 1, n), nt.insert(results, (1, 2, 1), .-t))
+        return nothing
+    end
+    # Parts of the columns of the matrices of `x`: these times 2, plus a number for each matrix.
+    function joined_rows!(y, x, b, tiles)
+        M, N, B = tiles
+        n = nt.bid(1)
+        t, numbers = nt.load(x, (1, 1, 1, n), (M, N, 6, 1)), nt.load(b, (1, 1), (1, 6))
+        results = zeros(BFloat16, M, N * B, 6, 1)
+        for i in 1:B
+            results = nt.insert(results, (1, i, 1), BFloat16.(Float32.(t) .* 2.0f0 .+ Float32.(reshape(numbers, 1, 1, 6))))
+        end
+        nt.store(y, (1, 1, 1, n), results)
+        return nothing
+    end
+    # Columns of each matrix, which the grid gives, in a tile that has them for `points` points.
+    function columns_of_a_point!(y, x, points)
+        n = nt.bid(1)
+        t = nt.load(x, (1, 1, 1, n), (16, 4, 6, 1))
+        nt.store(y, (1, 1, 1, n), nt.insert(zeros(BFloat16, 16, 4points, 6, 1), (1, n, 1), t .+ BFloat16(1)))
+        return nothing
+    end
+    # Columns of a matrix past its last one, which are in the memory of the next matrix.
+    function columns_past_the_end!(y, x, first)
+        t = nt.load(x, (1, 1, 1, nt.bid(1)), (32, 4, 3, 1))
+        nt.store(y, (1, 1, 1, nt.bid(1)), nt.extract(t, (1, first, 1, 1), (32, 2, 1, 1); step = (1, 1, 1, 1)))
+        return nothing
+    end
+    function counted_columns!(y, x)
+        n = nt.bid(1)
+        t = nt.load(x, (1, 1, 1, 1), (32, 4, 3, 1))
+        nt.store(y, (1, 1, 1, n), nt.extract(t, (1, n, 1, 1), (32, 2, 1, 1); step = (1, 1, 1, 1)))
+        return nothing
+    end
+    # A part of `shape` from element `first` on, copied in the way that is used for it and an element at a time.
+    function dense_part!(y, z, x, first, shape, size)
+        j = nt.bid(1)
+        part = nt.extract(nt.load(x, (1, j), size), first, shape; step = (1, 1))
+        nt.store(y, (1, j), reshape(part, 1, :))
+        nt.store(z, (1, j), reshape(nt.copied_by_elements(part), 1, :))
+        return nothing
+    end
+    # The blocks of rows of a tile in the other order, each inserted at a computed place.
+    function turned_blocks!(y, x, tiles)
+        U, B, N = tiles
+        j = nt.bid(1)
+        t = nt.load(x, (1, j), (U * B, N))
+        out = zeros(eltype(t), U * B, N)
+        for block in 1:B
+            out = nt.insert(out, (block, 1), nt.extract(t, (U * (B - block) + 1, 1), (U, N); step = (1, 1)))
+        end
+        nt.store(y, (1, j), out)
+        return nothing
+    end
+    # The rows of a tile that all points load.
+    function rows_of_a_point!(y, x)
+        i = nt.bid(1)
+        t = nt.load(x, (1, 1), (64, 4))
+        nt.store(y, (1, i), nt.extract(t, (i, 1), (32, 4); step = (32, 4)))
+        return nothing
+    end
+    function scattered_part!(y, x)
+        t = nt.load(x, (1, 1, 1, nt.bid(1)), (16, 2, 2, 1))
+        nt.store(y, (1, 1, 1, nt.bid(1)), nt.insert(zeros(BFloat16, 32, 4, 2, 1), (1, 1, 1, 1), t))
+        return nothing
+    end
+    function scattered_columns!(y, x)
+        t = nt.load(x, (1, 1, 1, nt.bid(1)), (32, 4, 2, 1))
+        nt.store(y, (1, 1, 1, nt.bid(1)), nt.extract(t, (1, 1, 1, 1), (32, 2, 2, 1); step = (1, 1, 1, 1)))
+        return nothing
+    end
+    function repeated_in_the_middle!(y, x)
+        t = nt.load(x, (1, 1, 1, nt.bid(1)), (32, 4, 2, 1))
+        nt.store(y, (1, 1, 1, nt.bid(1)), t .+ zeros(BFloat16, 32, 1, 2, 1))
+        return nothing
+    end
+    # What takes a tile and not a part of one: these copy the part.
     function stored_part!(y, x, tiles)
         tm, tn, border = tiles
         j = nt.bid(1)
@@ -851,11 +963,27 @@ module TileKernels
         nt.store(y, (1, j), nt.extract(t, (2, 1), (tm, tn); step = (1, tn)))
         return nothing
     end
+    function summed_part!(y, x, tiles)
+        tm, tn, border = tiles
+        j = nt.bid(1)
+        t = nt.load(nt.eachtile(x, (tm + border, tn); step = (tm, tn)), (1, j))
+        sums = sum(nt.extract(t, (2, 1), (tm, tn); step = (1, tn)); dims = 1)
+        nt.store(y, (1, j), zeros(Float32, tm, tn) .+ sums)
+        return nothing
+    end
+    function reshaped_part!(y, x, tiles)
+        tm, tn, border = tiles
+        j = nt.bid(1)
+        t = nt.load(nt.eachtile(x, (tm + border, tn); step = (tm, tn)), (1, j))
+        part = nt.extract(t, (2, 1), (tm, tn); step = (1, tn))
+        nt.store(y, (1, j), reshape(reshape(part, tm * tn) .+ 1.0f0, tm, tn))
+        return nothing
+    end
     function rows_past_the_end!(y, x, tiles)
         tm, tn, border = tiles
         j = nt.bid(1)
         t = nt.load(nt.eachtile(x, (tm + border, tn); step = (tm, tn)), (1, j))
-        nt.store(y, (1, j), identity.(nt.extract(t, (border + 2, 1), (tm, tn); step = (1, tn))))
+        nt.store(y, (1, j), nt.extract(t, (border + 2, 1), (tm, tn); step = (1, tn)))
         return nothing
     end
 
@@ -911,15 +1039,10 @@ module TileKernels
         nt.store(y, (1, j), fill(t[1, 1], tiles))
         return nothing
     end
-    # A part at a step whose row is computed, which a core cannot read.
-    function part_at_computed_row!(y, x)
+    # A number whose type is not known when the kernel is compiled.
+    function plus_unknown!(y, x)
         j = nt.bid(1)
-        t = nt.load(x, (1, j), (64, 1))
-        sums = zeros(Float32, 16, 1)
-        for v in 0:2
-            sums = sums .+ nt.extract(t, (16v + 3, 1), (16, 1); step = (1, 1))
-        end
-        nt.store(y, (1, j), sums)
+        nt.store(y, (1, j), nt.load(x, (1, j), (64, 1)) .+ Base.inferencebarrier(1.0f0))
         return nothing
     end
     # 16 lanes of `BFloat16`, half a register, for sums of `Float32`.
@@ -982,7 +1105,7 @@ module TileKernels
         left, right = nt.extract(x, (1, 1), half; step = half), nt.extract(x, (1, 2), half; step = half)
         s = apart ? left .+ right : nt.extract(x, (1, 1), half) .+ 1.0f0
         d = left .- right
-        nt.store(y, (1, j), nt.insert(nt.insert(nt.Tile{Float32}(undef, tiles), (1, 1), s), (1, 2), d))
+        nt.store(y, (1, j), nt.insert(nt.insert(zeros(Float32, tiles), (1, 1), s), (1, 2), d))
         return nothing
     end
 
@@ -1323,13 +1446,98 @@ module TileKernels
         m, k, blocks = sizes
         j = nt.bid(1)
         column = nt.load(a, (1, j), (2m, 1))
-        parts = nt.Tile{BFloat16}(undef, m, k * blocks)
-        for block in 0:(blocks - 1)
+        parts = zeros(BFloat16, m, k * blocks)
+        for block in 1:blocks
             parts = foldl(ntuple(identity, Val(4)); init = parts) do parts, c
-                nt.insert(parts, (1, block * k + c), identity.(nt.extract(column, (4c + 1, 1), (m, 1); step = (1, 1))))
+                nt.insert(parts, (1, c + (block - 1) * k), nt.extract(column, (4c + 1, 1), (m, 1); step = (1, 1)))
             end
         end
         nt.store(y, (1, j), parts)
+        return nothing
+    end
+
+    # A broadcast of tiles of one row, which has whole vectors along the columns only.
+    function short_columns!(y, x, tiles)
+        j = nt.bid(1)
+        t = nt.load(x, (1, j), tiles)
+        sums, largest = sum(t; dims = 1), maximum(t; dims = 1)
+        nt.store(y, (1, j), t .+ (2.0f0 .* sums .- largest))
+        return nothing
+    end
+
+    # Parts of `t` put into a tile that starts as `value`, in the ways of `fills_of`, below:
+    # after a tile of 99s, whose memory the core may use again.
+    function filled!(y, z, x, sizes, value, how)
+        m, n = sizes
+        j = nt.bid(1)
+        t = nt.load(x, (1, j), (m, n))
+        nt.store(z, (1, j), t .+ fill(99.0f0, m, n))
+        nt.store(y, (1, j), put_parts(how, fill(value, m, n), t))
+        return nothing
+    end
+    @inline column(t, c) = nt.extract(t, (1, c), (size(t, 1), 1))
+    @inline function put_parts(::Val{:all}, out, t)
+        for c in 1:size(t, 2)
+            out = nt.insert(out, (1, c), column(t, c))
+        end
+        return out
+    end
+    @inline function put_parts(::Val{:nested}, out, t)
+        for b in 1:2, c in 1:(size(t, 2) ÷ 2)
+            out = nt.insert(out, (1, c + (b - 1) * (size(t, 2) ÷ 2)), column(t, c))
+        end
+        return out
+    end
+    @inline function put_parts(::Val{:overlapping}, out, t)
+        n = size(t, 2)
+        out = nt.insert(out, (1, 1), nt.extract(t, (1, 2), (size(t, 1), n ÷ 2)))
+        for c in (n ÷ 2):n
+            out = nt.insert(out, (1, c), column(t, c))
+        end
+        return out
+    end
+    @inline function put_parts(::Val{:last_column}, out, t)
+        for c in 1:(size(t, 2) - 1)
+            out = nt.insert(out, (1, c), column(t, c))
+        end
+        return out
+    end
+    # All but the last element of the last column.
+    @inline function put_parts(::Val{:one_element}, out, t)
+        out = put_parts(Val(:last_column), out, t)
+        for i in 1:(size(t, 1) - 1)
+            out = nt.insert(out, (i, size(t, 2)), 5.0f0)
+        end
+        return out
+    end
+    # The tile is made in each pass, and only that of the last pass has a gap.
+    @inline function put_parts(::Val{:last_pass}, out, t)
+        both = t
+        for pass in 1:3
+            made = fill(3.0f0, size(t)...)
+            for c in 1:size(t, 2)
+                made = nt.insert(made, (1, ifelse((pass == 3) & (c == size(t, 2)), 1, c)), column(t, c))
+            end
+            both = both .+ made
+        end
+        return both
+    end
+    # A column is added to the last one, which is read before it is replaced.
+    @inline function put_parts(::Val{:read}, out, t)
+        for c in 1:size(t, 2)
+            out = nt.insert(out, (1, c), column(t, c) .+ column(out, size(t, 2)))
+        end
+        return out
+    end
+    # The same for a number of columns that is known when a launch starts.
+    function filled_up_to!(y, x, count::Int, sizes)
+        j = nt.bid(1)
+        t = nt.load(x, (1, j), sizes)
+        out = fill(7.0f0, sizes...)
+        for c in 1:count
+            out = nt.insert(out, (1, c), column(t, c))
+        end
+        nt.store(y, (1, j), out)
         return nothing
     end
 
@@ -1965,7 +2173,7 @@ end
 
     @testset "a kernel none of whose stores has a type" begin
         @test_throws r"none of its `nt.store`s is compiled.*The first value without a type.*is .* at .*tile\.jl:\d+" IRON.tile_kernel(
-            TileKernels.part_at_computed_row!, Tuple{nt.TileArray{Float32, 2}, nt.TileArray{Float32, 2}},
+            TileKernels.plus_unknown!, Tuple{nt.TileArray{Float32, 2}, nt.TileArray{Float32, 2}},
         )
     end
 
@@ -2118,6 +2326,9 @@ end
         # An odd number of neighbors, and a tile that is no whole registers, go an element at a time.
         @test steps(Float32, (6, 16), 1) == ([(:pairs, 1, 6, 16, 16), (:elements, 1, 3, 16, 16)], (1, 16))
         @test steps(Int8, (12, 4), 2) == ([(:elements, 12, 4, 1, 64)], (12, 1))
+        # Pieces of which a few are whole registers: three registers have the largest of four pairs, and half a register what is left.
+        @test steps(BFloat16, (2, 12, 2, 8), (1, 3)) == ([(:gathered, 24, 2, 8, 32), (:pairs, 1, 2, 96, 32)], (1, 12, 1, 8))
+        @test steps(BFloat16, (24, 2, 6), 2) == ([(:gathered, 24, 2, 6, 32)], (24, 1, 6))
         # A dimension that is named twice, has one element or is none of the tile's.
         @test steps(Float32, (32, 16, 1), (4, 3, 2, 2)) == ([(:slabs, 32, 16, 1, 16)], (32, 1, 1))
         reduced(T, shape, dims) = IRON.tile_kernel(
@@ -2156,10 +2367,11 @@ end
     end
 
     @testset "rows of a tile that are inserted" begin
-        # Rows that are whole vectors of both tiles are copied as vectors, others an element at a time.
-        part(T, rows, offset) = IRON.part_of_vectors(nt.Tile{T, Tuple{2rows, 16}}, nt.Tile{T, Tuple{rows, 16}}, offset)
-        @test part(Float32, 32, 0) && part(Float32, 32, 32) && part(Int8, 64, 64)
-        @test !part(Float32, 24, 24) && !part(Int8, 32, 32) && !part(Float32, 32, nothing)
+        # Rows are copied in the longest vectors that both tiles are multiples of, from 16 bytes on, others an element at a time.
+        lanes(T, rows, blocks) = IRON.part_lanes(nt.Tile{T, Tuple{rows * blocks, 16}}, nt.Tile{T, Tuple{rows, 16}})
+        @test lanes(Float32, 32, 2) == 16 && lanes(Int8, 64, 2) == 64 && lanes(BFloat16, 48, 3) == 16
+        @test lanes(Float32, 24, 2) == 8 && lanes(BFloat16, 24, 6) == 8 && lanes(Int8, 48, 2) == 16 && lanes(Float32, 4, 8) == 4
+        @test lanes(BFloat16, 12, 8) == 1 && lanes(Int8, 8, 8) == 1
         @test IRON.tile_kernel(TileKernels.inserted_rows!, Tuple{nt.TileArray{Float32, 2}, nt.TileArray{Float32, 2}, typeof(nt.Constant((24, 16)))}) isa IRON.TileKernel
     end
 
@@ -2173,6 +2385,13 @@ end
         stencil = compiled(TileKernels.stencil!, Float32, (64, 16, 16))
         @test calls(stencil, IRON.vwindow) == 3 && count_of(stencil, "nputile.extract") == 0
         @test count_of(stencil, "scf.for") == 2
+        # The first row may be computed, from the counter of a loop and from the grid. A launch
+        # checks that the parts lie within their tile.
+        moving = compiled(TileKernels.moving_rows!, Float32, (32, 16, 16))
+        sized = (; sizes = [(32, 128), (48, 16)], grid = (8,))
+        @test IRON.plan_launch(moving; sized...) isa IRON.LaunchPlan
+        @test occursin("of a tile of 48 in this launch", kernel_error(() -> IRON.plan_launch(moving; sizes = [(32, 256), (48, 16)], grid = (16,))))
+        @test occursin("the start in dimension 1 of the part of a tile", kernel_error(() -> compiled(TileKernels.rows_from_memory!, Float32, (32, 16, 16))))
         # As many rows at a time as fill a register, of the tile and of the result.
         function lanes_of(kernel)
             found = Int[]
@@ -2196,8 +2415,9 @@ end
         # A part of narrow elements between vectors, read half a register at a time, and a quarter.
         half = compiled(TileKernels.larger_below!, Int8, (32, 16, 32))
         @test calls(half, IRON.vjoined) == 1 && calls(half, IRON.vwindow) == 1 && calls(half, IRON.vhalf) == 1
-        @test occursin("fill a vector register", kernel_error(() -> compiled(TileKernels.larger_below!, Int8, (16, 16, 32))))
-        @test occursin("is not within a tile of 80 rows", kernel_error(() -> compiled(TileKernels.rows_past_the_end!, Float32, (64, 16, 16))))
+        quarter = compiled(TileKernels.larger_below!, Int8, (16, 16, 32))
+        @test calls(quarter, IRON.vjoined) == 2 && calls(quarter, IRON.vwindow) == 1 && calls(quarter, IRON.vhalf) == 2
+        @test occursin("has the elements 18 to 81 of dimension 1, which has 80", kernel_error(() -> compiled(TileKernels.rows_past_the_end!, Float32, (64, 16, 16))))
         # Broadcasts of parts that are inserted into a tile are computed there: the core keeps
         # no tile for a part, and here none at all, as the new tile is what is stored.
         kept() = (
@@ -2205,8 +2425,84 @@ end
             length(IRON.core_pool([IRON.core_plan(beside, IRON.design_streams([beside]))]))
         )
         @test kept() == 0
-        # It is an operand of a broadcast, not a tile.
-        @test occursin("is an operand of broadcasts only", kernel_error(() -> compiled(TileKernels.stored_part!, Float32, (64, 16, 16))))
+        # What is no broadcast takes a copy of the part, as `identity.(part)` is one.
+        for kernel in (TileKernels.stored_part!, TileKernels.summed_part!, TileKernels.reshaped_part!)
+            @test compiled(kernel, Float32, (64, 16, 16)) !== nothing
+        end
+    end
+
+    @testset "parts whose rows are no whole vectors" begin
+        B2 = nt.TileArray{BFloat16, 2}
+        sizes(shape, size) = (nt.Constant((6, 3)), nt.Constant(shape), nt.Constant(size))
+        # An element at a time or a register at a time, by the number of rows, of columns and of rows of the tile.
+        for (shape, size, quick) in (((24, 8), (32, 12), true), ((12, 8), (32, 12), true), ((24, 6), (32, 12), true), ((24, 1), (32, 12), true), ((20, 4), (32, 12), true), ((20, 3), (32, 12), false), ((7, 6), (32, 12), false), ((8, 4), (16, 12), false))
+            kernel = IRON.tile_kernel(TileKernels.dense_part!, Tuple{B2, B2, B2, map(typeof, sizes(shape, size))...})
+            shifts = Ref(0)
+            IRON.RegionIR.walk(op -> (IRON.called(kernel.ir, op) === IRON.vwindow && (shifts[] += 1); nothing), kernel.ir)
+            @test (shifts[] > 0) == quick
+        end
+    end
+
+    @testset "tiles of more than two dimensions" begin
+        T4, T2 = nt.TileArray{BFloat16, 4}, nt.TileArray{BFloat16, 2}
+        compiled(f, types...) = IRON.tile_kernel(f, Tuple{types...})
+        # Parts of an image and of a tile of five dimensions are stored where they belong, and so
+        # are rows of results: a core keeps no tile for them, or only that of the results.
+        kept(kernel) = length(IRON.core_pool([IRON.core_plan(kernel, IRON.design_streams([kernel]))]))
+        @test kept(compiled(TileKernels.patches_of_images!, T4, T4, typeof(nt.Constant((32, 4, 2))))) == 0
+        @test kept(compiled(TileKernels.two_halves!, T4, T4)) == 0
+        @test kept(compiled(TileKernels.joined_rows!, T4, T4, T2, typeof(nt.Constant((16, 4, 3))))) == 0
+        point = compiled(TileKernels.columns_of_a_point!, T4, T4, typeof(nt.Constant(4)))
+        @test kept(point) == 0
+        plan(n) = IRON.plan_launch(point; sizes = [(16, 16, 6, n), (16, 4, 6, n)], grid = (n,))
+        @test plan(4) isa IRON.LaunchPlan && occursin("in this launch", kernel_error(() -> plan(5)))
+        # The cores compute four points for a grid of two. What they store at those past the end has
+        # to be in the tile, and the rows that they only read do not.
+        four(kernel, sizes) = IRON.plan_launch(kernel; sizes, grid = (2,), reach = IRON.grid_reach((2,)))
+        rows_of_a_point = compiled(TileKernels.rows_of_a_point!, T2, T2)
+        @test four(rows_of_a_point, [(32, 8), (64, 4)]) isa IRON.LaunchPlan
+        columns_of_two = compiled(TileKernels.columns_of_a_point!, T4, T4, typeof(nt.Constant(2)))
+        @test occursin("in this launch", kernel_error(() -> four(columns_of_two, [(16, 8, 6, 2), (16, 4, 6, 2)])))
+        # The cache of designs goes by the code, whose addresses have several terms here.
+        images = [compiled(TileKernels.patches_of_images!, T4, T4, typeof(nt.Constant((32, 4, 2)))) for _ in 1:3]
+        @test allequal(generate_mlir(IRON.canonical_program(IRON.TileDesign([IRON.core_plan(k, IRON.design_streams([k]))]))) for k in images)
+        size_of(T, S, rows...) = IRON.part_matrix(nt.Tile{Int32, Tuple{T...}}, nt.Tile{Int32, Tuple{S...}}, rows...)
+        @test size_of((8, 2, 3), (8, 4, 3)) == (; size = (16, 3), stride = 32)
+        @test size_of((8, 2, 3), (8, 4, 3), 8) === nothing
+        @test size_of((8, 2), (16, 2, 5), 8) == (; size = (8, 2), stride = 16)
+        @test size_of((8, 2, 3), (16, 4, 3)) === nothing
+        # A part lies within each dimension of its tile, not only within its memory.
+        for (first, elements) in ((4, "4 to 5"), (0, "0 to 1"))
+            problem = kernel_error(() -> compiled(TileKernels.columns_past_the_end!, T4, T4, typeof(nt.Constant(first))))
+            @test occursin("has the elements $elements of dimension 2, which has 4", problem)
+        end
+        counted = compiled(TileKernels.counted_columns!, T4, T4)
+        planned(n) = IRON.plan_launch(counted; sizes = [(32, 2, 1, n), (32, 4, 3, 1)], grid = (n,))
+        @test planned(3) isa IRON.LaunchPlan && occursin("of a tile of 4 in this launch", kernel_error(() -> planned(4)))
+        @test occursin("columns at one distance", kernel_error(() -> compiled(TileKernels.scattered_part!, T4, T4)))
+        @test occursin("columns that follow each other", kernel_error(() -> compiled(TileKernels.scattered_columns!, T4, T4)))
+        @test occursin("`reshape` them", kernel_error(() -> compiled(TileKernels.repeated_in_the_middle!, T4, T4)))
+    end
+
+    @testset "fills that nothing reads" begin
+        T2 = nt.TileArray{Float32, 2}
+        function fills(f, types...)
+            ir, found = IRON.tile_kernel(f, Tuple{types...}).ir, 0
+            IRON.RegionIR.walk(ir) do op
+                filled = string(IRON.RegionIR.kind(ir, op)) == "nputile.tile" && !isempty(IRON.RegionIR.operands(ir, op, :fill))
+                filled && (found += 1)
+            end
+            return found
+        end
+        # The tile of 99s is a fill that stays.
+        fills_of(how) = fills(TileKernels.filled!, T2, T2, T2, typeof(nt.Constant((16, 8))), typeof(nt.Constant(7.0f0)), typeof(nt.Constant(Val(how)))) - 1
+        @test all(how -> fills_of(how) == 0, (:all, :nested, :overlapping))
+        @test all(how -> fills_of(how) == 1, (:last_column, :last_pass, :read))
+        @test fills_of(:one_element) == 2       # a number is put there as a tile of one element
+        @test fills(TileKernels.filled_up_to!, T2, T2, Int, typeof(nt.Constant((16, 8)))) == 1
+        # A tile of more dimensions than the parts that are inserted.
+        T4 = nt.TileArray{BFloat16, 4}
+        @test fills(TileKernels.patches_of_images!, T4, T4, typeof(nt.Constant((32, 4, 2)))) == 0
     end
 
     @testset "products of parts of tiles" begin
@@ -2796,9 +3092,16 @@ if npu_present()
         made = findfirst(contains("next = acc .+ Float32.(nt.load"), readlines(@__FILE__))
         @test occursin("made at $(@__FILE__):$made is copied", report) && !occursin("unknown line", report)
         @test occursin("is used after it is made, at $(@__FILE__):$(made + 1)", report)
+        # Elements that are copied one at a time: 12 rows of 16 bits are no multiple of 16 bytes, and 24 are.
+        turned(U) = (t = NPUArray{BFloat16}(undef, 4U, 32); sprint(io -> nt.report(io, TileKernels.turned_blocks!, t, t, nt.Constant((U, 4, 8)); grid = (4,))))
+        @test occursin("192 bytes, an element at a time", turned(12)) && !occursin("at a time", turned(24))
+        y, z, x = NPUArray{BFloat16}(undef, 1, 640), NPUArray{BFloat16}(undef, 1, 640), NPUArray{BFloat16}(undef, 32, 48)
+        report = sprint(io -> nt.report(io, TileKernels.dense_part!, y, z, x, nt.Constant((6, 3)), nt.Constant((20, 8)), nt.Constant((32, 12)); grid = (4,)))
+        # Only the second part is.
+        @test occursin("the kernel stores 160 elements one at a time", report) && count("one at a time", report) == 1
     end
 
-    @testset "tile kernels on the NPU" begin
+    @testset verbose = true "tile kernels on the NPU" begin
         rng = Xoshiro(7)
         # Small integers. The `Float32` adder of a core aligns the operand with
         # the smaller exponent to the last place of the other without guard
@@ -3060,12 +3363,28 @@ if npu_present()
             end
         end
 
+        @testset "parts whose rows are no whole vectors" begin
+            # Rows of a multiple of 8 elements, and of 12 and 20, an even number of them, are copied
+            # a register at a time, and others an element at a time. The rows of a tile may be one register or more.
+            for (size, shape) in (((32, 12), (24, 8)), ((32, 12), (8, 4)), ((32, 12), (24, 6)), ((32, 12), (24, 1)), ((32, 12), (12, 8)), ((32, 12), (20, 8)), ((32, 12), (20, 4)), ((64, 9), (40, 8)), ((64, 9), (24, 4)), ((32, 12), (7, 6)), ((16, 12), (8, 4))),
+                    first in ((1, 1), (6, 3), (size[1] - shape[1] + 1, size[2] - shape[2] + 1))
+                first[1] + shape[1] - 1 <= size[1] && first[2] + shape[2] - 1 <= size[2] || continue
+                G = 4
+                X = BFloat16.(reshape(1:(prod(size) * G), size[1], :) .% 121)
+                x, y, z = NPUArray(X), (NPUArray{BFloat16}(undef, 1, prod(shape) * G) for _ in 1:2)...
+                quiet(() -> @npu grid = (G,) TileKernels.dense_part!(y, z, x, nt.Constant(first), nt.Constant(shape), nt.Constant(size)))
+                right = [vec(X[(first[1] - 1) .+ (1:shape[1]), (g * size[2] + first[2] - 1) .+ (1:shape[2])]) for g in 0:(G - 1)]
+                @test vec(Array(y)) == vec(Array(z)) == reduce(vcat, right)
+            end
+        end
+
         @testset "reductions over any dimensions" begin
             # Every way a dimension is reduced (see the test of `reduction_steps`), for every element type: whole
             # vectors apart, neighbors by shuffles, an element at a time, and a pooling, which is two of them.
             for (T, shape, dims) in (
-                    (Float32, (2, 16, 2, 4, 3), (1, 3)), (Float32, (6, 16), 1), (Float32, (32, 16), (1, 2)), (Float32, (24, 4), 2),
+                    (Float32, (2, 16, 2, 4, 3), (1, 3)), (Float32, (6, 16), 1), (Float32, (32, 16), (1, 2)), (Float32, (24, 4), 2), (Float32, (24, 4, 2), 2),
                     (BFloat16, (2, 16, 2, 4, 3), (1, 3)), (BFloat16, (16, 6), 2), (BFloat16, (64, 4), 1), (Int32, (5, 4), 1),
+                    (BFloat16, (2, 12, 2, 8), (1, 3)), (BFloat16, (24, 2, 6), 2), (Int16, (12, 3, 8), 2), (Int8, (40, 2, 8), 2), (UInt8, (24, 3, 8), 2),
                     (Int16, (4, 8, 2), 2), (UInt16, (32, 3), 2), (UInt16, (6, 6), 1), (Int8, (128, 4), 1), (Int8, (8, 8, 4), (1, 3)),
                     (UInt8, (64, 3), 2), (UInt8, (128, 4), 1), (UInt8, (12, 4), 2),
                 )
@@ -3158,6 +3477,62 @@ if npu_present()
             y, x = NPUArray{Float32}(undef, 32, 4), NPUArray(X)
             quiet(() -> @npu grid = (4,) TileKernels.moving_columns!(y, x, nt.Constant((32, 16))))
             @test Array(y) == hcat((sum(4 .* X[:, c] .* X[:, c + 1] for c in (16j - 15):(16j - 1)) for j in 1:4)...)
+        end
+
+        @testset "parts of a tile from computed rows" begin
+            for (T, tm) in ((Float32, 32), (Float32, 16), (BFloat16, 32), (BFloat16, 16), (Int32, 32), (Int16, 32), (Int16, 16), (Int8, 64), (Int8, 32), (Int8, 16))
+                border = max(16, 64 ÷ sizeof(T))
+                X = T.(rand(rng, -3:3, tm + border, 16))
+                y, x = NPUArray{T}(undef, tm, 128), NPUArray(X)
+                quiet(() -> @npu grid = (8,) TileKernels.moving_rows!(y, x, nt.Constant((tm, 16, border))))
+                @test Array(y) == reduce(hcat, (sum(i -> X[(i + j - 1):(i + j + tm - 2), :], 1:9) for j in 1:8))
+            end
+        end
+
+        @testset "tiles of more than two dimensions" begin
+            X = BFloat16.(rand(rng, -9:9, 48, 6, 2, 4))
+            y, x = NPUArray{BFloat16}(undef, 32, 24, 2, 4), NPUArray(X)
+            quiet(() -> @npu grid = (4,) TileKernels.patches_of_images!(y, x, nt.Constant((32, 4, 2))))
+            @test vec(Array(y)) == vec([X[m + i - 1, k + j - 1, c, n] for m in 1:32, k in 1:4, i in 1:3, j in 1:2, c in 1:2, n in 1:4])
+            X, b = BFloat16.(rand(rng, -9:9, 16, 4, 6, 4)), BFloat16.(rand(rng, -9:9, 1, 6))
+            y, x, numbers = NPUArray{BFloat16}(undef, 16, 12, 6, 4), NPUArray(X), NPUArray(b)
+            quiet(() -> @npu grid = (4,) TileKernels.joined_rows!(y, x, numbers, nt.Constant((16, 4, 3))))
+            @test Array(y) == repeat(2 .* X .+ reshape(b, 1, 1, 6, 1), 1, 3, 1, 1)
+            y = NPUArray{BFloat16}(undef, 16, 16, 6, 4)
+            quiet(() -> @npu grid = (4,) TileKernels.columns_of_a_point!(y, x, nt.Constant(4)))
+            @test all(n -> Array(y)[:, (4n - 3):(4n), :, n] == X[:, :, :, n] .+ 1, 1:4)
+            y = NPUArray{BFloat16}(undef, 16, 8, 6, 4)
+            quiet(() -> @npu grid = (4,) TileKernels.two_halves!(y, x))
+            @test Array(y) == hcat(X .+ 1, .-X)
+        end
+
+        @testset "broadcasts of tiles of one row" begin
+            # Whole vectors of columns, and others, of which each element is computed by itself.
+            for n in (16, 32, 1, 12)
+                X = Float32.(rand(rng, -9:9, 32, 8n))
+                y, x = NPUArray{Float32}(undef, 32, 8n), NPUArray(X)
+                quiet(() -> @npu grid = (8,) TileKernels.short_columns!(y, x, nt.Constant((32, n))))
+                @test Array(y) == X .+ 2 .* sum(X; dims = 1) .- maximum(X; dims = 1)
+            end
+        end
+
+        @testset "fills that nothing reads" begin
+            (m, n), N = (16, 8), 32
+            X = Float32.(rand(rng, -9:9, m, n * N))
+            y, z, x = NPUArray{Float32}(undef, m, n * N), NPUArray{Float32}(undef, m, n * N), NPUArray(X)
+            put(how, value, t) = how === :all ? t : how === :nested ? [t[:, 1:(n ÷ 2)] t[:, 1:(n ÷ 2)]] :
+                how === :overlapping ? [t[:, (n ÷ 2 + 1):(n - 1)] t[:, (n ÷ 2):n]] : how === :last_column ? [t[:, 1:(n - 1)] fill(value, m)] :
+                how === :one_element ? [t[:, 1:(n - 1)] [fill(5.0f0, m - 1); value]] : how === :last_pass ? [(3 .* t[:, 1] .+ t[:, n]) (4 .* t[:, 2:(n - 1)]) (3 .* t[:, n] .+ 3)] :
+                [t .+ value;]
+            for how in (:all, :nested, :overlapping, :last_column, :one_element, :last_pass, :read), value in (0.0f0, 7.0f0)
+                quiet(() -> @npu grid = (N,) TileKernels.filled!(y, z, x, nt.Constant((m, n)), nt.Constant(value), nt.Constant(Val(how))))
+                @test Array(y) == reduce(hcat, (put(how, value, X[:, (n * j - n + 1):(n * j)]) for j in 1:N))
+                @test Array(z) == X .+ 99
+            end
+            for count in (0, 3, n)
+                quiet(() -> @npu grid = (N,) TileKernels.filled_up_to!(y, x, count, nt.Constant((m, n))))
+                @test Array(y) == reduce(hcat, ([X[:, (n * j - n + 1):(n * j - n + count)] fill(7.0f0, m, n - count)] for j in 1:N))
+            end
         end
 
         @testset "tiles of two element types, and numbers" begin
@@ -3275,6 +3650,15 @@ if npu_present()
             y, w, x = NPUArray{Int32}(undef, 32, 16G), NPUArray(W), NPUArray(X)
             quiet(() -> @npu grid = (G,) TileKernels.started_before!(y, w, x, Int32, nt.Constant((32, 16, 32))))
             @test Array(y) == Int32.(W) * Int32.(X)
+        end
+
+        @testset "blocks of rows that are inserted" begin
+            for (T, U, B, N) in ((BFloat16, 24, 4, 8), (BFloat16, 24, 4, 3), (BFloat16, 8, 4, 8), (BFloat16, 12, 8, 4), (BFloat16, 48, 2, 4), (Float32, 8, 4, 4), (Float32, 4, 8, 4), (Int16, 24, 4, 4), (Int8, 48, 4, 4), (Int8, 16, 4, 4))
+                X = T.(rand(rng, -100:100, U * B, 4N))
+                y, x = NPUArray{T}(undef, size(X)), NPUArray(X)
+                quiet(() -> @npu grid = (4,) TileKernels.turned_blocks!(y, x, nt.Constant((U, B, N))))
+                @test Array(y) == reshape(reverse(reshape(X, U, B, :); dims = 2), U * B, :)
+            end
         end
 
         @testset "functions of rounded products" begin

@@ -2,28 +2,28 @@
 # rows that a stencil reads above and below its own. `nt.extract(tile, index,
 # shape; step)` gives one.
 #
-# A window is not a tile of its own. It is the memory of its tile from the
-# start of the vector that its first element is in up to the end of its last
-# column, as one flat view, with what it takes to find its elements there.
-# A broadcast reads it a vector at a time: where the window starts between two
+# A window is not a tile of its own. It is the columns of its tile that it is
+# in, as one flat view, and the number of rows before its first one. A
+# broadcast reads it a vector at a time: where the window starts between two
 # vectors of its tile, both are loaded and their lanes shifted (`vwindow`).
 # The view is what the planner of a core sees, so a tile that a window is
-# read from is kept as long as the window is used, and a launch checks that
-# a window at a computed column lies within its tile.
+# read from is kept as long as the window is used. That a window lies within
+# its tile is checked for each dimension (`part_start`).
 
 """
-    Window{T, S, MP, SHIFT, V}
+    Window{T, S, MP, V}
 
 A part of a tile of `T` that [`nt.extract`](@ref) with a `step` gives: of the
-shape `S`, a `Tuple` type as that of a `Tile`, in a tile of `MP` rows. `span`
-is the view (a tile of `V`) of that tile from `SHIFT` rows before the first
-element of the window on, where a vector of the tile starts.
+shape `S`, a `Tuple` type as that of a `Tile`, in a tile of `MP` rows. `columns`
+is the view (a tile of `V`) of the columns of that tile that the window is in,
+and `row` the rows of the tile before the window.
 
-It is an operand of a broadcast, with the shape `S`, and nothing else: a
-broadcast of it, as `identity.(window)`, is a tile.
+A broadcast reads it where it is. Anything else that takes a tile, as `nt.insert`,
+`nt.store`, `reshape` or a product, copies it to a tile of the shape `S` first.
 """
-struct Window{T, S <: Tuple, MP, SHIFT, V <: Tile}
-    span::V
+struct Window{T, S <: Tuple, MP, V <: Tile}
+    columns::V
+    row::Int
 end
 
 Base.eltype(::Type{<:Window{T}}) where {T} = T
@@ -41,33 +41,26 @@ register_lanes(::Type{T}) where {T} = 512 ÷ (8 * sizeof(T))
 # .- 1)` elements from the first of `t`.
 @inline function window(t::Tile{T}, index::NTuple{N, Int}, shape::NTuple{N, Int}, step::NTuple{N, Int}) where {T, N}
     dims = size(t)
-    (length(dims) == N && N <= 2) || throw(
-        KernelError("a part of a tile at a `step` is of a vector or a matrix, with an index, a size and a step for each dimension")
-    )
-    all(map((n, s) -> 1 <= s <= n, dims, shape)) ||
-        throw(KernelError("`nt.extract` of a tile of $dims takes a part of no more than that, not $shape"))
+    check_part(Val(:step), Val(dims), Val(shape), Val(N))
     all(>(0), step) || throw(KernelError("the `step` of a part of a tile is positive, not $step"))
-    MP, M = dims[1], shape[1]
-    row = (index[1] - 1) * step[1]
-    window_rows(Val(index[1]), Val(step[1]), Val(M), Val(MP))
-    # From the vector of a full register that the first row is in.
-    shift = row % register_lanes(T)
-    columns = N == 1 ? 1 : shape[2]
-    first_column = N == 1 ? 0 : (index[2] - 1) * step[2]
-    span = (columns - 1) * MP + (MP - (row - shift))
-    view = tile_view(Tile{T, Tuple{span}}, t, first_column * MP + (row - shift))
-    return Window{T, Tuple{shape...}, MP, shift, typeof(view)}(view)
+    MP, columns = dims[1], prod(Base.tail(shape))
+    first_column = elements_before(Base.tail(index), Base.tail(shape), Base.tail(step), Base.tail(dims), Val(2))
+    view = tile_view(Tile{T, Tuple{columns * MP}}, t, first_column * MP)
+    row = part_start((index[1] - 1) * step[1], Val(shape[1]), Val(MP), Val(1))
+    return Window{T, Tuple{shape...}, MP, typeof(view)}(view, row)
 end
-# The rows of a window are known when the kernel is compiled, and are within
-# the tile.
-@generated function window_rows(::Val{I}, ::Val{STEP}, ::Val{M}, ::Val{MP}) where {I, STEP, M, MP}
-    (I isa Int && STEP isa Int) || return :(kernel_problem("the index along the rows of a part of a tile at a `step` is a constant"))
-    row = (I - 1) * STEP
-    (0 <= row && row + M <= MP) && return nothing
-    message = "the part of $M rows at $I in steps of $STEP is not within a tile of $MP rows"
-    return :(kernel_problem($message))
-end
-@inline window_rows(i, step, m, mp) = kernel_problem("the index along the rows of a part of a tile at a `step` is a constant")
+
+# The elements before a part in the memory of its tile, or the columns before it, for the dimensions from `d` on.
+@inline elements_before(::Tuple{}, ::Tuple{}, ::Tuple{}, ::Tuple, ::Val) = 0
+@inline elements_before(index::Tuple, shape::Tuple, step::Tuple, dims::Tuple, ::Val{d}) where {d} =
+    part_start((first(index) - 1) * first(step), Val(first(shape)), Val(first(dims)), Val(d)) +
+    first(dims) * elements_before(Base.tail(index), Base.tail(shape), Base.tail(step), Base.tail(dims), Val(d + 1))
+
+# part_start(start, Val(n), Val(of), Val(d)) -> start
+#
+# `start`, after which `n` elements are within dimension `d` of a tile, which has `of`: a constant is checked when
+# the kernel is compiled, and one that depends on the grid or on the counter of a loop by a launch.
+@intrinsic part_start(start::Int, n::Val, of::Val, d::Val)::Int
 
 Base.Broadcast.BroadcastStyle(::Type{<:Window}) = TileStyle()
 Base.Broadcast.broadcastable(w::Window) = w
@@ -75,47 +68,61 @@ Base.Broadcast.broadcastable(w::Window) = w
 @inline lanes_of(::Window{T}, ::Val{L}) where {T, L} = Vec{L, T}
 matrix_shape(::Type{<:Window{T, Tuple{M}}}) where {T, M} = (M, 1)
 matrix_shape(::Type{<:Window{T, Tuple{M, N}}}) where {T, M, N} = (M, N)
+# The same part with its columns as those of a matrix, and in `D`, dimensions of the same rows.
+@inline as_matrix(w::Window{T}, ::Val{M}) where {T, M} = with_shape(w, Tuple{M, length(w) ÷ M})
+@inline with_shape(w::Window{T, S, MP, V}, ::Type{D}) where {T, S, MP, V, D} = Window{T, D, MP, V}(w.columns, w.row)
 
-# The vector of `L` lanes that a window has for the rows from `i` on of column
-# `j` of a broadcast to `M` rows. `check_windows` has looked at the sizes.
-@inline function lanes_at(w::Window{T, S, MP, SHIFT}, ::Val{M}, ::Val{L}, i::Int, j::Int) where {T, S, MP, SHIFT, M, L}
-    between = SHIFT % L
-    at = (size(w, 2) == 1 ? 0 : (j - 1) * MP) + (SHIFT - between) + i
-    between == 0 && return vload(Vec{L, T}, w.span, at)
-    R = register_lanes(T)
-    # Half a register at a time: the two halves that cover the lanes, as one
-    # register, shifted by itself, and the half that starts with them.
-    2L == R && return vhalf(shifted_halves(vload(Vec{L, T}, w.span, at), vload(Vec{L, T}, w.span, at + L), Val(between)), Val(1))
-    # Two registers at a time: each from the two that cover it.
-    if L == 2R
-        inner = between % R
-        from = at + (between - inner)
-        a, b, c = vload(Vec{R, T}, w.span, from), vload(Vec{R, T}, w.span, from + R), vload(Vec{R, T}, w.span, from + 2R)
-        inner == 0 && return vjoined(a, b)
-        return vjoined(vwindow(a, b, inner), vwindow(b, c, inner))
-    end
-    return vwindow(vload(Vec{L, T}, w.span, at), vload(Vec{L, T}, w.span, at + L), between)
+"""
+    PlacedWindow{T, A, MP, One, V}
+
+A [`Window`](@ref) of one column (`One`) or several, for a loop that takes vectors of `A` lanes from memory:
+its rows start `shift` lanes into the vector from row `low` of the tile on (from 0), and `high` is the row
+that the vector after it starts at, or the same row for a shift of 0. They are computed once, before the loop.
+"""
+struct PlacedWindow{T, A, MP, One, V <: Tile}
+    columns::V
+    low::Int
+    high::Int
+    shift::Int
 end
-@inline function shifted_halves(a::Vec{L, T}, b::Vec{L, T}, ::Val{B}) where {L, T, B}
-    whole = vjoined(a, b)
-    return vwindow(whole, whole, B)
+@inline function placed(w::Window{T, S, MP, V}, ::Val{L}) where {T, S, MP, V, L}
+    A = min(L, register_lanes(T))
+    low = w.row & -A
+    return PlacedWindow{T, A, MP, size(w, 2) == 1, V}(w.columns, low, (w.row + A - 1) & -A, w.row - low)
 end
+@inline placed(x, ::Val) = x
+
+# The vector of `L` lanes that a window has for the rows from `i` on of column `j`.
+@inline function lanes_at(w::PlacedWindow{T, A, MP, One}, ::Val, ::Val{L}, i::Int, j::Int) where {T, A, MP, One, L}
+    column = (One ? 0 : (j - 1) * MP) + i
+    lanes(at) = vload(Vec{A, T}, w.columns, column + at)
+    L == 2A && return vjoined(vwindow(lanes(w.low), lanes(w.high), w.shift), vwindow(lanes(w.low + A), lanes(w.high + A), w.shift))
+    return shifted(lanes(w.low), lanes(w.high), w.shift)
+end
+
+# The lanes of `a` and `b`, one after the other, from `shift` lanes on: as many as `a` has. A register
+# is shifted, so one that has the lanes of a half or a quarter repeatedly.
+@inline shifted(a::Vec{L, T}, b::Vec{L, T}, shift::Int) where {L, T} =
+    L == register_lanes(T) ? vwindow(a, b, shift) : lower_lanes(shifted_by_itself(vjoined(a, b), shift), Val(L))
+@inline shifted_by_itself(both::Vec{L, T}, shift::Int) where {L, T} =
+    L == register_lanes(T) ? vwindow(both, both, shift) : shifted_by_itself(vjoined(both, both), shift)
+@inline lower_lanes(v::Vec{L}, ::Val{N}) where {L, N} = L == N ? v : lower_lanes(vhalf(v, Val(1)), Val(N))
 
 # The windows among the arguments of a broadcast to `M` rows that is computed
 # `L` rows at a time can be read so.
 @generated function check_windows(::Val{M}, ::Val{L}, args::Vararg{Any, A}) where {M, L, A}
     for W in args
         W <: Window || continue
-        T, S, MP, SHIFT = W.parameters[1:4]
+        T, S, MP = W.parameters[1:3]
         rows = S.parameters[1]
-        message = if rows != M
+        message = if M == 1
+            "a part of a tile at a `step` has more than one row in a broadcast"
+        elseif rows != M
             "a part of a tile at a `step` has the rows of the result of its broadcast, $M, not $rows"
         elseif MP % L != 0
             "a part at a `step` of a tile of $MP rows is read $L rows at a time: the rows of the tile are a multiple of that"
-        elseif SHIFT % L != 0 && !(L in (register_lanes(T), register_lanes(T) ÷ 2, 2 * register_lanes(T)))
-            "a part of a tile of $T that starts at row $(SHIFT + 1) of a vector is read $(register_lanes(T)) rows at a time, which \
-            fill a vector register, or half or twice as many. This broadcast takes $L, for an element type that is wider or \
-            for rows that are no multiple of more: convert the part in a broadcast of its own, or start it at a multiple of $L rows"
+        elseif L > 2 * register_lanes(T)
+            "a part at a `step` of a tile of $T is read $L rows at a time, more than two vector registers: convert it in a broadcast of its own"
         else
             continue
         end
@@ -124,17 +131,122 @@ end
     return nothing
 end
 
-# What a window is not an operand of.
-const WINDOW_PROBLEM = "a part of a tile at a `step` is an operand of broadcasts only: `identity.(part)` is a tile of its own"
-@inline store(a::TileArray, index, ::Window; unsupported...) = kernel_problem(WINDOW_PROBLEM)
-@inline store(a::TiledView, index, ::Window; unsupported...) = kernel_problem(WINDOW_PROBLEM)
-@inline Base.muladd(::Union{Tile, Window}, ::Window, ::Union{Tile, Window}) = kernel_problem(WINDOW_PROBLEM)
-@inline Base.muladd(::Window, ::Tile, ::Union{Tile, Window}) = kernel_problem(WINDOW_PROBLEM)
-@inline Base.muladd(::Tile, ::Tile, ::Window) = kernel_problem(WINDOW_PROBLEM)
-@inline Base.:*(::Window, ::Union{Tile, Window}) = kernel_problem(WINDOW_PROBLEM)
-@inline Base.:*(::Tile, ::Window) = kernel_problem(WINDOW_PROBLEM)
-@inline Base.sum(::Window; dims = nothing) = kernel_problem(WINDOW_PROBLEM)
-@inline Base.maximum(::Window; dims = nothing) = kernel_problem(WINDOW_PROBLEM)
-@inline Base.minimum(::Window; dims = nothing) = kernel_problem(WINDOW_PROBLEM)
-@inline insert(::Tile, index::Tuple, ::Window) = kernel_problem(WINDOW_PROBLEM)
-@inline extract(::Window, index::Tuple, shape::Tuple; step = nothing) = kernel_problem(WINDOW_PROBLEM)
+# --- pieces that are no whole vectors, one after the other ------------------------------------
+
+# Whether `gather!` can put `N` pieces of `S` elements of `T` one after the other: some of them, at most
+# `GATHERED_PIECES`, are whole registers, and what is left after these is a multiple of 16 bytes, the least
+# that a core stores.
+const GATHERED_PIECES = 8
+pieces_in_registers(::Type{T}, S::Int) where {T} = register_lanes(T) ÷ gcd(S, register_lanes(T))
+gathers(::Type{T}, S::Int, N::Int) where {T} = pieces_in_registers(T, S) <= GATHERED_PIECES && S * N * sizeof(T) % 16 == 0
+
+"""
+    gather!(to, pieces, Val(S), Val(N))
+
+Store `N` pieces of `S` elements into `to`, one after the other, in whole registers and what is left
+at the end in parts of one: `pieces(n, Val(p), Val(k), Val(m))` is a register whose first `m` lanes are the
+elements from `k` (from 0) on of piece `n + p`, and `n` is a multiple of `pieces_in_registers`.
+"""
+@generated function gather!(to::Tile{T}, pieces::P, ::Val{S}, ::Val{N}) where {T, P, S, N}
+    G = pieces_in_registers(T, S)
+    whole = N - N % G
+    return quote
+        Base.@_inline_meta
+        flat = tile_view(Tile{T, Tuple{$(S * N)}}, to, 0)
+        for n in 0:$G:$(whole - 1)
+            $(gathered(T, S, G))
+        end
+        $(whole == N ? nothing : :(n = $whole; $(gathered(T, S, N - whole))))
+        return nothing
+    end
+end
+# The code that stores `G` pieces from piece `n` on.
+function gathered(::Type{T}, S::Int, G::Int) where {T}
+    R = register_lanes(T)
+    parts = [(p, k, min(R, S - k)) for p in 0:(G - 1) for k in 0:R:(S - 1)]
+    code = Expr(:block)
+    names = [Symbol(:part_, p, :_, k) for (p, k, _) in parts]
+    # All loads come before the first store.
+    for (name, (p, k, m)) in zip(names, parts)
+        push!(code.args, :($name = pieces(n, Val($p), Val($k), Val($m))))
+    end
+    # The last `held` lanes of `rest` are what no register has been filled with yet.
+    held = stored = 0
+    for (name, (_, _, m)) in zip(names, parts)
+        if held + m < R
+            push!(code.args, :(rest = $(held == 0 ? :(vwindow($name, $name, $m)) : :(vwindow(rest, $name, $m)))))
+            held += m
+        else
+            full = held == 0 ? name : :(vwindow(rest, $name, $(R - held)))
+            push!(code.args, :(vstore!($full, flat, n * S + $(stored + 1))))
+            stored += R
+            held += m - R
+            held == 0 || push!(code.args, :(rest = $(m == R ? name : :(vwindow($name, $name, $m)))))
+        end
+    end
+    # What is left, as a half and a quarter of a register.
+    for L in (R ÷ 2, R ÷ 4)
+        held & L == 0 && continue
+        push!(code.args, :(vstore!(lower_lanes(vwindow(rest, rest, $(R - held)), Val($L)), flat, n * S + $(stored + 1))))
+        stored += L
+        held -= L
+    end
+    return code
+end
+
+# The columns of a window as such pieces, in a tile whose columns are whole registers. A piece lies
+# in the register from row `low` on and, unless that is all of a column, the one that its last element is in.
+struct WindowPieces{T, MP, V <: Tile}
+    columns::V
+    row::Int
+end
+@inline function (w::WindowPieces{T, MP})(n::Int, ::Val{p}, ::Val{k}, ::Val{m}) where {T, MP, p, k, m}
+    R = register_lanes(T)
+    column = (n + p) * MP + 1
+    low = (w.row + k) & -R
+    first = vload(Vec{R, T}, w.columns, column + low)
+    last = MP == R ? first : vload(Vec{R, T}, w.columns, column + ((w.row + k + m - 1) & -R))
+    return vwindow(first, last, (w.row + k) - low)
+end
+
+# What reads a window and is no broadcast takes the tile that the window is a copy of. A broadcast
+# makes it where its rows are whole vectors, `gather!` where it can, and other parts are copied an
+# element at a time.
+@inline function copied(w::Window{T, S, MP, V}) where {T, S, MP, V}
+    M = size(w, 1)
+    N = length(w) ÷ M
+    M % 16 == 0 && MP % 16 == 0 && return identity.(w)
+    MP % register_lanes(T) == 0 && gathers(T, M, N) || return copied_by_elements(w)
+    to = Tile{T}(undef, size(w)...)
+    gather!(to, WindowPieces{T, MP, V}(w.columns, w.row), Val(M), Val(N))
+    return to
+end
+@inline function copied_by_elements(w::Window{T, S, MP}) where {T, S, MP}
+    M = size(w, 1)
+    to = Tile{T}(undef, size(w)...)
+    flat = tile_view(Tile{T, Tuple{length(w)}}, to, 0)
+    for j in 0:(length(w) ÷ M - 1), i in 1:M
+        flat[j * M + i] = w.columns[j * MP + w.row + i]
+    end
+    return to
+end
+@inline copied(t) = t
+const TileOrWindow = Union{Tile, Window}
+@inline store(a::Union{TileArray, TiledView}, index, w::Window; options...) = store(a, index, copied(w); options...)
+@inline insert(t::Tile, index::Tuple, w::Window) = insert(t, index, copied(w))
+@inline extract(w::Window, index::Tuple, shape::Tuple; step = nothing) = extract(copied(w), index, shape; step)
+@inline Base.muladd(a::Window, b::TileOrWindow, c::TileOrWindow) = muladd(copied(a), copied(b), copied(c))
+@inline Base.muladd(a::Tile, b::Window, c::TileOrWindow) = muladd(a, copied(b), copied(c))
+@inline Base.muladd(a::Tile, b::Tile, c::Window) = muladd(a, b, copied(c))
+for op in (:+, :-, :*)
+    @eval @inline Base.$op(a::Window, b::TileOrWindow) = $op(copied(a), copied(b))
+    @eval @inline Base.$op(a::Tile, b::Window) = $op(a, copied(b))
+end
+@inline Base.:*(w::Window, s::Number) = w .* s
+@inline Base.:*(s::Number, w::Window) = s .* w
+@inline Base.:/(w::Window, s::Number) = w ./ s
+@inline Base.map(f::F, w::Window, rest::TileOrWindow...) where {F} = f.(w, rest...)
+@inline Base.copy(w::Window) = copied(w)
+for f in (:-, :getindex, :reshape, :transpose, :adjoint, :permutedims, :sum, :maximum, :minimum, :argmin, :argmax, :findmin, :findmax)
+    @eval @inline Base.$f(w::Window, args...; options...) = $f(copied(w), args...; options...)
+end
