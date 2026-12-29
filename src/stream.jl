@@ -22,7 +22,8 @@
 # short, as by Ctrl-C, leaves it where it is, with what it uses alive, and the
 # next wait takes it up again. A run whose wait fails with an error while it may
 # still be under way is `LOST`: it counts as failed, and what it uses is kept and
-# not used again.
+# not used again. What a run uses that the device reports as ended, but not as
+# completed, is kept as well (`FAILED_RUNS`), and may be used again.
 
 # Which side has written the buffer since the caches of the host were last synced
 # with the device.
@@ -91,20 +92,14 @@ mutable struct Work
     const reason::String
     const lock::ReentrantLock
     @atomic done::Bool
-    # If it failed: what is said of the buffers it was to store into, and what
-    # went wrong, here or in the work whose result it read.
-    failure::Union{Nothing, String}
-    cause::String
+    # If it failed: what went wrong, here or in the work whose result it read.
+    cause::Union{Nothing, String}
     # The work whose own error made it fail: itself, or one it reads from.
     root::Union{Nothing, Work}
-    # Whether its error has been thrown in the task that submitted it.
-    reported::Bool
-    # Whether it may still be under way though the wait for it failed (see `LOST`).
-    lost::Bool
 end
 
 Work(job, uses, inputs, keep, stream, reason) =
-    Work(job, uses, inputs, keep, stream, reason, ReentrantLock(), false, nothing, "", nothing, false, false)
+    Work(job, uses, inputs, keep, stream, reason, ReentrantLock(), false, nothing, nothing)
 
 is_run(w::Work) = w.job isa DeviceRun
 # Whether `w` is a run on the hardware context `context`.
@@ -112,9 +107,13 @@ runs_on(w::Work, context) = (job = w.job; job isa DeviceRun && job.context === c
 
 isdone(w::Work) = @atomic :acquire w.done
 
-# In one line: what a work holds leads to all other work.
+has_failed(w::Work) = w.cause !== nothing
+# What is said of the buffers that `w`, which failed, was to store into.
+failure(w::Work) = string(w.reason, w.root === w ? ": " : ", as a launch whose result it reads failed: ", w.cause)
+
+# Short, as printing the fields would print every other work.
 Base.show(io::IO, w::Work) =
-    print(io, "IRON.Work(", is_run(w) ? "a run" : "for the host", ", ", !isdone(w) ? "unfinished" : something(w.failure, "finished"), ")")
+    print(io, "IRON.Work(", is_run(w) ? "a run" : "for the host", ", ", !isdone(w) ? "unfinished" : has_failed(w) ? failure(w) : "finished", ")")
 
 # A stand-in for a buffer object in tests, which runs no device: a subtype is all they
 # have, with methods of `_bo_sync_to_device` and `_bo_sync_from_device`.
@@ -123,13 +122,8 @@ abstract type SimulatedBuffer end
 """
     SharedBuffer
 
-What the arrays of one buffer share (an [`NPUArray`](@ref), its `reshape`s, and
-the arrays that `unsafe_wrap` gives of the same memory): the buffer object; the
-memory that IRON mapped for it, if it did; whether the buffer is of the memory of an `Array` of the user's; why its
-contents are not defined, if they are not, with the work whose error that is,
-if it is one's; whether a lost run may still write it; which side has written
-it since the caches were synced; and the unfinished work that writes it last
-and that reads it since.
+What an [`NPUArray`](@ref) and its `reshape`s share: the buffer object, and what
+waits for what on it.
 """
 mutable struct SharedBuffer
     # The XRT buffer object, which the GC frees with this; `nothing` for an array
@@ -137,7 +131,8 @@ mutable struct SharedBuffer
     const bo::Union{XRT.XRTWrap.BO, SimulatedBuffer, Nothing}
     # Whether the buffer is of the memory of an `Array` of the user's (see
     # `unsafe_wrap`), which the host writes and reads without telling IRON, so
-    # every launch syncs it, and is waited for.
+    # every launch syncs it to the device, and one that stored into it syncs it
+    # back when it is found to have ended.
     const wrapped::Bool
     # The memory of a wrapped buffer, from its first byte up to the one after its
     # last: another wrapped buffer may be of the same memory.
@@ -145,16 +140,20 @@ mutable struct SharedBuffer
     # The memory that IRON mapped for the buffer (large pages) and its size in
     # bytes, which `end_buffer!` gives back; `nothing` for any other buffer.
     const mapping::Union{Nothing, Tuple{Ptr{Cvoid}, Int}}
-    undefined::Union{Nothing, String}
-    failed::Union{Nothing, Work}
+    # Why its contents are not defined, or the work that failed to store them;
+    # `nothing` if they are defined.
+    undefined::Union{Nothing, String, Work}
+    # Whether a lost run may still write it.
     lost::Bool
+    # Which side has written it since the caches were synced.
     newer::UInt8
+    # The unfinished work that writes it last, and that reads it since.
     writer::Union{Nothing, Work}
     readers::Vector{Work}
 end
 
 function SharedBuffer(bo; wrapped::Bool = false, memory::NTuple{2, UInt} = (UInt(0), UInt(0)), mapping = nothing)
-    shared = SharedBuffer(bo, wrapped, memory, mapping, nothing, nothing, false, IN_SYNC, nothing, Work[])
+    shared = SharedBuffer(bo, wrapped, memory, mapping, nothing, false, IN_SYNC, nothing, Work[])
     mapping === nothing || finalizer(end_buffer!, shared)
     return shared
 end
@@ -173,13 +172,6 @@ end
 # Whether two ranges of memory, each from a first byte up to the one after its
 # last, have a byte in common.
 overlap(a::NTuple{2, UInt}, b::NTuple{2, UInt}) = a[1] < b[2] && b[1] < a[2]
-
-# Say why the contents of the buffer are not defined, or with `nothing`, that they
-# are, and which work's error it is.
-function undefine!(st::SharedBuffer, why, failed = nothing)
-    st.undefined, st.failed = why, failed
-    return nothing
-end
 
 """
     Stream
@@ -207,6 +199,11 @@ const UNFINISHED = Work[]
 # write the buffers.
 const LOST = Work[]
 
+# The runs that the device reports as ended, but not as completed, as after a
+# timeout. They are released, but what they use stays alive: whether the NPU may
+# still write the buffers is not known.
+const FAILED_RUNS = Work[]
+
 # The most unfinished work a stream keeps; a submission beyond it waits for the
 # oldest first.
 const MAX_PENDING = 32
@@ -221,7 +218,7 @@ The stream of the current task, made on first use.
 stream() = get!(Stream, task_local_storage(), STREAM_KEY)::Stream
 
 # --- the device's side of a run ---------------------------------------------------
-# A run is anything with these four methods; `runtime.jl` has them for an
+# A run is anything with these three methods; `runtime.jl` has them for an
 # `XRT.Run`, and the tests for runs of their own.
 
 # Whether the run has ended, without waiting.
@@ -275,7 +272,7 @@ function merged_uses(uses)
     merged = BufferUse[]
     for use in uses
         use === nothing && continue
-        st = shared_buffer(use.array)
+        st = use.array.shared
         i = findfirst(m -> m.buffer === st, merged)
         if i === nothing
             push!(merged, BufferUse(st, use.reads, use.writes))
@@ -297,7 +294,7 @@ function register!(work::Work)
         st = use.buffer::SharedBuffer
         if use.writes
             # What stores all of a buffer defines it.
-            use.reads || undefine!(st, nothing)
+            use.reads || (st.undefined = nothing)
             st.writer = work
             empty!(st.readers)
         else
@@ -317,8 +314,7 @@ end
 Wait for `work` to end, if it has not, and record that it has: in the buffers it
 used and in its stream. Host work runs then, after what it comes after. If the
 work failed, the buffers it was the last to write have no defined contents, with
-the reason. With `throw`, its error is thrown if it failed and was not thrown
-before.
+the reason. With `throw`, its error is thrown if it failed.
 
 An `InterruptException` is thrown in any case, and leaves the work unfinished: the
 device may still be running it.
@@ -329,31 +325,17 @@ function finish!(w::Work; throw::Bool = false)
         is_run(w) && finish_before!(w)
         @lock w.lock isdone(w) || complete!(w)
     end
-    throw && report!(w)
+    throw && has_failed(w) && error("IRON: ", report!(w))
     return w
 end
 
-# Throw the error of `w`, if it failed and that was not thrown yet.
+# What is said of `w`, which failed, for an error that is thrown now: `synchronize`
+# does not throw it again in this task. If another task submitted the work whose
+# error it is, that one still has it thrown.
 function report!(w::Work)
-    (w.failure === nothing || w.reported) && return nothing
-    @lock STATE_LOCK mark_reported!(w)
-    throw(failure_error(w))
+    @lock STATE_LOCK filter!(x -> x !== w.root, stream().failures)
+    return failure(w)
 end
-
-# Record that the error of `w` is being thrown, and with it that of the work it
-# comes from, so that the task does not throw it again. If another task submitted
-# them, that one still has it thrown. With `STATE_LOCK` held.
-function mark_reported!(w::Work)
-    s = stream()
-    for x in (w, w.root)
-        (x === nothing || x.stream !== s) && continue
-        x.reported = true
-        filter!(f -> f !== x, s.failures)
-    end
-    return nothing
-end
-
-failure_error(w::Work) = ErrorException("IRON: $(w.failure)")
 
 # Finish the unfinished runs on the context of `w` that were started before it.
 function finish_before!(w::Work)
@@ -369,33 +351,40 @@ end
 # is recorded. Ctrl-C is held off while the end of the work is.
 function complete!(w::Work)
     job = w.job
-    wrong = job isa DeviceRun ? wait_run!(w, job) : finish_host!(w, job)
+    wrong, lost = job isa DeviceRun ? wait_run!(w, job) : (finish_host!(w, job), false)
     ended = time_ns()
     disable_sigint() do
         # The run is released first, as it refers to the buffers: once its end is
         # recorded, they may be freed.
-        if job isa DeviceRun && !w.lost && job.run !== nothing
-            run = job.run
+        if job isa DeviceRun && !lost
+            run_release!(job.run)
             job.run = nothing
-            run_release!(run)
         end
-        @lock STATE_LOCK record_end!(w, wrong, ended)
+        @lock STATE_LOCK record_end!(w, wrong, lost, ended)
     end
     return nothing
 end
 
-# Wait for the run of `w`, and return what went wrong, if anything. An error of the
-# wait is the run's, which is lost unless it has ended.
+# Wait for the run of `w`, and return what went wrong, if anything, and whether the
+# run is lost. An error of the wait is the run's, which is lost unless it has ended.
 function wait_run!(w::Work, job::DeviceRun)
     try
-        return run_wait(job.run)
+        wrong = run_wait(job.run)
+        # The host reads an array of its own memory without telling, so what the
+        # run stored into one is synced here, whichever wait finishes the run.
+        # Until then the host keeps the rule not to write the array, so no line of
+        # its caches is dirty.
+        for use in w.uses
+            use.writes && use.buffer.wrapped && _bo_sync_from_device(use.buffer.bo)
+        end
+        return wrong, false
     catch err
         err isa InterruptException && rethrow()
-        w.lost = !has_ended(job.run)
-        return sprint(showerror, err)
+        return sprint(showerror, err), !has_ended(job.run)
     end
 end
 
+# Whether the run has ended. One that cannot be asked is not known to have.
 function has_ended(run)
     try
         return run_finished(run)
@@ -409,8 +398,8 @@ end
 # wrong, if anything. If its inputs failed it is not done, and fails with them.
 function finish_host!(w::Work, job::HostWork)
     foreach(finish!, job.deps)
-    (isempty(w.cause) && all(input -> input.failure === nothing, w.inputs)) || return nothing
-    @lock STATE_LOCK foreach(use -> sync_to_host!(use.buffer), w.uses)
+    (has_failed(w) || any(has_failed, w.inputs)) && return nothing
+    @lock STATE_LOCK foreach(use -> use.reads && sync_to_host!(use.buffer), w.uses)
     try
         job.f()
         return nothing
@@ -424,19 +413,18 @@ function finish_host!(w::Work, job::HostWork)
     end
 end
 
-# Record that `w` has ended, at the time `ended`, and what went `wrong`, if
-# anything: in its buffers, its stream and the counts. With `STATE_LOCK` held.
-function record_end!(w::Work, wrong, ended::UInt64)
+# Record that `w` has ended, at the time `ended`, what went `wrong`, if anything,
+# and whether it is `lost`: in its buffers, its stream and the counts. With
+# `STATE_LOCK` held.
+function record_end!(w::Work, wrong, lost::Bool, ended::UInt64)
     job = w.job
     job isa DeviceRun && add_seconds!(job.started, ended)
     if wrong !== nothing
         w.cause, w.root = wrong, w
-        w.failure = "$(w.reason): $wrong"
         push!(w.stream.failures, w)
     else
-        i = findfirst(input -> input.failure !== nothing, w.inputs)
+        i = findfirst(has_failed, w.inputs)
         i === nothing || ((w.cause, w.root) = (w.inputs[i].cause, w.inputs[i].root))
-        isempty(w.cause) || (w.failure = "$(w.reason), as a launch whose result it reads failed: $(w.cause)")
     end
     for use in w.uses
         st, written = use.buffer::SharedBuffer, use.writes
@@ -444,23 +432,21 @@ function record_end!(w::Work, wrong, ended::UInt64)
         # this one may still write it.
         last = st.writer === w
         last && (st.writer = nothing)
-        st.lost |= w.lost && written
-        # The host reads an array of its own memory without telling, so what a run
-        # stored into one is synced here, whichever wait finished the run. Until
-        # then the host keeps the rule not to write the array, so no line of its
-        # caches is dirty.
-        if written && st.wrapped && job isa DeviceRun && !w.lost
-            _bo_sync_from_device(st.bo)
-            last && st.newer == DEVICE_NEWER && (st.newer = IN_SYNC)
-        end
-        (last || st.lost) && w.failure !== nothing && undefine!(st, w.failure, w)
+        st.lost |= lost && written
+        # `wait_run!` has synced it.
+        last && st.wrapped && !lost && st.newer == DEVICE_NEWER && (st.newer = IN_SYNC)
+        (last || st.lost) && has_failed(w) && (st.undefined = w)
         filter!(r -> r !== w, st.readers)
     end
     filter!(x -> x !== w, UNFINISHED)
     filter!(x -> x !== w, w.stream.pending)
     job isa HostWork && ((job.f, job.deps) = (nothing, Work[]))
     w.inputs = Work[]
-    w.lost ? push!(LOST, w) : foreach(empty!, (w.keep, w.uses))
+    if job isa DeviceRun && wrong !== nothing
+        push!(lost ? LOST : FAILED_RUNS, w)
+    else
+        foreach(empty!, (w.keep, w.uses))
+    end
     @atomic :release w.done = true
     return nothing
 end
@@ -474,15 +460,11 @@ function sync_to_host!(st::SharedBuffer)
     return nothing
 end
 
-# Finish the oldest unfinished work, of any task, that has ended on the device: a
-# task may end without waiting for its own. Beyond `MAX_PENDING` unfinished in the
-# stream `s`, finish its oldest whether or not it has ended.
+# Finish the work of any task that has ended on the device: a task may end without
+# waiting for its own. Beyond `MAX_PENDING` unfinished in the stream `s`, finish its
+# oldest whether or not it has ended.
 function reap!(s::Stream)
-    while true
-        w = @lock STATE_LOCK isempty(UNFINISHED) ? nothing : first(UNFINISHED)
-        (w === nothing || !finished_now(w)) && break
-        finish!(w)
-    end
+    foreach(w -> finished_now(w) && finish!(w), @lock STATE_LOCK copy(UNFINISHED))
     while true
         w = @lock STATE_LOCK length(s.pending) < MAX_PENDING ? nothing : first(s.pending)
         w === nothing && return nothing
@@ -498,7 +480,7 @@ function finished_now(w::Work)
     trylock(w.lock) || return false
     try
         job = w.job
-        return isdone(w) || (job isa DeviceRun ? run_finished(job.run) : all(isdone, job.deps))
+        return isdone(w) || (job isa DeviceRun ? has_ended(job.run) : all(isdone, job.deps))
     finally
         unlock(w.lock)
     end
@@ -580,11 +562,12 @@ Unfinished work that it depends on (it reads or writes what that writes, or writ
 what that reads) is waited for first, unless it is a run on the same context, which
 the device runs first. That what it reads has defined contents is checked then, and
 that no lost run may still write what it writes, or used the context.
-`prepare()` is called with `DEVICE_LOCK` held, to open the design;
+`prepare()` is called with `DEVICE_LOCK` held, to open the design, again after a wait;
 `start(prepared, bos)` with the buffers locked too, to start the run on the
 buffer objects `bos` (in the order of `uses`, `nothing` for none) and return it
-with a `Vector{Any}` of what else it is to keep alive. Buffers the host has written since
-are synced to the device first, and all of them with `flush_all`.
+with a `Vector{Any}` of what else it is to keep alive. Buffers that the host has
+written since, or may have, are synced to the device first, and all of them with
+`flush_all`.
 """
 function submit_run!(prepare, start, context, uses; reason::AbstractString, flush_all::Bool = false)
     s = stream()
@@ -592,33 +575,25 @@ function submit_run!(prepare, start, context, uses; reason::AbstractString, flus
     merged = merged_uses(uses)
     arrays = Any[use === nothing ? nothing : use.array for use in uses]
     arguments = Any[a === nothing ? nothing : buffer(a) for a in arrays]
-    # The arrays of the host's own memory, which it writes and reads without telling.
-    wrapped = Any[a for a in arrays if a !== nothing && is_wrapped(a)]
-    others() = filter!(d -> !runs_on(d, context), dependencies(merged))
-    function check_uses()
+    # Start the run, or return the work to wait for first.
+    function start_now(prepared)
+        waits = filter!(d -> !runs_on(d, context), dependencies(merged))
+        isempty(waits) || return waits
         check_context(context)
         for use in uses
             use === nothing && continue
             use.writes && check_memory(use.array)
             use.reads && check_defined(use.array)
         end
-        return nothing
-    end
-    # Start the run, unless another task has submitted work to wait for since; what
-    # it reads may also have been found to be undefined since.
-    function start_now(prepared)
-        isempty(others()) || return nothing
-        check_uses()
         for use in merged
             st = use.buffer::SharedBuffer
-            (st.newer == HOST_NEWER || flush_all) && _bo_sync_to_device(st.bo)
+            # An earlier run on this context may still store into a wrapped one.
+            # The sync writes back the lines of the caches that the host has
+            # written and drops the others, and the host writes none before it has
+            # synchronized, so nothing that such a run stored is overwritten.
+            (st.newer == HOST_NEWER || st.wrapped || flush_all) && _bo_sync_to_device(st.bo)
             st.newer == HOST_NEWER && (st.newer = IN_SYNC)
         end
-        # An earlier run on this context may still store into one of them. The
-        # sync writes back the lines of the caches that the host has written
-        # and drops the others, and the host writes none before it has
-        # synchronized, so nothing that such a run stored is overwritten.
-        flush_all || foreach(a -> _bo_sync_to_device(a.shared.bo), wrapped)
         run, keep = start(prepared, arguments)
         count_run!(context)
         for use in merged
@@ -628,24 +603,17 @@ function submit_run!(prepare, start, context, uses; reason::AbstractString, flus
         return register!(Work(DeviceRun(run, context, time_ns()), merged, inputs(merged), keep, s, reason))
     end
     while true
-        # Waiting on the host holds no lock.
-        while true
-            waits = @lock STATE_LOCK others()
-            isempty(waits) && break
-            foreach(finish!, waits)
-        end
-        check_uses()
-        work = @lock DEVICE_LOCK begin
+        found = @lock DEVICE_LOCK begin
             prepared = prepare()
             # Ctrl-C is held off: a run that is started is registered.
             disable_sigint(() -> @lock STATE_LOCK start_now(prepared))
         end
-        work === nothing || return work
+        found isa Work && return found
+        # Waiting holds no lock.
+        foreach(finish!, found)
     end
     return
 end
-
-is_wrapped(a) = shared_buffer(a).wrapped
 
 """
     defer_host!(f, from, to; reason) -> Work
@@ -654,7 +622,9 @@ Host work, `f()`, that reads the buffer of `from` and stores all of that of `to`
 to run once the unfinished work it comes after has finished: when a later use of
 one of the buffers needs it, or the stream is synchronized. `f` uses the host
 arrays it captures, not the `NPUArray`s, whose buffers a plan may swap for others
-in the meantime (see `rotate!`). It is called again if it was interrupted.
+in the meantime (see `rotate!`). It is called again if it was interrupted. It must
+not launch anything or use an `NPUArray` as the host does: either may finish
+unfinished work, and so call `f` again from within.
 """
 function defer_host!(f, from, to; reason::AbstractString)
     check_memory(to)
@@ -663,8 +633,8 @@ function defer_host!(f, from, to; reason::AbstractString)
     work = @lock STATE_LOCK begin
         job = HostWork{Work}(f, dependencies(uses))
         work = Work(job, uses, inputs(uses), Any[from, to], s, reason)
-        st = shared_buffer(from)
-        st.undefined === nothing || ((work.cause, work.root) = (st.undefined, st.failed === nothing ? nothing : st.failed.root))
+        why = from.shared.undefined
+        (work.cause, work.root) = why isa Work ? (why.cause, why.root) : (why, nothing)
         register!(work)
     end
     return work
@@ -672,15 +642,14 @@ end
 
 # --- the host's side --------------------------------------------------------------
 
-shared_buffer(a) = a.shared
-
 # Wait until the host may read `a`, or with `write`, write it, and make its host
 # mapping hold what the device stored last: also before a write, so that what the
-# host leaves as it is stays what the device has.
-function host_sync!(a; write::Bool = false)
-    st = shared_buffer(a)
+# host leaves as it is stays what the device has. `read = false` leaves that out, for
+# a host that writes all of `a` or needs nothing of it.
+function host_sync!(a; read::Bool = true, write::Bool = false)
+    st = a.shared
     buffer(a)
-    wait_host!(() -> sync_to_host!(st), st, write)
+    wait_host!(() -> read && sync_to_host!(st), st, write)
     write && check_memory(a)
     return nothing
 end
@@ -694,7 +663,7 @@ host_write!(a) = host_sync!(a; write = true)
 # reads it. A run that writes `a`, which only another task can have submitted since
 # `host_write!`, is waited for: when it ended, the host's side would be the older.
 function host_wrote!(a)
-    st = shared_buffer(a)
+    st = a.shared
     return wait_host!(() -> (st.newer = HOST_NEWER), st, false)
 end
 
@@ -709,8 +678,8 @@ the memory of a wrapped array. Launches of other tasks are not waited for, also
 of tasks that this one has spawned: they call it themselves.
 
 Inside [`@fuse`](@ref), the products that the expression has collected so far
-run first. If a run failed and its error was not thrown yet, it is thrown now;
-the buffers that the run was to store into have no defined contents (see
+run first. If a run failed and its error was not thrown yet, it is thrown now, for
+the first of several with the number of the others; the buffers that the run was to store into have no defined contents (see
 [`NPUArray`](@ref)).
 
 See also [`IRON.@sync`](@ref).
@@ -723,24 +692,23 @@ function synchronize()
         w === nothing && break
         finish!(w)
     end
-    failed = @lock STATE_LOCK begin
-        found = copy(s.failures)
-        foreach(mark_reported!, found)
-        found
-    end
-    isempty(failed) || throw(failure_error(first(failed)))
-    return nothing
+    failed = @lock STATE_LOCK splice!(s.failures, eachindex(s.failures))
+    isempty(failed) && return nothing
+    others = length(failed) - 1
+    return error("IRON: ", failure(first(failed)), others == 0 ? "" : " ($others more failed)")
 end
 
 """
     IRON.synchronize(a::NPUArray)
 
 Wait for the unfinished work, of any task, that reads or writes the buffer of `a`.
+If `a` has no defined contents, as the launch that was to store into it failed, that
+is an error.
 """
 function synchronize(a)
     flush!()
-    wait_host!(shared_buffer(a), true)
-    return nothing
+    wait_host!(a.shared, true)
+    return check_defined(a)
 end
 
 """

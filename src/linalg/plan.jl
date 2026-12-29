@@ -717,7 +717,7 @@ function launch!(plan::MatMulPlan, ops::AbstractVector{MatMulOp})
     end
     for s in plan.outputs
         # One that the copy back from the launch before still reads has a spare.
-        buffers[s.index] = rotate!(s.padded)
+        buffers[s.index] = rotate!(s.padded; keep = false)
     end
     launched = launch_uses(buffers, uses)
     for (op, stage, gathered) in zip(ops, plan.layout.stages, plan.arguments)
@@ -759,9 +759,12 @@ conditions, and none of their weights or fused arrays may be what another of the
 launch stores, since those are packed on the host before the launch. Others run as
 launches of their own, in order.
 
-If a launch fails, the destinations of its products and convolutions and of all
-those after it are left without defined contents, and using them is an error (see
-[`NPUArray`](@ref)); the error of the launch is rethrown.
+If a launch cannot be submitted, its error is rethrown, and the destinations of its
+products and convolutions and of all those after it are left without defined
+contents: using them is an error (see [`NPUArray`](@ref)). If one fails on the
+device, that is so of what it, and the launches that read its results, were to
+store, and its error is thrown where such a result is used or by
+[`IRON.synchronize`](@ref).
 """
 function flush!()
     queue = pending()

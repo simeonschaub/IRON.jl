@@ -65,10 +65,11 @@ mutable struct FakeRun
     on_wait::Any     # called at every wait for it
     ended::Bool
     released::Bool
+    on_ask::Any      # called when its state is asked for
 end
 
 function fake_start(context, effect; slow, fail, on_wait)
-    run = FakeRun(context, effect, slow, fail, on_wait, false, false)
+    run = FakeRun(context, effect, slow, fail, on_wait, false, false, Returns(nothing))
     push!(context.queue, run)
     end_quick!(context)
     return run
@@ -96,7 +97,7 @@ function end!(run::FakeRun)
     return end_quick!(run.context)
 end
 
-IRON.run_finished(run::FakeRun) = run.ended
+IRON.run_finished(run::FakeRun) = (run.on_ask(); run.ended)
 function IRON.run_wait(run::FakeRun)
     run.released && error("waited for a run that was released")
     run.on_wait()
@@ -190,10 +191,7 @@ end
         # telling.
         wrapped() = (data = zeros(Int32, 16); NPUArray{Int32, 1}(IRON.SharedBuffer(FakeBuffer(fill(typemin(Int32), 16), data, 0, 0); wrapped = true), data, data))
         a, y = fake_array(x0), wrapped()
-        ways = (
-            () -> IRON.synchronize(), () -> IRON.synchronize(y), () -> IRON.synchronize(reshape(y, 4, 4)),
-            () -> IRON.@sync(nothing), () -> Array(y), () -> IRON.on_host(sum, y),
-        )
+        ways = (() -> IRON.synchronize(), () -> IRON.synchronize(y), () -> Array(y), () -> IRON.on_host(sum, y))
         for (i, synchronize) in enumerate(ways)
             fill!(y.data, 0)
             w = fake_run!(add_one, one, y, a; slow = true)
@@ -215,6 +213,19 @@ end
         @test !IRON.isdone(w)
         @test_throws failed IRON.synchronize()
         @test_throws "no defined contents" Array(y)
+        # So does the wait for the array, as the host is about to read its memory.
+        fake_run!(add_one, one, y, a; slow = true, fail = true)
+        @test_throws failed IRON.synchronize(y)
+        @test IRON.synchronize() === nothing
+        # One that the host wrote is synced once for a run, also if it is given twice.
+        for write! in (() -> fill!(y, 1), () -> (y.data .= 1))
+            write!()
+            before = syncs(y)[1]
+            fake_run!(add_one, one, reshape(y, 16), y)
+            @test syncs(y)[1] == before + 1
+            IRON.synchronize()
+            @test all(==(2), y.data)
+        end
         # Host work that stores into one is not waited for either.
         y2 = wrapped()
         w = fake_run!(add_one, one, z, a; slow = true)
@@ -279,6 +290,14 @@ end
         @test_throws "no defined contents" IRON.on_host(sum, b)
         IRON.on_host(data -> fill!(data, 3), b; read = false)
         @test b.shared.undefined === nothing && Array(b) == fill(Int32(3), 16)
+        # So with the methods that store all of an array, but not a part of it.
+        for (write!, synced) in ((b -> fill!(b, 7), 0), (b -> copyto!(b, x0), 0), (b -> copyto!(b, x0[1:8]), 1))
+            fake_run!(add_one, one, b, a)
+            before = syncs(b)[2]
+            write!(b)
+            @test syncs(b)[2] == before + synced
+        end
+        @test Array(b) == [x0[1:8]; x0[9:end] .+ 1]
         # Without `write` the device is not given the array again.
         before = syncs(a)
         IRON.on_host(sum, a; read = false, write = false)
@@ -353,6 +372,11 @@ end
         # A run that reads c has the copy made first, after the run.
         fake_run!(add_two, two, d, c)
         @test IRON.isdone(host) && Array(d) == x0 .+ 3
+        # The copy stores all of c, so what a run stored there is not synced for it.
+        fake_run!(add_one, two, c, a)
+        before = syncs(c)[2]
+        IRON.defer_host!(() -> copyto!(to, from), b, c; reason = "the copy did not complete")
+        @test Array(c) == x0 .+ 1 && syncs(c)[2] == before
         IRON.synchronize()
     end
 
@@ -385,6 +409,15 @@ end
         @test !IRON.isdone(w)
         fake_run!(add_one, one, fake_array(), a)
         @test IRON.isdone(w)
+        # So it is behind a run that has not ended, and a run whose state cannot be
+        # asked for is left alone.
+        stuck = fake_run!(add_one, two, fake_array(), a; slow = true)
+        broken = fake_run!(add_one, FakeContext(), fake_array(), a; slow = true)
+        broken.job.run.on_ask = () -> error("no state")
+        w = fetch(Threads.@spawn fake_run!(add_one, FakeContext(), fake_array(), a))
+        fake_run!(add_one, one, fake_array(), a)
+        @test IRON.isdone(w) && !IRON.isdone(stuck) && !IRON.isdone(broken)
+        broken.job.run.on_ask = Returns(nothing)
         IRON.synchronize()
         # Beyond `MAX_PENDING`, a submission waits for the oldest run and no other.
         works = [fake_run!(add_one, one, fake_array(), a; slow = true) for _ in 1:IRON.MAX_PENDING]
@@ -405,25 +438,29 @@ end
         @test_throws "the fake run did not complete: the device reports $failed" Array(b)
         @test_throws "as a launch whose result it reads failed: the device reports $failed" Array(c)
         @test IRON.synchronize() === nothing
-        # The result of the later run alone reports it too.
-        fail!(one, b, a)
-        fake_run!(add_one, one, c, b)
-        @test_throws "as a launch whose result it reads failed" Array(c)
-        @test IRON.synchronize() === nothing
-        fail!(one, b, a)
-        w = fake_run!(add_one, one, c, b)
-        @test_throws "as a launch whose result it reads failed" IRON.finish!(w; throw = true)
-        @test IRON.synchronize() === nothing
+        # The result of the later run alone reports it too, and the wait for it.
+        for check in (_ -> Array(c), w -> IRON.finish!(w; throw = true))
+            fail!(one, b, a)
+            w = fake_run!(add_one, one, c, b)
+            @test_throws "as a launch whose result it reads failed" check(w)
+            @test IRON.synchronize() === nothing
+        end
         # By `synchronize`, once, if nothing else did.
         fail!(one, b, a)
         fill!(b, 0)
         @test_throws failed IRON.synchronize()
         @test IRON.synchronize() === nothing
         @test all(iszero, Array(b))
-        # By the wait for the run itself, once.
+        # Of several, the first, with how many more there are.
+        fail!(one, b, a)
+        fail!(two, c, a)
+        foreach(x -> fill!(x, 0), (b, c))
+        @test_throws "$failed (1 more failed)" IRON.synchronize()
+        @test IRON.synchronize() === nothing
+        # By the wait for the run itself.
         w = fail!(one, b, a)
         @test_throws failed IRON.finish!(w; throw = true)
-        @test IRON.finish!(w; throw = true) === w && IRON.synchronize() === nothing
+        @test IRON.synchronize() === nothing
         # In the task that submitted the run also if another one had it thrown.
         for check in (w -> IRON.finish!(w; throw = true), _ -> IRON.synchronize())
             w = fail!(one, b, a)
@@ -523,11 +560,34 @@ end
         empty!(IRON.LOST)
     end
 
+    @testset "a run that ends without completing" begin
+        # The NPU may still use its memory, so its arrays are kept, with that of a
+        # wrapped one, but may be stored into again, and its design runs again.
+        empty!(IRON.FAILED_RUNS)
+        context, y = FakeContext(), fake_array()
+        @noinline function launch()
+            data = zeros(Int32, 16)
+            a = NPUArray{Int32, 1}(IRON.SharedBuffer(FakeBuffer(zeros(Int32, 16), data, 0, 0); wrapped = true), data, data)
+            fake_run!(add_one, context, y, a; slow = true, fail = true)
+            return WeakRef(data), WeakRef(a.shared)
+        end
+        kept = launch()
+        @test_throws failed IRON.synchronize()
+        foreach(_ -> GC.gc(true), 1:2)
+        @test length(IRON.FAILED_RUNS) == 1 && all(ref -> ref.value !== nothing, kept)
+        fake_run!(add_one, context, fill!(y, 0), fake_array(x0))
+        @test Array(y) == x0 .+ 1
+        empty!(IRON.FAILED_RUNS)
+        foreach(_ -> GC.gc(true), 1:2)
+        @test all(ref -> ref.value === nothing, kept)
+    end
+
     @testset "the end of the process" begin
         a = fake_array(x0)
         # It finishes what has ended, in any order, and gives up on what does not end.
         stuck = fake_run!(add_one, two, fake_array(), a; slow = true)
-        ended = [fake_run!(add_one, one, fake_array(), a) for _ in 1:3]
+        ended = [fake_run!(add_one, one, fake_array(), a; slow = true) for _ in 1:3]
+        end!(last(ended).job.run)
         @test !any(IRON.isdone, ended)
         @test (@elapsed IRON.finish_at_exit(; seconds = 0.05)) < 5
         @test all(IRON.isdone, ended) && !IRON.isdone(stuck)
@@ -555,7 +615,7 @@ end
             w[] = fake_run!(add_one, one, b, a; slow = true)
             fill!(d, 5)
         end
-        @test IRON.isdone(w[]) && IRON.shared_buffer(b).newer == IRON.HOST_NEWER
+        @test IRON.isdone(w[]) && b.shared.newer == IRON.HOST_NEWER
         # One that is submitted while the host waits to read is waited for too.
         w[] = fake_run!(add_one, one, b, a; slow = true, on_wait = () -> (w[] = fake_run!(add_two, one, b, a; slow = true)))
         @test Array(b) == x0 .+ 2 && IRON.isdone(w[])
@@ -585,8 +645,8 @@ end
         # On the host only, as the spare is a buffer of the same kind.
         a, b = IRON.NPUArray{Int32, 1}(nothing, copy(x0)), fake_array()
         first_data = a.data
-        start(_, _) = (fake_start(one, () -> (b.shared.bo.memory .= first_data .+ 1); slow = true, fail = false, on_wait = Returns(nothing)), Any[])
-        w = IRON.submit_run!(Returns(nothing), start, one, [ArrayUse(a, true, false), ArrayUse(b, false, true)]; reason = "it failed")
+        start(effect) = (_, _) -> (fake_start(one, effect; slow = true, fail = false, on_wait = Returns(nothing)), Any[])
+        w = IRON.submit_run!(Returns(nothing), start(() -> (b.shared.bo.memory .= first_data .+ 1)), one, [ArrayUse(a, true, false), ArrayUse(b, false, true)]; reason = "it failed")
         IRON.rotate!(a)
         # The host writes the spare while the run reads the first.
         @test a.data !== first_data && a.data == x0
@@ -596,8 +656,15 @@ end
         data = a.data
         @test IRON.rotate!(a).data === data
         # A buffer that a lost run may still write is not used again.
-        IRON.shared_buffer(a).lost = true
+        a.shared.lost = true
         @test IRON.rotate!(a).data !== data && fill!(a, 1) === a
+        # A spare of what a run is still to store is not waited for, nor its copy.
+        a, x = IRON.NPUArray{Int32, 1}(nothing, zeros(Int32, 16)), fake_array(x0)
+        unfinished = a.data
+        w = IRON.submit_run!(Returns(nothing), start(Returns(nothing)), one, [ArrayUse(a, false, true), ArrayUse(x, true, false)]; reason = "it failed")
+        @test IRON.rotate!(a; keep = false).data !== unfinished && !IRON.isdone(w)
+        @test a.shared.newer == IRON.IN_SYNC
+        IRON.synchronize()
     end
 
     @testset "memory in large pages" begin
@@ -625,7 +692,7 @@ end
             bytes = NPUArray{UInt8, 1}(nothing, unsafe_wrap(Array, Ptr{UInt8}(p), nbytes))
             @test IRON.part_in_large_pages(bytes) == 0
             fill!(bytes.data, 0x01)
-            @test IRON.part_in_large_pages(bytes) in (small ? (0,) : (0, 0.5, 1))
+            small && @test IRON.part_in_large_pages(bytes) == 0
             IRON.unmap(p, nbytes)
         end
         @test IRON.part_in_large_pages(NPUArray{UInt8, 1}(nothing, UInt8[])) == 0

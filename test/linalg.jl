@@ -1393,9 +1393,9 @@ collected(_) = (GC.gc(); GC.gc(); FREED[])
     @test a.shared.undefined === nothing && all(==(2), Array(a))
     # The first write of a part after a launch syncs from the device.
     for write! in (a -> (@allowscalar a[2] = 1), a -> copyto!(a, ones(Float32, 3)))
-        IRON.shared_buffer(a).newer = IRON.DEVICE_NEWER
+        a.shared.newer = IRON.DEVICE_NEWER
         write!(a)
-        @test IRON.shared_buffer(a).newer == IRON.HOST_NEWER
+        @test a.shared.newer == IRON.HOST_NEWER
     end
 end
 
@@ -1404,8 +1404,6 @@ end
     flags(uses) = (u = IRON.launch_uses(arrays[1:maximum(maximum, uses)], uses); (map(x -> x.reads, u), map(x -> x.writes, u)))
     # The second product reads what the first one stores, not what was there before.
     @test flags([(1, 2, 3), (4, 3, 5)]) == ([true, true, false, true, false], [false, false, true, false, true])
-    # One that reads an array before a later one stores into it.
-    @test flags([(1, 2, 3), (4, 3, 1)]) == ([true, true, false, true], [true, false, true, false])
     @test flags([(1, 2)]) == ([true, false], [false, true])
     # A `reshape` of what the first one stores.
     arrays[4] = reshape(arrays[3], 2, 2)

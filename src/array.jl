@@ -69,7 +69,7 @@ NPUArray{T, N}(bo, data::Array{T, N}) where {T, N} = NPUArray{T, N}(SharedBuffer
 
 # Say why the contents of `a` and of every other array of its buffer are not
 # defined, or with `nothing`, that they are.
-undefine!(a::NPUArray, why) = undefine!(a.shared, why)
+undefine!(a::NPUArray, why) = (a.shared.undefined = why; nothing)
 
 # Whether `a` and `b` have memory in common: one is a `reshape` of the other, both
 # are of a third, or `unsafe_wrap` was given the same memory for both.
@@ -78,21 +78,16 @@ same_buffer(a::NPUArray, b::NPUArray) = a.shared === b.shared || overlap(memory_
 # The memory of `A`, from its first byte up to the one after its last.
 memory_range(A::Array) = (first = UInt(pointer(A)); (first, first + UInt(sizeof(A))))
 
-# The error of the launch that left `a` undefined, if that is why, is being thrown.
-function report_failed!(a::NPUArray)
-    failed = shared_buffer(a).failed
-    failed === nothing || @lock STATE_LOCK mark_reported!(failed)
-    return nothing
-end
+# Why `a` has no defined contents, for an error that is thrown now.
+report_undefined!(a::NPUArray) = (why = a.shared.undefined; why isa Work ? report!(why) : why)
 
 # Fail if the NPU may still write the buffer of `a`, for a launch that could not be
 # waited for (see `LOST`): it cannot be stored into again either.
 function check_memory(a::NPUArray)
-    shared_buffer(a).lost || return nothing
-    report_failed!(a)
+    a.shared.lost || return nothing
     return error(
         "IRON: this $(summary(a)) cannot be used again, as the NPU may still write its memory: \
-        $(a.shared.undefined). Allocate a new array in its place"
+        $(report_undefined!(a)). Allocate a new array in its place"
     )
 end
 
@@ -101,9 +96,8 @@ end
 function check_defined(a::NPUArray)
     a.shared.undefined === nothing && return nothing
     check_memory(a)
-    report_failed!(a)
     return error(
-        "IRON: this $(summary(a)) has no defined contents: $(a.shared.undefined). Store into \
+        "IRON: this $(summary(a)) has no defined contents: $(report_undefined!(a)). Store into \
         all of it (`fill!`, `copyto!` from an `Array`, or as the destination of a \
         matrix product) to use it again"
     )
@@ -126,8 +120,8 @@ NPUArray{T}(u::UndefInitializer, ::Type{Tile{T, Dims}}) where {T, Dims} =
 
 # --- arrays of the host's memory ------------------------------------------------
 
-# The alignment in bytes of the memory that the driver makes a buffer of: a page
-# of the system.
+# The bytes of a page of the system, which is also the alignment of the memory that
+# the driver makes a buffer of.
 const PAGE_SIZE = 4096
 # The bytes of a cache line, the least that a sync writes back or drops.
 const LINE_SIZE = 64
@@ -364,8 +358,9 @@ Base.copyto!(dst::AbstractArray, src::NPUArray) = copyto!(dst, Array(src))
 
 function Base.copyto!(dst::NPUArray, src::Array)
     flush!()
-    host_write!(dst)
-    length(src) == length(dst) || check_defined(dst)
+    whole = length(src) == length(dst)
+    host_sync!(dst; read = !whole, write = true)
+    whole || check_defined(dst)
     copyto!(dst.data, src)
     undefine!(dst, nothing)
     host_wrote!(dst)
@@ -391,13 +386,8 @@ the array itself, so that code written for either runs on both.
 """
 function on_host(f, a::NPUArray; read::Bool = true, write::Bool = true)
     flush!()
-    if read
-        host_sync!(a; write)
-        check_defined(a)
-    else
-        wait_host!(shared_buffer(a), write)
-        write && check_memory(a)
-    end
+    host_sync!(a; read, write)
+    read && check_defined(a)
     # `data` is of the buffer's memory, which `a` frees.
     return GC.@preserve a begin
         result = try
@@ -415,7 +405,7 @@ on_host(f, a::Array; read::Bool = true, write::Bool = true) = f(a)
 
 function Base.fill!(a::NPUArray{T}, v) where {T}
     flush!()
-    host_write!(a)
+    host_sync!(a; read = false, write = true)
     fill!(a.data, convert(T, v))
     undefine!(a, nothing)
     host_wrote!(a)
@@ -462,7 +452,7 @@ Program(device::AIEDevice, rt::Runtime, args::AbstractVector{<:NPUArray}; name::
     Program(device, rt, Type[kernelconvert(a) for a in args]; name)
 
 """
-    rotate!(a::NPUArray) -> a
+    rotate!(a::NPUArray; keep = true) -> a
 
 Make `a`, an array of a plan's own that it writes on every launch (a padded
 stand-in, the packed weights, a header), a buffer that no unfinished work uses:
@@ -470,24 +460,27 @@ if one does, `a` swaps buffers with its spare, which is made the first time as a
 copy of `a`. Back-to-back launches of a plan then use the two in turn, and the
 host writes one while a run reads the other. The spare holds what `a` held the
 last time it was the array's buffer, which is what a plan needs: what it does
-not write on every launch, padding, stays the same. That a launch that was to
+not write on every launch, padding, stays the same. With `keep = false`, for an
+array that every launch stores all of, a new spare holds nothing yet, and no run is
+waited for to copy what it stored. That a launch that was to
 store into the buffer failed does not matter to the next one, and a buffer that a
 lost run may still write is not used again.
 """
-function rotate!(a::NPUArray{T, N}) where {T, N}
-    st = shared_buffer(a)
-    if !busy(st) && !st.lost
-        undefine!(st, nothing)
+function rotate!(a::NPUArray{T, N}; keep::Bool = true) where {T, N}
+    if !busy(a.shared) && !a.shared.lost
+        undefine!(a, nothing)
         return a
     end
     spare = a.spare
-    if spare === nothing || shared_buffer(spare).lost
+    if spare === nothing || spare.shared.lost
         spare = a.shared.bo === nothing ? NPUArray{T, N}(nothing, similar(a.data)) : _npu_empty(T, size(a.data))
-        host_sync!(a)
-        copyto!(spare.data, a.data)
-        host_wrote!(spare)
+        if keep
+            host_sync!(a)
+            copyto!(spare.data, a.data)
+            host_wrote!(spare)
+        end
     else
-        wait_host!(shared_buffer(spare), true)
+        wait_host!(spare.shared, true)
     end
     a.shared, spare.shared = spare.shared, a.shared
     a.data, spare.data = spare.data, a.data
