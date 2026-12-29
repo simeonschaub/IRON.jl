@@ -318,7 +318,17 @@ end
 # design of five kernels.
 const SMALL_CODE_FLAGS = ["--Xopt=-force-attribute=minsize", "--Xopt=-force-attribute=optsize"]
 
-compiled_design(design::TileDesign; unroll::Bool = true, flags = String[]) = compile(canonical_program(design); checkpoint = true, unroll, flags)
+# The build of `design`, whose cores get one bank of memory as their stack, or all that their buffers leave
+# if the code needs more.
+function compiled_design(design::TileDesign; unroll::Bool = true, flags = String[])
+    build(stack) = compile(canonical_program(design; stack); checkpoint = true, unroll, flags)
+    try
+        return build(bank_stack(design))
+    catch e
+        (e isa StackShortfall && design.stack > bank_stack(design)) || rethrow()
+    end
+    return build(design.stack)
+end
 
 # What a launch is made of that does not change from one run to the next.
 struct TileLaunch

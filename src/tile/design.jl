@@ -17,11 +17,16 @@
 # points, and the runtime sequence of a launch is what differs. The sequence is
 # derived from the indices of the kernel's loads and stores (`analysis.jl`).
 
-# The least stack a core of a tile design is given; it gets what its buffers
-# leave of its memory, but for `TILE_CORE_DATA` bytes, which are left for the
+# The least stack a core of a tile design is given; it can have what its buffers
+# leave of its memory (see `bank_stack`), but for `TILE_CORE_DATA` bytes, which are left for the
 # constants that the compiled code of a kernel keeps in memory.
 const TILE_STACK = 2048
 const TILE_CORE_DATA = 256
+
+# The stack that the cores of `design` are built with first: one of the four banks of a core's memory. Two
+# loads, or a load and a store, take one cycle only from different banks, and `aiecc` deals the buffers of a core
+# to the banks that its stack leaves: with a larger stack, more of them share a bank.
+bank_stack(design) = min(design.stack, CORE_MEMORY ÷ 4)
 
 """
     TileDesign
@@ -495,8 +500,8 @@ end
 own_shape(design::TileDesign) =
     Tuple{Int, Int}(first(a for p in design.plans for a in p.kernel.accesses if access_slot(a) == OWN_STREAM).shape)
 
-# The workers and links of a tile design, in a new runtime.
-function tile_runtime(design::TileDesign)
+# The workers and links of a tile design, whose cores have `stack` bytes of stack, in a new runtime.
+function tile_runtime(design::TileDesign, stack::Int = bank_stack(design))
     f = tile_fifos(design)
     rt = Runtime()
     keys = Tuple(p.key for p in design.plans)
@@ -510,7 +515,7 @@ function tile_runtime(design::TileDesign)
         worker = Worker(
             tile_core, endpoints, Val(keys);
             manual = true, tile = (c - 1, r + 1),
-            scratch = (Tile{Int32, Tuple{design.words}}, design.pool...), stack_size = design.stack,
+            scratch = (Tile{Int32, Tuple{design.words}}, design.pool...), stack_size = stack,
         )
         start!(rt, worker)
     end
@@ -526,14 +531,14 @@ function tile_runtime(design::TileDesign)
 end
 
 """
-    canonical_program(design) -> Program
+    canonical_program(design; stack = bank_stack(design)) -> Program
 
 The program a tile design is compiled from: its runtime sequence has one
 transfer on every FIFO of the host's and is never run. The sequence of a launch
 is given to [`instructions`](@ref).
 """
-function canonical_program(design::TileDesign)
-    rt, f = tile_runtime(design)
+function canonical_program(design::TileDesign; stack::Int = bank_stack(design))
+    rt, f = tile_runtime(design, stack)
     if design.rows
         foreach(r -> fill!(rt, producer(f.own_in[r]), 1; wait = true), 1:CORE_ROWS)
     end
