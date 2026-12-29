@@ -483,7 +483,7 @@ end
     @test count("llvm.load", ir) == 2 && count("llvm.store", ir) == 1
     @test !occursin("vector.load", ir) && !occursin("vector.store", ir)
     # Two addresses that are a constant apart have a pointer each.
-    ir = core_code(copies_two!, T)
+    ir = core_code(copies_two!, Tile{Int32, Tuple{128, 4}})
     @test count("llvm.load", ir) == count("llvm.store", ir) == 2 && count(r"iter_args\(.*\) -> \(!llvm.ptr(, !llvm.ptr){3}\)", ir) == 1
     # More addresses than pointers share one for each tile, if a load or a store reaches all of them.
     ir = core_code(copies_four_columns!, Tile{Int32, Tuple{32, 4}})

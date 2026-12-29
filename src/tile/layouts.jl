@@ -427,6 +427,14 @@ const LANE_FUNCTIONS = (
     vbroadcast, vcast, vsrs, vselect, vfma, vadd, vsub, vmul, vmax, vmin, vand, vor, vxor, vshl, vshr, vlt, veq, vle, vne, vneg,
 )
 
+# Whether lane `i` of the result of `op` comes from the lanes `i` of its operands. The bits of a vector read as
+# another type do if the lanes are as many.
+function by_lanes(ir::RegionIR.IR, op::RegionIR.Op)
+    called(ir, op) === vreinterpret || return called(ir, op) in LANE_FUNCTIONS
+    x = last(RegionIR.operands(ir, op, :args))
+    return x isa RegionIR.Value && lanes(RegionIR.type(ir, x)) == lanes(RegionIR.type(ir, RegionIR.result(ir, op)))
+end
+
 """
     straight_accesses(ir, ops, whole) -> Set{RegionIR.Op}
 
@@ -451,8 +459,8 @@ end
 function is_straight(ir::RegionIR.IR, nest::LaneLoop, accesses, whole)
     all(op -> called(ir, op) !== Base.getindex && whole(first(accessed(ir, op))), accesses) || return false
     tiles = [RegionIR.type(ir, first(accessed(ir, op))) for op in accesses]
+    allequal(size, tiles) && length(size(first(tiles))) == 2 || return false
     M, N = size(first(tiles))
-    all(T -> size(T) == (M, N), tiles) || return false
     counters = RegionIR.Value[only(RegionIR.arguments(ir, only(RegionIR.regions(ir, loop)))) for loop in nest.loops]
     vector(op) = RegionIR.type(ir, called(ir, op) === vload ? RegionIR.result(ir, op) : first(RegionIR.operands(ir, op, :args)))
     L = lanes(vector(first(accesses)))
@@ -477,7 +485,7 @@ function is_straight(ir::RegionIR.IR, nest::LaneLoop, accesses, whole)
         body = only(RegionIR.regions(ir, loop))
         all(RegionIR.ops(ir, body)) do op
             (op == RegionIR.terminator(ir, body) || op in nest.loops || op in accesses) && return true
-            return called(ir, op) in LANE_FUNCTIONS && all(x -> !(x in counters) && of_iteration(x), RegionIR.operands(ir, op, :args))
+            return by_lanes(ir, op) && all(x -> !(x in counters) && of_iteration(x), RegionIR.operands(ir, op, :args))
         end
     end
 end

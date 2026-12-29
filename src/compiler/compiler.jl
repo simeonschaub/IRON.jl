@@ -834,7 +834,7 @@ function emit_op!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
     emit_tile_conversions!(kc, block, op)
     if k == k"scf.for"
         # The loop of a broadcast of a tile kernel computes several vectors in an iteration.
-        emit_unrolled!(kc, block, op) || emit_for!(kc, block, op)
+        emit_in_one_loop!(kc, block, op) || emit_unrolled!(kc, block, op) || emit_for!(kc, block, op)
     elseif k == k"scf.while"
         emit_while!(kc, block, op)
     elseif k == k"core.if"

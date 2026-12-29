@@ -729,3 +729,40 @@ function store_into_parts!(ir::RegionIR.IR, region::RegionIR.Region; joined::Boo
     end
     return changed
 end
+
+"""
+    emit_in_one_loop!(kc, block, op) -> Bool
+
+Emit the loop `op` over the columns of whole tiles, with one over the vectors of a column in it, as one loop
+over all vectors of the tiles, if it is such a loop of a broadcast that computes lane by lane (see `is_straight`),
+and return whether it was emitted. A core starts a loop anew for every column otherwise, which for two tiles of
+64 x 16 `BFloat16` takes most of the time of their sum. The kernel IR keeps the two loops, which all that reads it knows.
+"""
+function emit_in_one_loop!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
+    em, ir = emitted_plan(kc), kc.ir
+    nest = em === nothing ? nothing : lane_loop(ir, op)
+    (nest !== nothing && length(nest.loops) == 2) || return false
+    accesses = [nest.loads; nest.stores]
+    # Tiles in strips that are not read straight through have no column after the other.
+    any(o -> o in em.plan.strips && !(o in em.plan.straight), accesses) && return false
+    is_straight(ir, nest, accesses, Returns(true)) || return false
+    columns, rows = (RegionIR.region(ir, loop, :body) for loop in nest.loops)
+    tile, (row, _) = accessed(ir, first(accesses))
+    row == only(RegionIR.arguments(ir, rows)) || return false
+    # The vectors of all columns are rows of the first one.
+    k = copy(kc)
+    k.values[only(RegionIR.arguments(ir, columns))] = read_operand!(kc, block, literal(1))
+    for o in RegionIR.ops(ir, columns)
+        o == RegionIR.terminator(ir, columns) || o in nest.loops || emit_op!(k, block, o)
+    end
+    body, inner = build_body!(k, rows)
+    emit_yield!(inner, body, rows, RegionIR.results(ir, last(nest.loops)))
+    bound(n) = read_operand!(kc, block, literal(n))
+    push!(
+        block, scf.for_(
+            bound(1), bound(length(RegionIR.type(ir, tile)) + 1), bound(last(nest.bounds)[3]), IR.Value[];
+            region = region(body), results = IR.Type[], location = loc(kc.ctx),
+        )
+    )
+    return true
+end

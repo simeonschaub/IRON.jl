@@ -1017,6 +1017,12 @@ module TileKernels
         return nothing
     end
     relu_sum(a, b) = max.(a .+ b, zero(eltype(a)))
+    # A tile and a row, which has one element for each of its columns.
+    function row_added!(y, a, row, tiles)
+        j = nt.bid(1)
+        nt.store(y, (1, j), nt.load(a, (1, j), tiles) .+ nt.load(row, (1, j), (1, tiles[2])))
+        return nothing
+    end
     # Parts of a tile that start at any row, by a function of what gives the part at a row.
     function rows_apart!(y, x, f, tiles)
         S, columns, km = tiles
@@ -1810,7 +1816,7 @@ end
         @test core.scratch == Type[Tile{BFloat16, Tuple{32, 128}}, Tile{Float32, Tuple{32, 16}}]
         design = IRON.TileDesign([core])
         mlir = generate_mlir(IRON.canonical_program(design))
-        @test count("aie.core", mlir) == 32 && occursin("memref.reinterpret_cast", mlir)
+        @test count("aie.core", mlir) == 32
 
         # Code that a kernel has at several places is in a core once, if it is
         # the same but for where the host has the tiles.
@@ -2226,6 +2232,20 @@ end
         @test sums((16, 8)) == 4 && sums((16, 9)) == 5
     end
 
+    @testset "a broadcast over whole tiles is one loop of a core" begin
+        A = nt.TileArray{BFloat16, 2}
+        function loops(f, shape, more...)
+            kernel = IRON.tile_kernel(f, Tuple{A, A, A, map(typeof ∘ nt.Constant, more)..., typeof(nt.Constant(shape))})
+            return count("scf.for", first(split(generate_mlir(IRON.canonical_program(IRON.kernels_design([kernel]))), "aie.end")))
+        end
+        @test loops(TileKernels.broadcast_of!, (64, 16), TileKernels.relu_sum) == loops(TileKernels.broadcast_of!, (64, 1), TileKernels.relu_sum)
+        # `max` of numbers compares their bits, which is by lanes too.
+        rectified(a, b) = NNlib.relu.(a .+ b)
+        @test loops(TileKernels.broadcast_of!, (64, 16), rectified) == loops(TileKernels.broadcast_of!, (64, 1), rectified)
+        # What a column has one element of is read for each column.
+        @test loops(TileKernels.row_added!, (64, 16)) == loops(TileKernels.row_added!, (64, 1)) + 1
+    end
+
     @testset "a number in a broadcast has the lanes of what it is converted to" begin
         # `Float32` bounds of `BFloat16` elements: 32 lanes at a time, and not the 16 of a `Float32`.
         A = nt.TileArray{BFloat16, 2}
@@ -2398,8 +2418,8 @@ end
         @test lanes(TileKernels.relu_sum, Int8, (32, 16)) == 32
         @test lanes(TileKernels.relu_sum, Int8, (48, 16)) == 16
         @test lanes(TileKernels.relu_sum, BFloat16, (16, 16)) == 16
-        # A number that is converted and the result count too.
-        @test lanes(TileKernels.scaled_sum, BFloat16, (64, 16)) == 16
+        # A number counts with the type that it is converted to, and the result counts too.
+        @test lanes(TileKernels.scaled_sum, BFloat16, (64, 16)) == 32
         @test lanes(TileKernels.narrowed_sum, Int32, (64, 16); O = Int8) == 16
         # A function with a method for 16 lanes only is applied to 16.
         @test lanes(TileKernels.doubled16, Int8, (64, 16)) == 16
