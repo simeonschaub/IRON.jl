@@ -430,6 +430,42 @@ end
     end
 end
 
+# The vectors of a tile up to an element that the input says.
+function vectors_up_to!(a::Buf, b::Buf)
+    for i in 1:16:Int(a[1])
+        vstore!(vload(Vec{16, Int32}, a, i), b, i)
+    end
+    return nothing
+end
+
+# Ranges with a step of four, also next to both limits of an integer.
+function stepped_by_four!(a::Buf, b::Buf)
+    x, y = Int(a[1]), Int(a[2])
+    store!(b, 1, walk(x, 4, y))
+    store!(b, 2, walk(typemin(Int) + x, 4, typemin(Int) + y + 8))
+    store!(b, 3, walk(typemax(Int) - y - 8, 4, typemax(Int) - x))
+    return nothing
+end
+
+@testset "a stepped range up to a computed element counts its iterations" begin
+    # `count_iterations!` calls this function, which RegionIR doesn't export. If it is gone,
+    # look at the end of `RegionIR.exclusive_loops!` for what replaces it.
+    @test hasmethod(IRON.RegionIR.complete_with_carries!, Tuple{IRON.RegionIR.IR, IRON.RegionIR.Op})
+
+    text = lower(vectors_up_to!, Tuple{Buf, Buf})
+    # One loop, in which a subscript is a multiple of 16 for every value of its counter.
+    @test count("scf.for", text) == 1
+    counter = match(r"scf\.for (%\w+) = %c0", text)[1]
+    @test occursin(Regex("arith\\.muli $counter, %c16"), text)
+
+    for (x, y) in ((0, 0), (1, 0), (0, 3), (0, 4), (1, 6), (0, 1000), (5, -8))
+        b = zeros(Int32, 1024)
+        run_kernel(stepped_by_four!, Tuple{Buf, Buf}, Int32[x; y; 3:1024], b)
+        walks = (walk(x, 4, y), walk(typemin(Int) + x, 4, typemin(Int) + y + 8), walk(typemax(Int) - y - 8, 4, typemax(Int) - x))
+        @test b[1:6] == [w[i] % Int32 for w in walks for i in 1:2]
+    end
+end
+
 @testset "values that some paths leave unassigned" begin
     a = collect(Int32, 1:1024)
     b = zeros(Int32, 1024)
