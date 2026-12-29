@@ -909,6 +909,18 @@ module TileKernels
         nt.store(z, (1, j), reshape(nt.copied_by_elements(part), 1, :))
         return nothing
     end
+    # The blocks of rows of a tile in the other order, each inserted at a computed place.
+    function turned_blocks!(y, x, tiles)
+        U, B, N = tiles
+        j = nt.bid(1)
+        t = nt.load(x, (1, j), (U * B, N))
+        out = zeros(eltype(t), U * B, N)
+        for block in 1:B
+            out = nt.insert(out, (block, 1), nt.extract(t, (U * (B - block) + 1, 1), (U, N); step = (1, 1)))
+        end
+        nt.store(y, (1, j), out)
+        return nothing
+    end
     function columns_of_two_points!(y, x)
         n = nt.bid(1)
         t = nt.load(x, (1, 1, 1, n), (16, 4, 6, 1))
@@ -2234,10 +2246,11 @@ end
     end
 
     @testset "rows of a tile that are inserted" begin
-        # Rows that are whole vectors of both tiles are copied as vectors, others an element at a time.
-        part(T, rows, offset) = IRON.part_of_vectors(nt.Tile{T, Tuple{2rows, 16}}, nt.Tile{T, Tuple{rows, 16}}, offset)
-        @test part(Float32, 32, 0) && part(Float32, 32, 32) && part(Int8, 64, 64)
-        @test !part(Float32, 24, 24) && !part(Int8, 32, 32) && !part(Float32, 32, nothing)
+        # Rows are copied in the longest vectors that both tiles are multiples of, from 16 bytes on, others an element at a time.
+        lanes(T, rows, blocks) = IRON.part_lanes(nt.Tile{T, Tuple{rows * blocks, 16}}, nt.Tile{T, Tuple{rows, 16}})
+        @test lanes(Float32, 32, 2) == 16 && lanes(Int8, 64, 2) == 64 && lanes(BFloat16, 48, 3) == 16
+        @test lanes(Float32, 24, 2) == 8 && lanes(BFloat16, 24, 6) == 8 && lanes(Int8, 48, 2) == 16 && lanes(Float32, 4, 8) == 4
+        @test lanes(BFloat16, 12, 8) == 1 && lanes(Int8, 8, 8) == 1
         @test IRON.tile_kernel(TileKernels.inserted_rows!, Tuple{nt.TileArray{Float32, 2}, nt.TileArray{Float32, 2}, typeof(nt.Constant((24, 16)))}) isa IRON.TileKernel
     end
 
@@ -3408,6 +3421,15 @@ if npu_present()
             y, w, x = NPUArray{Int32}(undef, 32, 16G), NPUArray(W), NPUArray(X)
             quiet(() -> @npu grid = (G,) TileKernels.started_before!(y, w, x, Int32, nt.Constant((32, 16, 32))))
             @test Array(y) == Int32.(W) * Int32.(X)
+        end
+
+        @testset "blocks of rows that are inserted" begin
+            for (T, U, B, N) in ((BFloat16, 24, 4, 8), (BFloat16, 24, 4, 3), (BFloat16, 8, 4, 8), (BFloat16, 12, 8, 4), (BFloat16, 48, 2, 4), (Float32, 8, 4, 4), (Float32, 4, 8, 4), (Int16, 24, 4, 4), (Int8, 48, 4, 4), (Int8, 16, 4, 4))
+                X = T.(rand(rng, -100:100, U * B, 4N))
+                y, x = NPUArray{T}(undef, size(X)), NPUArray(X)
+                quiet(() -> @npu grid = (4,) TileKernels.turned_blocks!(y, x, nt.Constant((U, B, N))))
+                @test Array(y) == reshape(reverse(reshape(X, U, B, :); dims = 2), U * B, :)
+            end
         end
 
         @testset "functions of rounded products" begin

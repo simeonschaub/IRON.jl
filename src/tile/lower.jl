@@ -1450,12 +1450,13 @@ function core_pool(plans)
     return pool
 end
 
-# Whether the part `V` of the matrix `T` at the element `offset`, a number or
-# what a core computes, has all its columns at multiples of a vector.
-function part_of_vectors(@nospecialize(T), @nospecialize(V), offset)
-    (length(size(T)) == 2 && length(size(V)) == 2 && offset isa Int) || return false
-    L = NPUTile.copy_lanes(eltype(T))
-    return first(size(T)) % L == 0 && first(size(V)) % L == 0 && offset % L == 0
+# The lanes of the vectors that the matrix `V` is copied with to a part of the matrix `T`: all columns of
+# the part start at a multiple of that, as the part starts at a multiple of its own rows in a column.
+# The core loads and stores 16 bytes and more at a time; with fewer it copies single elements.
+function part_lanes(@nospecialize(T), @nospecialize(V))
+    rows = gcd(first(size(T)), first(size(V)))
+    L = min(rows & -rows, NPUTile.copy_lanes(eltype(T)))
+    return L * sizeof(eltype(T)) >= 16 ? L : 1
 end
 
 # Emit `f(arguments...)` into `block`, where an argument is a constant, or a
@@ -1627,7 +1628,7 @@ function emit_tile_op!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
                 as(M, D, x) = M === D ? x : emit_view!(kc, block, M, x, 0)
                 emit_helper!(
                     kc, block, copy_part!, TM => as(TM, T, into), VM => as(VM, V, lookup!(kc, block, value)),
-                    offset isa Int ? offset : Int => offset, Val(part_of_vectors(TM, VM, offset)),
+                    offset isa Int ? offset : Int => offset, Val(part_lanes(TM, VM)),
                 )
             end
         end

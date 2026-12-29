@@ -502,13 +502,11 @@ end
 end
 
 # Copy the matrix `value` into the part of `dest` that starts at element
-# `offset` (0-based) of it: an `nt.insert` of a part that is not contiguous.
-# `Val(true)` says that every column of the part starts at a multiple of a
-# vector, as `part_of_vectors` finds, and is copied in vectors. The choice is
+# `offset` (0-based) of it: an `nt.insert` of a part that is not contiguous,
+# with vectors of `L` elements, or an element at a time (see `part_lanes`). The choice is
 # made when the kernel is compiled: a core has no branch around a loop here.
-@inline function copy_part!(dest::Tile{T, Tuple{M, N}}, value::Tile{T, Tuple{U, V}}, offset::Int, ::Val{true}) where {T, M, N, U, V}
+@inline function copy_part!(dest::Tile{T, Tuple{M, N}}, value::Tile{T, Tuple{U, V}}, offset::Int, ::Val{L}) where {T, M, N, U, V, L}
     flat, from = tile_view(Tile{T, Tuple{M * N}}, dest, 0), tile_view(Tile{T, Tuple{U * V}}, value, 0)
-    L = copy_lanes(T)
     if V % 4 == 0
         # Four columns in each iteration, as `copy_whole!` has four vectors.
         for j in 1:4:V, i in 1:L:U
@@ -527,7 +525,7 @@ end
     end
     return dest
 end
-@inline function copy_part!(dest::Tile{T, Tuple{M, N}}, value::Tile{T, Tuple{U, V}}, offset::Int, ::Val{false}) where {T, M, N, U, V}
+@inline function copy_part!(dest::Tile{T, Tuple{M, N}}, value::Tile{T, Tuple{U, V}}, offset::Int, ::Val{1}) where {T, M, N, U, V}
     flat, from = tile_view(Tile{T, Tuple{M * N}}, dest, 0), tile_view(Tile{T, Tuple{U * V}}, value, 0)
     for j in 1:V, i in 1:U
         flat[offset + (j - 1) * M + i] = from[(j - 1) * U + i]
