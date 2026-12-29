@@ -842,9 +842,8 @@ function emit_runtime_sequence!(ctx::IR.Context, p::Program)
     end
 
     for (name, program) in programs
-        descriptors = program.received + program.sent
-        descriptors <= MEMORY_CHANNEL_DESCRIPTORS || error(
-            "IRON: the transfers of \"$name\" take $descriptors buffer descriptors, \
+        program.descriptors <= MEMORY_CHANNEL_DESCRIPTORS || error(
+            "IRON: the transfers of \"$name\" take $(program.descriptors) buffer descriptors, \
             and the memory tile has $MEMORY_CHANNEL_DESCRIPTORS for both ways of a link"
         )
     end

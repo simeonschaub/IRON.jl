@@ -105,8 +105,6 @@ function kept_design(l::Link, workers::Vector{Int})
         "%$(name)_kept = aie.buffer({1}) {sym_name = \"$(name)_kept\"} : $(kept_buffer_type(l))",
         "%$(name)_space = aie.lock({1}) {init = 2 : i32, sym_name = \"$(name)_space\"}",
         "%$(name)_full = aie.lock({1}) {init = 0 : i32, sym_name = \"$(name)_full\"}",
-        # Always 0. To acquire 0 of a lock waits until it is 0.
-        "%$(name)_zero = aie.lock({1}) {init = 0 : i32, sym_name = \"$(name)_zero\"}",
         "aie.route_endpoint @$(name)_recv({1}) DMA",
         "aie.route_endpoint @$(name)_send({1}) DMA",
         "aie.route_endpoint @$name({2}) DMA {fifoName = \"$name\"}",
@@ -142,11 +140,10 @@ mutable struct KeptProgram
     chained::Int
     # The tasks that send and that no result has been waited for since.
     queued::Int
-    # The buffer descriptors of its tasks that receive and of those that send.
-    received::Int
-    sent::Int
+    # The buffer descriptors of its tasks.
+    descriptors::Int
 end
-KeptProgram(l::Link) = KeptProgram(l, Dict{Any, String}(), 0, 0, 0, 0, 0, 0)
+KeptProgram(l::Link) = KeptProgram(l, Dict{Any, String}(), 0, 0, 0, 0, 0)
 
 # The buffer descriptors that a channel of a memory tile can have, with every other channel of
 # both directions: `aiecc` gives both ways of a link the same ones. Those of the rings that the
@@ -216,44 +213,46 @@ end
 # `(elements, repeat)`.
 function kept_transfer!(p::KeptProgram, elements::Int, repeat::Int, next = Tuple{Int, Int}[])
     l = p.link
-    half, chunk, object = kept_half(l), kept_room(l, 1), length(tiletype(only(l.outputs)))
+    half, room = kept_half(l), kept_room(l, 1)
     out = String[]
     if kept_again(l, elements, repeat)
         host = kept_pieces(repeat)
-        halves = elements <= chunk ? 1 : 2
+        halves = elements <= room ? 1 : 2
         for piece in 1:host
             # A piece in both halves waits for all before it, and starts at the first.
             slot = halves == 2 ? 0 : p.half
             times = kept_times(repeat, piece)
             count_full!(p, times)
-            start_receive!(out, p, slot * half, elements, times, halves)
+            pieces = [(slot * half, elements, halves)]
+            start_task!(out, p, :recv, pieces, 1, times)
             p.half = halves == 2 ? 0 : 1 - slot
             if p.chained > 0
                 p.chained -= 1
                 continue
             end
-            times > 1 && start_send!(out, p, :again, [(slot * half, elements, halves)], times - 1)
-            pieces = [(slot * half, elements, halves)]
+            times > 1 && start_task!(out, p, :again, pieces, times - 1)
             if piece == host
+                pieces = copy(pieces)
                 for (i, (n, times)) in enumerate(Iterators.take(next, KEPT_CHAIN))
                     kept_once(l, n, times) || break
                     push!(pieces, ((isodd(i) ? p.half : 1 - p.half) * half, n, 1))
                 end
                 p.chained = length(pieces) - 1
             end
-            start_send!(out, p, :last, pieces, 1)
+            start_task!(out, p, :last, pieces, 1)
         end
         return out
     end
     # Both halves in turns, as often as that is, and what is left.
     total = elements * repeat
-    total % object == 0 || error("IRON: a transfer on \"$(only(l.inputs).name)\" is not a whole number of its objects")
     chunk = ring_chunk(l, total)
     rounds, left = divrem(total, 2 * chunk)
+    both = [(p.half * half, chunk, 1), ((1 - p.half) * half, chunk, 1)]
     while rounds > 0
         n = min(rounds, TASK_RUNS)
         count_full!(p, 1)
-        foreach(way -> start_ring!(out, p, way, chunk, n), (:recv, :last))
+        start_task!(out, p, :recv, both, n, 1)
+        start_task!(out, p, :last, both, n)
         rounds -= n
     end
     while left > 0
@@ -264,113 +263,65 @@ function kept_transfer!(p::KeptProgram, elements::Int, repeat::Int, next = Tuple
     return out
 end
 
-# Start the task of `key`, whose text is `make(name)`. `sends` says that it sends to the cores.
-function start!(out::Vector{String}, p::KeptProgram, key, make, sends::Bool)
+# Start a task that receives (`way` is `:recv`) or sends `pieces`, each `(offset, elements,
+# halves)` of the buffer, one after another, `runs` times. Received pieces wait for the halves
+# that they take, and are to be sent `times` times. The last time that they are sent (`:last`,
+# not `:again`) frees the halves.
+function start_task!(out::Vector{String}, p::KeptProgram, way::Symbol, pieces::Vector{NTuple{3, Int}}, runs::Int, times::Int = 0)
     name = only(p.link.inputs).name
-    if sends && (p.queued += 1) > CHANNEL_QUEUE + 1
+    if way !== :recv && (p.queued += 1) > CHANNEL_QUEUE + 1
         error(
             "IRON: the sequence starts more than $(CHANNEL_QUEUE + 1) transfers of the memory tile of \"$name\" to the cores, \
             which its channel takes at once, without waiting for a result: wait for a `drain!` between them, \
             and make several of a `fill!` that is too much by itself"
         )
     end
-    task = get!(p.tasks, key) do
+    task = get!(p.tasks, (way, pieces, runs, times)) do
         task = "%$(name)_task$(length(p.tasks))"
-        append!(out, make(task))
+        append!(out, kept_task(p, task, way, pieces, runs, times))
         return task
     end
     return push!(out, "aiex.dma_start_task($task)")
 end
 
+# The text of `task` of `start_task!`: a chain of buffer descriptors, one for each piece, each
+# with the lock that it acquires and the one that it releases.
+function kept_task(p::KeptProgram, task::String, way::Symbol, pieces::Vector{NTuple{3, Int}}, runs::Int, times::Int)
+    name, T = only(p.link.inputs).name, kept_buffer_type(p.link)
+    p.descriptors += length(pieces)
+    out = ["$task = aiex.dma_configure_task_for @$(name)_$(way === :recv ? "recv" : "send") {"]
+    for (i, (offset, elements, halves)) in enumerate(pieces)
+        (from, taken), (to, given) = way === :recv ? (("space", halves), ("full", times)) :
+            (("full", 1), way === :last ? ("space", halves) : ("full", 0))
+        dims = kept_dims(p.link, way, elements)
+        order = isempty(dims) ? "" : " sizes = [$(join(map(first, dims), ", "))] strides = [$(join(map(last, dims), ", "))]"
+        i > 1 && push!(out, "^bb$(i - 1):")
+        push!(
+            out,
+            "%a$i = arith.constant $taken : i32", "aie.use_lock(%$(name)_$from, AcquireGreaterEqual, %a$i)",
+            "aie.dma_bd(%$(name)_kept : $T offset = $offset len = $elements$order)",
+            "%r$i = arith.constant $given : i32", "aie.use_lock(%$(name)_$to, Release, %r$i)",
+            i < length(pieces) ? "aie.next_bd ^bb$i" : "aie.end",
+        )
+    end
+    return push!(out, runs > 1 ? "} {repeat_count = $(runs - 1) : i32}" : "}")
+end
+
+# The `(size, stride)` dimensions of the descriptor that receives or sends `elements`, the
+# outermost first. A matrix that is sent in strips arrives in columns of its rows, and is
+# kept in strips through all of its columns, of which an object is a part of each: a DMA that
+# a sequence programs has three dimensions, too few for the whole of the order at one end.
+# The outermost has no counter, so only the others are limited (`KEPT_COUNT`).
+function kept_dims(l::Link, way::Symbol, elements::Int)
+    order = kept_order(l)
+    order === nothing && return Tuple{Int, Int}[]
+    strip, rows, columns = order
+    all_columns = elements ÷ rows
+    down = (rows ÷ strip, strip * all_columns)
+    way === :recv && return [(all_columns, strip), down, (strip, 1)]
+    return [(all_columns ÷ columns, strip * columns), down, (strip * columns, 1)]
+end
+
 # Note that the sequence has waited for a result: the cores have taken all that was sent for it.
 # A task that sends the next pieces too goes on (see `chained`).
 note_result!(p::KeptProgram) = (p.queued = min(p.chained, 1); nothing)
-
-# Start receiving `elements` at `offset` of the buffer, in `halves` halves of it, to be sent
-# `times` times.
-function start_receive!(out, p::KeptProgram, offset::Int, elements::Int, times::Int, halves::Int)
-    return start!(
-        out, p, (:recv, offset, elements, times, halves), function (task)
-            bds = kept_descriptors(p.link, :recv, offset, elements)
-            return kept_task(
-                task, "$(only(p.link.inputs).name)_recv", 1, [
-                    (bd, i == 1 ? ("space", halves) : i == length(bds) ? ("zero", 0) : nothing, i == length(bds) ? ("full", times) : i == 1 ? ("zero", 0) : nothing)
-                        for (i, bd) in enumerate(bds)
-                ], p
-            )
-        end, false
-    )
-end
-
-# Start sending `pieces`, each `(offset, elements, halves)`, `times` times: the last time (`:last`,
-# not `:again`) frees the halves of the buffer that they take.
-function start_send!(out, p::KeptProgram, way::Symbol, pieces::Vector{NTuple{3, Int}}, times::Int)
-    return start!(
-        out, p, (way, pieces, times), function (task)
-            bds = map(pieces) do (offset, elements, halves)
-                (only(kept_descriptors(p.link, :send, offset, elements)), ("full", 1), way === :last ? ("space", halves) : ("zero", 0))
-            end
-            return kept_task(task, "$(only(p.link.inputs).name)_send", times, bds, p)
-        end, true
-    )
-end
-
-# Start `rounds` rounds of `chunk` elements through each half.
-function start_ring!(out, p::KeptProgram, way::Symbol, chunk::Int, rounds::Int)
-    name, half = only(p.link.inputs).name, kept_half(p.link)
-    return start!(
-        out, p, (:ring, way, p.half, chunk, rounds), function (task)
-            bds = map((p.half, 1 - p.half)) do slot
-                descriptors = kept_descriptors(p.link, way, slot * half, chunk)
-                map(enumerate(descriptors)) do (i, bd)
-                    first_one, last_one = i == 1, i == length(descriptors)
-                    way === :recv || return (bd, ("full", 1), ("space", 1))
-                    (bd, first_one ? ("space", 1) : last_one ? ("zero", 0) : nothing, last_one ? ("full", 1) : first_one ? ("zero", 0) : nothing)
-                end
-            end
-            return kept_task(task, "$(name)_$(way === :recv ? "recv" : "send")", rounds, reduce(vcat, bds), p)
-        end, way !== :recv
-    )
-end
-
-# The offset, length and `(size, stride)` dimensions of the descriptors that receive or send
-# `elements` at `offset`. A matrix that is sent in strips arrives in columns of its rows, and is
-# kept in strips through all of its columns, of which an object is a part of each: a DMA that
-# a sequence programs has three dimensions, too few for the whole of the order at one end.
-function kept_descriptors(l::Link, way::Symbol, offset::Int, elements::Int)
-    order = kept_order(l)
-    order === nothing && return [(offset, elements, Tuple{Int, Int}[])]
-    strip, rows, columns = order
-    all_columns = elements ÷ rows
-    if way === :recv
-        most = KEPT_COUNT - KEPT_COUNT % strip
-        return map(0:most:(all_columns - 1)) do from
-            n = min(most, all_columns - from)
-            (offset + strip * from, rows * n, [(n, strip), (rows ÷ strip, strip * all_columns), (strip, 1)])
-        end
-    end
-    return [(offset, elements, [(all_columns ÷ columns, strip * columns), (rows ÷ strip, strip * all_columns), (strip * columns, 1)])]
-end
-
-# The text of `task`, which runs a chain of descriptors on `endpoint` `times` times. Each has the
-# lock that it acquires and the one that it releases, with how much, or neither.
-function kept_task(task::String, endpoint::String, times::Int, bds, p::KeptProgram)
-    if endswith(endpoint, "_recv")
-        p.received += length(bds)
-    else
-        p.sent += length(bds)
-    end
-    name, T = only(p.link.inputs).name, kept_buffer_type(p.link)
-    out = ["$task = aiex.dma_configure_task_for @$endpoint {"]
-    for (i, ((offset, len, dims), acquire, release)) in enumerate(bds)
-        i > 1 && push!(out, "^bb$(i - 1):")
-        lock(kind, n, action) = push!(out, "%$(action[1])$i = arith.constant $n : i32", "aie.use_lock(%$(name)_$kind, $(action[2]), %$(action[1])$i)")
-        acquire === nothing || lock(acquire..., ("a", "AcquireGreaterEqual"))
-        order = isempty(dims) ? "" : " sizes = [$(join(map(first, dims), ", "))] strides = [$(join(map(last, dims), ", "))]"
-        push!(out, "aie.dma_bd(%$(name)_kept : $T offset = $offset len = $len$order)")
-        release === nothing || lock(release..., ("r", "Release"))
-        push!(out, i < length(bds) ? "aie.next_bd ^bb$i" : "aie.end")
-    end
-    push!(out, times > 1 ? "} {repeat_count = $(times - 1) : i32}" : "}")
-    return out
-end
