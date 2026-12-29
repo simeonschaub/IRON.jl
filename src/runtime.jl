@@ -535,7 +535,7 @@ end
 
 """
     compile(program; path = nothing, workdir = nothing, flags = String[], verbose = false,
-            cache = true, checkpoint = false, unroll = true) -> CompiledProgram
+            cache = true, checkpoint = false, unroll = false) -> CompiledProgram
 
 Generate `program`'s MLIR, compile it to an NPU xclbin + instruction stream with
 `aiecc`/Peano, and wrap the result. `path`, if given, is where the `.mlir` is
@@ -572,7 +572,7 @@ function compile(
         verbose::Bool = false,
         cache::Bool = true,
         checkpoint::Bool = false,
-        unroll::Bool = true,
+        unroll::Bool = false,
     )
     workdir === nothing && return in_workdir() do dir
         compile(p; path, workdir = dir, peano, flags, verbose, cache, checkpoint, unroll)

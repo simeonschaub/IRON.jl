@@ -1047,8 +1047,8 @@ module TileKernels
         end
         return nothing
     end
-    # 25 loops over 42 vectors each, which fit the program memory of a core only with one vector
-    # in an iteration: sums of the parts of `x` that start at the rows 1 to 25, each times a weight.
+    # 40 loops over 42 vectors each, which fit the program memory of a core only with one vector
+    # in an iteration: sums of the parts of `x` that start at the rows 1 to 40, each times a weight.
     @generated function shifted_sums(image, weights, ::Val{N}) where {N}
         body = Any[:(sums = zeros(Float32, 672, 1))]
         for k in 1:N
@@ -1058,7 +1058,7 @@ module TileKernels
     end
     function long_loops!(y, x, w)
         j = nt.bid(1)
-        nt.store(y, (1, j), shifted_sums(nt.load(x, (1, j), (736, 1)), nt.load(w, (1, 1), (64, 1)), Val(25)))
+        nt.store(y, (1, j), shifted_sums(nt.load(x, (1, j), (736, 1)), nt.load(w, (1, 1), (64, 1)), Val(40)))
         return nothing
     end
     # A tile filled with an element of another one.
@@ -2225,7 +2225,7 @@ end
         function sums(shape)
             A = nt.TileArray{Float32, 2}
             kernel = IRON.tile_kernel(TileKernels.broadcast_of!, Tuple{A, A, A, typeof(nt.Constant(relu)), typeof(nt.Constant(shape))})
-            mlir = generate_mlir(IRON.canonical_program(IRON.TileDesign([IRON.core_plan(kernel, IRON.design_streams([kernel]))])))
+            mlir = generate_mlir(IRON.canonical_program(IRON.TileDesign([IRON.core_plan(kernel, IRON.design_streams([kernel]))])); unroll = true)
             core = first(split(mlir, "aie.end"))
             return count("arith.addf", core)
         end
@@ -2348,12 +2348,11 @@ end
             design, build = built(copied, IRON.TileOptions(; columns, unroll))
             @test design.cols == columns && build == (columns, unroll, String[])
         end
-        # The code of a kernel is made without them where that is asked for.
+        # The code of a kernel is made with them where that is asked for.
         argtypes = Tuple{nt.TileArray{Float32, 2}, nt.TileArray{Float32, 2}, nt.TileArray{Float32, 2}, typeof(nt.Constant(TileKernels.relu_sum)), typeof(nt.Constant((16, 64)))}
         kernel = IRON.tile_kernel(TileKernels.broadcast_of!, argtypes)
         code(; options...) = IRON.generate_mlir(IRON.canonical_program(IRON.TileDesign([IRON.core_plan(kernel, IRON.design_streams([kernel]))])); options...)
-        plain = code(; unroll = false)
-        @test count(r"(vector|llvm)\.load", plain) < count(r"(vector|llvm)\.load", code())
+        @test count(r"(vector|llvm)\.load", code()) < count(r"(vector|llvm)\.load", code(; unroll = true))
     end
 
     @testset "the transfers of a few iterations of a loop are waited for together" begin
@@ -3460,11 +3459,12 @@ if npu_present()
         @testset "code that does not fit a core is built again without unrolled loops" begin
             X, W = rand(rng, -4:4, 736, 32), rand(rng, -4:4, 64, 1)
             y, x, w = NPUArray{Float32}(undef, 672, 32), NPUArray(BFloat16.(X)), NPUArray(BFloat16.(W))
-            quiet(() -> @npu grid = (32,) TileKernels.long_loops!(y, x, w))
-            @test Array(y) == sum(X[k:(k + 671), :] .* W[k] for k in 1:25)
-            # The design as it is does not fit, which is kept, and it is not built again to find that.
-            kernel = IRON.analyzed(only(IRON.launched_calls(TileKernels.long_loops!, (y, x, w); grid = (32,))))
-            @test_throws IRON.ProgramOverflow IRON.compiled_design(IRON.TileDesign(IRON.core_plans([kernel]); rows = false, held = 1, kept = false))
+            call = only(IRON.launched_calls(TileKernels.long_loops!, (y, x, w); grid = (32,)))
+            quiet(() -> IRON.launch_tiles([call]; options = IRON.TileOptions(; unroll = true)))
+            @test Array(y) == sum(X[k:(k + 671), :] .* W[k] for k in 1:40)
+            # The design with unrolled loops does not fit, which is kept, and it is not built again to find that.
+            kernel = IRON.analyzed(call)
+            @test_throws IRON.ProgramOverflow IRON.compiled_design(IRON.TileDesign(IRON.core_plans([kernel]); rows = false, held = 1, kept = false); unroll = true)
         end
 
         @testset "the transfers of a few iterations of a loop are waited for together" begin
@@ -3892,9 +3892,7 @@ if npu_present()
             quiet(() -> @npu grid = (32,) TileKernels.pooled_blocks_inserted!(y, w, b, x))
             sums = [sum(Float32.(X[i .+ (4:-1:0), j .+ (4:-1:0), :, n]) .* W[:, :, :, c]) + B[c] for i in 1:8, j in 1:8, c in 1:16, n in 1:32]
             largest = [max(maximum(sums[(2i - 1):2i, (2j - 1):2j, c, n]), 0) for i in 1:4, j in 1:4, c in 1:16, n in 1:32]
-            # The core compiler of this toolchain loads some elements of a result before it is
-            # stored: https://github.com/Xilinx/llvm-aie, pass `aie-ptr-mod-opt`.
-            @test Array(y) == BFloat16.(largest) broken = pkgversion(IRON.AIE_LLVM_Toolchain_jll) <= v"22.0.0+3"
+            @test Array(y) == BFloat16.(largest)
         end
 
         @testset "functions of rounded products" begin

@@ -320,7 +320,7 @@ const SMALL_CODE_FLAGS = ["--Xopt=-force-attribute=minsize", "--Xopt=-force-attr
 
 # The build of `design`, whose cores get one bank of memory as their stack, or all that their buffers leave
 # if the code needs more.
-function compiled_design(design::TileDesign; unroll::Bool = true, flags = String[])
+function compiled_design(design::TileDesign; unroll::Bool = false, flags = String[])
     build(stack) = compile(canonical_program(design; stack); checkpoint = true, unroll, flags)
     try
         return build(bank_stack(design))

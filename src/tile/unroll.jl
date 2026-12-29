@@ -1,12 +1,8 @@
 # Several vectors in each iteration of the loop of a broadcast.
 #
-# A loop that loads, computes and stores one vector in an iteration costs a
-# core far more than its instructions: every iteration waits for its load,
-# and the loop of a `Float32` addition takes 11 cycles a vector. With the
-# vectors of four columns in an iteration the core starts the next loads
-# while one is on its way, and the same addition takes 2.5, or 5 where the
-# result is stored in the tile that is loaded: the core's compiler then keeps
-# the loads of an iteration behind the stores of the one before.
+# This is done where `unroll` of `TileOptions` asks for it. The core's compiler overlaps the iterations of a
+# loop that carries its pointers (see `pointers.jl`) by itself, and most loops are faster with one vector in an
+# iteration. Transposes are what it is for: that of 1024 `BFloat16` takes 246 cycles with four and 310 with one.
 #
 # The kernel IR keeps the loop that a broadcast is (`copyto!` of a broadcast,
 # in `language.jl`), and so all that reads it does: `fuse_broadcasts!`, the

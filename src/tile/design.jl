@@ -265,7 +265,7 @@ holds_whole(plan::LaunchPlan, held::Int) = all(plan.mappings) do m
 end
 
 """
-    TileOptions(; columns = CORE_COLUMNS, rows = true, keep = nothing, unroll = true)
+    TileOptions(; columns = CORE_COLUMNS, rows = true, keep = nothing, unroll = false)
     TileOptions(options; ...)
 
 What a launch of tile kernels may take, or `options` with some of it changed:
@@ -276,9 +276,9 @@ What a launch of tile kernels may take, or `options` with some of it changed:
   [`row_kernel`](@ref)). `false` is for measuring one against the other;
 - `keep`: whether memory tiles keep what a column shares and send it again: where that
   pays (`nothing`), wherever they can, or not at all;
-- `unroll`: whether the loop of a broadcast over tiles computes several vectors in an
-  iteration (see `emit_unrolled!`). The results are the same without it; the code of a
-  core is shorter and slower.
+- `unroll`: whether a loop over tiles computes up to four vectors in an iteration (see
+  `emit_unrolled!`), with the same results. This pays off for transposes (`transpose(a)`, `a'`),
+  which take fewer cycles with it. The code of a core gets longer, and most other loops slower.
 
 What is kept by what launches depend on has all of them in its key.
 """
@@ -286,7 +286,7 @@ Base.@kwdef struct TileOptions
     columns::Int = CORE_COLUMNS
     rows::Bool = true
     keep::Union{Nothing, Bool} = nothing
-    unroll::Bool = true
+    unroll::Bool = false
 end
 TileOptions(o::TileOptions; columns = o.columns, rows = o.rows, keep = o.keep, unroll = o.unroll) =
     TileOptions(columns, rows, keep, unroll)
