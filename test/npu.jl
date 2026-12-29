@@ -1040,6 +1040,19 @@ if npu_present()
             IRON.close_design!(compiled)
         end
 
+        @testset "two links that keep what they send on one memory tile" begin
+            rng = Xoshiro(31)
+            compiled = IRON.compile(two_kept_program(1024, 5); checkpoint = true)
+            for (K, times) in ((1024, 5), (2048, 7))
+                sequence = IRON.instructions(compiled, two_kept_program(K, times))
+                a, b = rand(rng, Int8, 16, K), rand(rng, Int8, 16, K)
+                c = NPUArray(zeros(Int8, 16, K * times))
+                IRON.run!(sequence, NPUArray(a), NPUArray(b), c)
+                @test Array(c) == repeat(a .+ b, 1, times)
+            end
+            IRON.close_design!(compiled)
+        end
+
         @testset "another sequence on a compiled design" begin
             rng = Xoshiro(23)
             compiled = IRON.compile(add_one_words_program(256); checkpoint = true)

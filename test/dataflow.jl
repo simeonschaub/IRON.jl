@@ -584,6 +584,26 @@ function kept_program(K, times; bytes = 65536)
     return Program(npu2, rt, [Tile{Int8, Tuple{16, K}}, Tile{Int8, Tuple{16, K}}])
 end
 
+# The sum of two such streams, whose links are on one memory tile.
+function sum_of_two!(c, a, b)
+    for j in 1:size(a, 2), i in 1:size(a, 1)
+        c[i, j] = a[i, j] + b[i, j]
+    end
+    return nothing
+end
+function two_kept_program(K, times)
+    rt = Runtime()
+    in, out, c = ObjectFifo{KEPT_OBJECT}.(("a_in", "b_in")), ObjectFifo{KEPT_OBJECT}.(("a", "b")), ObjectFifo{KEPT_OBJECT}("c")
+    start!(rt, Worker(sum_of_two!, [producer(c), consumer.(out)...]))
+    for i in 1:2
+        link!(rt, in[i] => out[i]; kept = 65536, col = 0)
+        fill!(rt, producer(in[i]), i; repeat = times)
+    end
+    drain!(rt, consumer(c), 3)
+    matrix(columns) = Tile{Int8, Tuple{16, columns}}
+    return Program(npu2, rt, [matrix(K), matrix(K), matrix(K * times)])
+end
+
 @testset "memory tiles that send what they keep" begin
     mlir = generate_mlir(kept_program(1024, 5))
     @test occursin(r"%a_in_kept = aie.buffer\(%\d+\) \{sym_name = \"a_in_kept\"\} : memref<65536xi8>", mlir)
@@ -600,6 +620,17 @@ end
     @test repeats(kept_program(1024, 64)) == [31, 31, 2, 64] && repeats(kept_program(1024, 65)) == [20, 20, 65, 65]
     # More than the buffer goes through it, and is sent again by the host.
     @test repeats(kept_program(8192, 3)) == [6, 6, 3, 3]
+
+    # Two links on one memory tile, each on the channels that the placed design has for its buffer.
+    placed = join(
+        "%$i = aiex.dma_configure_task(%mem_tile_0_1, $way, $channel) {\n" *
+            "aie.use_lock(%$(name)_full, Release, %c1_i32)\naie.dma_bd(%$(name)_kept : memref<65536xi8> offset = 0 len = 512)\n}\n"
+            for (i, (name, way, channel)) in enumerate([("a_in", "S2MM", 0), ("a_in", "MM2S", 1), ("b_in", "S2MM", 2), ("b_in", "MM2S", 3)])
+    )
+    sequence = IRON.placed_tasks(placed, IRON.generate_sequence(two_kept_program(1024, 5)))
+    used = Set((m[2], m[1]) for m in eachmatch(r"dma_configure_task\(%mem_tile_0_1, (\w+, \d)\) \{[^}]*?dma_bd\(%(\w+)_kept", sequence))
+    @test used == Set([("a_in", "S2MM, 0"), ("a_in", "MM2S, 1"), ("b_in", "S2MM, 2"), ("b_in", "MM2S, 3")])
+    @test_throws "programs the memory tile of \"a_in\", which the checkpointed design does not" IRON.placed_tasks("", IRON.generate_sequence(kept_program(1024, 5)))
 
     link = only(kept_program(1024, 5).runtime.links)
     # Never more tasks than the queue of the channel takes.
