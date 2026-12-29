@@ -180,6 +180,10 @@ core with a `vsrs` as in others, with three more instructions.
 That is for the cores of an NPU2. Those of an NPU1 keep what `aiecc` sets: halves
 upwards in every core with a `vsrs`, whatever its shift, for the `BFloat16`
 results too, and halves to even in the others.
+
+A product in block floating point (`nt.bfp16`) and one of `Mat{4,8,BFloat16}` by
+`Mat{8,4,BFloat16}` ([`vmatmul`](@ref)) need halves rounded to even, so a core with
+one of them and such a `vsrs` is an error.
 """
 @intrinsic vsrs(::Type{Vec{N, T}}, v::Vec{N, S}, shift::Int32)::Vec{N, T} where {N, T, S}
 @intrinsic vsrs(::Type{Mat{R, C, T}}, v::Mat{R, C, S}, shift::Int32)::Mat{R, C, T} where {R, C, T, S}
@@ -421,7 +425,12 @@ The shapes and types are the hardware's. On AIE2P (`npu2`):
 | `Mat{8,8,Int8}` | `Mat{8,8,Int8}` | `Mat{8,8,Int32}` | 512     |
 | `Mat{4,8,BFloat16}` | `Mat{8,4,BFloat16}` | `Mat{4,4,Float32}` | 128 |
 
-Integer accumulation wraps on overflow.
+Integer accumulation wraps on overflow. A product of two `BFloat16` is exact in
+`Float32`, and the sums are rounded to `Float32`.
+
+A first factor `Mat{8,8,BFloat16}` is an error when the kernel is compiled. For
+that shape the multiplier rounds both factors to blocks of 8 numbers that share
+an exponent, which leaves an error of about 1% in the result.
 
     vmatmul(a::Mat{8,8,Int8}, b::Mat{8,8,Int8}) -> Mat{8,8,Int32}
 

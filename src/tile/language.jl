@@ -686,7 +686,7 @@ end
     return c
 end
 @inline LinearAlgebra.mul!(c::Tile, a::Tile, b::Tile) = mul!(fill!(c, zero(eltype(c))), a, b, true, true)
-@inline LinearAlgebra.mul!(c::Tile, a::Tile, b::Tile, α, β) = kernel_problem(MUL_PROBLEM)
+@inline LinearAlgebra.mul!(c::Tile, a::Tile, b::Tile, α, β) = factors_problem(a, b, MUL_PROBLEM)
 
 const MUL_PROBLEM = "`mul!(c, a, b)` sets a tile to the product of two, and `mul!(c, a, b, true, true)` adds the \
     product to it: `a` and `b` are matrices of `BFloat16`, `M x K` and `K x N`, and `c` is one of `Float32`, \
@@ -707,7 +707,9 @@ const MUL_PROBLEM = "`mul!(c, a, b)` sets a tile to the product of two, and `mul
 @inline Base.muladd(
     a::Tile{BFloat16, Tuple{M, K}}, x::Tile{BFloat16, Tuple{K}}, c::Tile{Float32, Tuple{M}},
 ) where {M, K} = tile_mac(a, x, tile_copy(c), Val(nothing))
-@inline Base.muladd(a::Tile, b::Tile, c::Tile) = kernel_problem(MULADD_PROBLEM)
+@inline Base.muladd(a::Tile, b::Tile, c::Tile) = factors_problem(a, b, MULADD_PROBLEM)
+# The error of a product that has no method for its factors, `problem` or what is wrong with one of them.
+@inline factors_problem(a, b, problem) = kernel_problem(problem)
 const MULADD_PROBLEM = "`muladd` of tiles takes matrices of `BFloat16`, `M x K` and `K x N`, and adds their product to one of \
     `Float32`, `M x N`, with `M` a multiple of 16. The second may be a vector of `K`, and the sum is then one of `M`. \
     Either may be in low precision: microfloats, or a tile of a `QuantizedMatrix`"
@@ -846,7 +848,8 @@ end
     BFloat16.(tile_mac(a, b, filled_tile(Tile{Float32, Tuple{M, N}}, 0.0f0), Val(nothing)))
 @inline Base.:*(a::Tile{BFloat16, Tuple{M, K}}, x::Tile{BFloat16, Tuple{K}}) where {M, K} =
     BFloat16.(tile_mac(a, x, filled_tile(Tile{Float32, Tuple{M}}, 0.0f0), Val(nothing)))
-@inline Base.:*(a::Tile, b::Tile) = kernel_problem(
+@inline Base.:*(a::Tile, b::Tile) = factors_problem(
+    a, b,
     "`a * b` of tiles is the product of a matrix of `BFloat16`, `M x K` with `M` a multiple of 16, and a matrix \
     of `K x N` or a vector of `K` of `BFloat16`. The product of the elements is `a .* b`"
 )
@@ -1207,7 +1210,7 @@ end
 end
 @inline Base.Broadcast.materialize!(dest::Tile, bc::Base.Broadcast.Broadcasted{TileStyle}) = copyto!(dest, bc)
 @inline Base.Broadcast.materialize!(dest::Tile, bc::Base.Broadcast.Broadcasted{<:Any}) =
-    throw(KernelError("a broadcast into a tile has a tile among its arguments"))
+    kernel_problem("a broadcast into a tile has a tile among its arguments")
 
 @inline apply_lanes(f::F, m::Val, l::Val, i::Int, j::Int, args::Vararg{Any, A}) where {F, A} =
     f(map(x -> lanes_at(x, m, l, i, j), args)...)

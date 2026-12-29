@@ -130,6 +130,7 @@ include("compiler/compiler.jl")
 include("compiler/intrinsics.jl")
 include("compiler/builder.jl")
 include("compiler/pointers.jl")
+include("compiler/bfp16.jl")
 include("compiler/aiecc.jl")
 
 include("stream.jl")
@@ -138,17 +139,19 @@ include("runtime.jl")
 include("packed.jl")
 include("mx.jl")
 include("quantized.jl")
+include("bfp16.jl")
 
 include("tile/NPUTile.jl")
 using .NPUTile: nt
 # What the compiler of tile kernels reads and emits of the language.
 using .NPUTile: TileArray, QuantizedTileArray, QuantizedTile, Constant, block_id, block_count, array_size, tile_overlap, load_tile, store_tile, new_tile, filled_tile, tile_copy, tile_moved, tile_view, tile_mac, tile_extract, tile_insert, constant_shift
-using .NPUTile: decoded, mac_decoded!, mac_code!, mac_work, layout_work, in_blocks!, in_columns!, mac_strips!, strip_load, strip_store!, strip_word, column_word, clear_rows!, round_elements!, round_lanes!, round_strips!, clear_column_rows!, clear_strip_rows!, copy_elements!, copy_part!, contiguous, default_tiles, default_grid, candidate_tiles
+using .NPUTile: BFP16TileArray, BFP16Factors, convert_bfp16!, converted_bfp16!, decoded, mac_decoded!, mac_code!, mac_work, layout_work, in_blocks!, in_columns!, mac_strips!, strip_load, strip_store!, strip_word, column_word, clear_rows!, round_elements!, round_lanes!, round_strips!, clear_column_rows!, clear_strip_rows!, copy_elements!, copy_part!, contiguous, default_tiles, default_grid, candidate_tiles
 include("tile/dialect.jl")
 include("tile/broadcasts.jl")
 include("tile/analysis.jl")
 include("tile/arguments.jl")
 include("tile/lower.jl")
+include("tile/conversions.jl")
 include("tile/motion.jl")
 include("tile/repeats.jl")
 include("tile/unroll.jl")
@@ -223,7 +226,7 @@ export Tile, Vec, Mat
 export vload, vstore!, vbroadcast, vconvert, vmatmul, vtranspose, vwindow
 export vlt, vle, veq, vne, vselect, vreinterpret, vsrs
 export Packed, PackedArray, pack, unpack, packed_size, vunpack
-export MX, MXArray, mx_size
+export MX, MXArray, mx_size, BFP16, BFP16Array
 export AIEDevice, npu2
 export ObjectFifo, producer, consumer
 export Worker, acquire!, release!

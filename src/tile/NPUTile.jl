@@ -18,7 +18,7 @@ The launches, [`@npu`](@ref IRON.@npu) and [`@tile`](@ref IRON.@tile), are IRON'
 """
 module NPUTile
 
-using ..IRON: IRON, IRONMethodTable, @intrinsic, KernelError, kernel_problem, Vec, vload, vstore!, Cursor, cursor, stepped, vbroadcast, vreinterpret, vwindow, vshuffled, vzip, vinterleave, vjoined, vhalf, vmatmul, vtranspose, vsrs, vups, Mat, convert_elements, reduce_lanes, inverse_sqrt, shift_round_saturate
+using ..IRON: IRON, IRONMethodTable, @intrinsic, KernelError, kernel_problem, Vec, vload, vstore!, Cursor, cursor, stepped, vbroadcast, vreinterpret, vwindow, vshuffled, vzip, vzip_wide, vinterleave, vjoined, vhalf, vmatmul, vtranspose, vsrs, vups, Mat, convert_elements, reduce_lanes, inverse_sqrt, shift_round_saturate
 import ..IRON: Tile
 using ..IRON: BFloat16, UNIT_LANES, Packed, MX, MX_BLOCK, MX_SUPERBLOCK, code_bits, codes_per_unit, microfloat_format, mx_format, mx_group_blocks, vunpack
 using LinearAlgebra: LinearAlgebra, mul!
@@ -34,6 +34,7 @@ include("search.jl")
 include("quantized.jl")
 include("integers.jl")
 include("strips.jl")
+include("bfp16.jl")
 
 # The transpose of a tile of `Int8` is not computed where it is the first factor of a product
 # (see `TransposedTile`). Anywhere else it is the tile that `permutedims` makes.
@@ -124,7 +125,7 @@ function candidates end
 function design end
 function report end
 
-public Tile, TileArray, TransposedArray, QuantizedTileArray, QuantizedTile, Constant, PaddingMode, bid, num_blocks, num_tiles, load, store, eachtile, extract, insert, muladd_rounded, rsqrt
+public Tile, TileArray, TransposedArray, QuantizedTileArray, QuantizedTile, BFP16TileArray, BFP16Tile, Constant, PaddingMode, bid, num_blocks, num_tiles, load, store, eachtile, extract, insert, muladd_rounded, rsqrt, bfp16
 public default_tiles, default_grid, memory_tile_padding, candidate_tiles, candidates, design, report
 
 end # module NPUTile

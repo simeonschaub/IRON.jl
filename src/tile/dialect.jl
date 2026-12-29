@@ -31,7 +31,7 @@ when it is loaded.
 | `nputile.load` | `array`, `index...` | `shape`, `step`, `padding`, `edge`, `hold` | the tile of `shape` whose origin is `(index - 1) * step`; `padding` is what it holds past the end of the array, a member of `nt.PaddingMode`; `edge` says for every dimension whether it reaches past it (`:pad`) or ends with it (`:overlap`); of a matrix in low precision, whose storage is whole tiles, `:padded` and `:ended` are an `:overlap` whose last tile is stored padded, or ends with the matrix |
 | `nputile.store` | `array`, `tile`, `index...` | `step`, `edge` | |
 | `nputile.tile` | `fill...` | | a tile of the core's own, with every element `fill` if it is given |
-| `nputile.mac` | `a`, `b`, `c` | `coded` | `c` with the product `a * b` added to it, in the memory of `c`; `a` is the codes of a tile in low precision of the type `coded`, or the transpose of the first factor if `coded` is `TransposedTile`, and else `coded` is `nothing`; `b` may be an `nputile.extract` that is not contiguous, whose rows are those of the product |
+| `nputile.mac` | `a`, `b`, `c` | `coded` | `c` with the product `a * b` added to it, in the memory of `c`; `a` is the codes of a tile in low precision of the type `coded`, or the transpose of the first factor if `coded` is `TransposedTile`, or the factors are in block floating point if it is a `BFP16Factors`, and either may be a tile of `BFloat16` that is converted as it is multiplied (see `join_conversions!`), and else `coded` is `nothing`; `b` may be an `nputile.extract` that is not contiguous, whose rows are those of the product |
 | `nputile.extract` | `tile`, `index...` | | the part of `tile` of the shape of the result at `index`, which counts parts of that shape from 1, in the memory of `tile`; one that is not contiguous, as the first rows of a matrix, is the second factor of an `nputile.mac` only |
 | `nputile.insert` | `tile`, `value`, `index...` | | `tile` with its part of the shape of `value` at `index` replaced by `value`, in the memory of `tile` or of a copy of it |
 | `nputile.copy` | `tile` | | a tile of the core's own with the elements of `tile` |
@@ -350,6 +350,10 @@ function tile_problem(ir::RegionIR.IR, op::RegionIR.Op)
         end
         if k == k"nputile.extract" && !contiguous(size(T), size(S))
             users = RegionIR.uses(ir, RegionIR.result(ir, op))
+            # A conversion with a single product is a part of that by now.
+            any(u -> called(ir, u.op) === convert_bfp16!, users) && return "`nt.bfp16` takes a part of a tile that is not contiguous, \
+                as the first rows of a matrix, only for the second factor of one product. For several products, write \
+                `nt.bfp16(nt.extract(...); dims = 1)` in each of them, or `nt.load` the part as a tile of its own"
             all(u -> RegionIR.kind(ir, u.op) == k"nputile.mac" && u.index == 2, users) ||
                 return "a part of a tile that is not contiguous, as the first rows of a matrix, is the second factor of `muladd` only"
         end
