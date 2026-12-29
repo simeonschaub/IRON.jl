@@ -632,10 +632,10 @@ module TileKernels
     end
 
     # `y` is the memory of `x` with half the rows, or an array of its own.
-    function in_memory!(y, x, tiles)
+    function in_memory!(y, x, tiles, padding = nt.PaddingMode.Zero)
         m, n = tiles
         j = nt.bid(1)
-        nt.store(y, (1, j), reshape(nt.load(x, (1, j), tiles) .+ 1.0f0, m ÷ 2, 2 * n))
+        nt.store(y, (1, j), reshape(nt.load(x, (1, j), tiles; padding_mode = padding) .+ 1.0f0, m ÷ 2, 2 * n))
         return nothing
     end
 
@@ -3961,16 +3961,21 @@ if npu_present()
                     @test Array(x) == (how === :own ? X : X .+ 1)
                 end
             end
-            # The host may pad a copy of one of them if the kernel only loads the other. If a later
-            # stage needs what an earlier one stored, a copy would not have it.
+            # The host may pad a copy of one of them if the kernel only loads the other. A later stage
+            # that loads what an earlier one stored, and zeros past the ends, is a launch of its own.
+            # Without a mode for its padding it isn't, and a copy would not have what was stored.
             x = NPUArray(ones(Float32, 64, 22))
             y = reshape(x, 32, :)
             quiet(() -> @npu grid = (6,) TileKernels.in_memory!(y, x, nt.Constant((64, 4))))
             @test all(==(2), Array(x))
-            twice() = for _ in 1:2
-                @tile grid = (6,) TileKernels.in_memory!(y, x, nt.Constant((64, 4)))
+            twice(padding) = () -> for _ in 1:2
+                @tile grid = (6,) TileKernels.in_memory!(y, x, nt.Constant((64, 4)), padding)
             end
-            @test occursin("the host would pad a copy", kernel_error(() -> quiet(() -> @npu twice())))
+            stages = twice(nt.Constant(nt.PaddingMode.Zero))
+            quiet(() -> @npu stages())
+            @test all(==(4), Array(x))
+            stages = twice(nt.Constant(nt.PaddingMode.Undetermined))
+            @test occursin("the host would pad a copy", kernel_error(() -> quiet(() -> @npu stages())))
             # Of two arrays that wrap one memory, the host reads the other only once the copy with
             # the results is back.
             memory = IRON.aligned_array(Float32, 64, 22)
