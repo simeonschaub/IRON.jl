@@ -15,8 +15,8 @@ Base.copy(::IRON.Conv{S}) where {S}
 ```@autodocs
 Modules = [IRON]
 Public = false
-Filter = Main.internal
-Pages = Main.sources("nn/conv.jl")
+Filter = x -> !(x isa Union{Function, Type}) || parentmodule(x) === IRON
+Pages = ["src/nn/conv.jl"]
 ```
 
 ## Designs, plans and core programs
@@ -24,6 +24,6 @@ Pages = Main.sources("nn/conv.jl")
 ```@autodocs
 Modules = [IRON]
 Public = false
-Filter = Main.internal
-Pages = Main.sources("nn/design.jl", "nn/plan.jl", "nn/kernels.jl")
+Filter = x -> !(x isa Union{Function, Type}) || parentmodule(x) === IRON
+Pages = ["src/nn/design.jl", "src/nn/plan.jl", "src/nn/kernels.jl"]
 ```

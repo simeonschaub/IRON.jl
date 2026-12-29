@@ -16,8 +16,8 @@ Base.copy(::MatMul{S}) where {S}
 ```@autodocs
 Modules = [IRON]
 Public = false
-Filter = Main.internal
-Pages = Main.sources("linalg/fusion.jl")
+Filter = x -> !(x isa Union{Function, Type}) || parentmodule(x) === IRON
+Pages = ["src/linalg/fusion.jl"]
 ```
 
 ## Plans and launches
@@ -25,6 +25,6 @@ Pages = Main.sources("linalg/fusion.jl")
 ```@autodocs
 Modules = [IRON]
 Public = false
-Filter = Main.internal
-Pages = Main.sources("linalg/plan.jl")
+Filter = x -> !(x isa Union{Function, Type}) || parentmodule(x) === IRON
+Pages = ["src/linalg/plan.jl"]
 ```

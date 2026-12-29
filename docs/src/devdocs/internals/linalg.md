@@ -10,6 +10,6 @@ The designs of matrix products ([`matmul_program`](@ref),
 ```@autodocs
 Modules = [IRON]
 Public = false
-Filter = Main.internal
-Pages = Main.sources("linalg/design.jl", "linalg/kernels.jl")
+Filter = x -> !(x isa Union{Function, Type}) || parentmodule(x) === IRON
+Pages = ["src/linalg/design.jl", "src/linalg/kernels.jl"]
 ```

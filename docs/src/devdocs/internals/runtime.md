@@ -12,8 +12,8 @@ Arrays as XRT buffers, the build of a design and launching it (`src/array.jl`,
 ```@autodocs
 Modules = [IRON]
 Public = false
-Filter = Main.internal
-Pages = Main.sources("array.jl", "runtime.jl")
+Filter = x -> !(x isa Union{Function, Type}) || parentmodule(x) === IRON
+Pages = ["src/array.jl", "src/runtime.jl"]
 ```
 
 ## The `aiecc` driver
@@ -21,6 +21,6 @@ Pages = Main.sources("array.jl", "runtime.jl")
 ```@autodocs
 Modules = [IRON]
 Public = false
-Filter = Main.internal
-Pages = Main.sources("compiler/aiecc.jl")
+Filter = x -> !(x isa Union{Function, Type}) || parentmodule(x) === IRON
+Pages = ["src/compiler/aiecc.jl"]
 ```

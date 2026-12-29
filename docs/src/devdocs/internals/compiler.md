@@ -28,8 +28,8 @@ fold a load to a constant and remove the arithmetic that reads it.
 ```@autodocs
 Modules = [IRON]
 Public = false
-Filter = Main.internal
-Pages = Main.sources("compiler/compiler.jl", "compiler/interpreter.jl", "compiler/intrinsics.jl", "device/intrinsics.jl")
+Filter = x -> !(x isa Union{Function, Type}) || parentmodule(x) === IRON
+Pages = ["src/compiler/compiler.jl", "src/compiler/interpreter.jl", "src/compiler/intrinsics.jl", "src/device/intrinsics.jl"]
 ```
 
 ## Tiles, FIFO handles and vectors
@@ -37,8 +37,8 @@ Pages = Main.sources("compiler/compiler.jl", "compiler/interpreter.jl", "compile
 ```@autodocs
 Modules = [IRON]
 Public = false
-Filter = Main.internal
-Pages = Main.sources("device/tile.jl", "device/fifo.jl", "device/vec.jl", "device/elementwise.jl")
+Filter = x -> !(x isa Union{Function, Type}) || parentmodule(x) === IRON
+Pages = ["src/device/tile.jl", "src/device/fifo.jl", "src/device/vec.jl", "src/device/elementwise.jl"]
 ```
 
 ## Microfloats, packed codes and MX blocks
@@ -46,8 +46,8 @@ Pages = Main.sources("device/tile.jl", "device/fifo.jl", "device/vec.jl", "devic
 ```@autodocs
 Modules = [IRON]
 Public = false
-Filter = Main.internal
-Pages = Main.sources("device/microfloat.jl", "device/packed.jl", "device/unpack.jl", "device/mx.jl", "packed.jl", "mx.jl", "linalg/quantized.jl")
+Filter = x -> !(x isa Union{Function, Type}) || parentmodule(x) === IRON
+Pages = ["src/device/microfloat.jl", "src/device/packed.jl", "src/device/unpack.jl", "src/device/mx.jl", "src/packed.jl", "src/mx.jl", "src/linalg/quantized.jl"]
 ```
 
 ## MLIR helpers
@@ -55,6 +55,6 @@ Pages = Main.sources("device/microfloat.jl", "device/packed.jl", "device/unpack.
 ```@autodocs
 Modules = [IRON]
 Public = false
-Filter = Main.internal
-Pages = Main.sources("compiler/mlir/utils.jl")
+Filter = x -> !(x isa Union{Function, Type}) || parentmodule(x) === IRON
+Pages = ["src/compiler/mlir/utils.jl"]
 ```
