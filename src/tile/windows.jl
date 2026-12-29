@@ -51,10 +51,15 @@ register_lanes(::Type{T}) where {T} = 512 ÷ (8 * sizeof(T))
 end
 
 # The elements before a part in the memory of its tile, or the columns before it, for the dimensions from `d` on.
-@inline elements_before(::Tuple{}, ::Tuple{}, ::Tuple{}, ::Tuple, ::Val) = 0
-@inline elements_before(index::Tuple, shape::Tuple, step::Tuple, dims::Tuple, ::Val{d}) where {d} =
-    part_start((first(index) - 1) * first(step), Val(first(shape)), Val(first(dims)), Val(d)) +
-    first(dims) * elements_before(Base.tail(index), Base.tail(shape), Base.tail(step), Base.tail(dims), Val(d + 1))
+# It is no recursion, which Julia does not inline for parts of four dimensions and more.
+@inline function elements_before(index::NTuple{N, Int}, shape::NTuple{N, Int}, step::NTuple{N, Int}, dims::Tuple, ::Val{d}) where {N, d}
+    before = ntuple(Val(N)) do k
+        @inline
+        stride = prod(ntuple(j -> j < k ? dims[j] : 1, Val(N)))
+        stride * part_start((index[k] - 1) * step[k], Val(shape[k]), Val(dims[k]), Val(d + k - 1))
+    end
+    return sum(before; init = 0)
+end
 
 # part_start(start, Val(n), Val(of), Val(d)) -> start
 #
