@@ -271,7 +271,7 @@ elements in place of 4489:
 Write `0.5f0 .* a` in the broadcast: in a function of one element `0.5f0 * x` is a `Float32`,
 whose `tanh` stays accurate.
 
-Three things differ from the host:
+Four things differ from the host:
 
 - The negation of a zero is a positive zero, so nothing here gives a negative
   zero.
@@ -279,6 +279,10 @@ Three things differ from the host:
   lanes it may count in part, so that the sum is off by up to `floatmin`.
   `tanh` of `BFloat16` lanes gives a zero of either sign for subnormal numbers,
   for `floatmin` and for `-0.0`.
+- A product of `Float32` lanes with an infinity is a NaN, as its factors are split into
+  `BFloat16` parts. Sums, `max`, `min`, `ifelse` and products of `BFloat16` lanes take
+  infinities as the host does, and `exp2(-Inf32)` is `floatmin(Float32)`. So scale the
+  scores of a softmax before a mask makes some of them `-Inf`, not after.
 - Nothing is an error: `sqrt` of a negative lane is a NaN, and a float that an
   integer type cannot hold converts to an unspecified integer.
 

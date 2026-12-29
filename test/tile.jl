@@ -1074,8 +1074,22 @@ module TileKernels
     tripled_sum(part) = part(2) .* Int16(3) .+ part(41)
     squared_sum(a, b) = a .^ 2 .+ b
     product_sum(a, b) = a .* a .+ b
-    below_infinity(a, b) = min.(a .+ b, fill(Inf32, 16, 16))
-    below_largest(a, b) = min.(a .+ b, fill(floatmax(Float32), 16, 16))
+    # Infinities and a `NaN`, as a kernel of attention has them: constants in tiles of their own
+    # and in broadcasts, the start of a maximum, and what is computed with them.
+    const INFINITE = (
+        (t, T) -> fill(T(-Inf), size(t)),
+        (t, T) -> fill(T(NaN), size(t)),
+        (t, T) -> max.(fill(T(-Inf), size(t)), t),
+        (t, T) -> t .+ ifelse.(t .> T(0), T(0), T(-Inf)),
+        (t, T) -> zeros(T, size(t)) .+ max.(fill(T(-Inf), 1, size(t, 2)), maximum(t .+ ifelse.(t .>= T(0.5), T(0), T(-Inf)); dims = 1)),
+        (t, T) -> fill(T(Inf), size(t)) .- t,
+        (t, T) -> T.(exp2.(Float32.(t) .+ -Inf32)),
+    )
+    function infinite!(y, x, f)
+        j = nt.bid(1)
+        nt.store(y, (1, j), f(nt.load(x, (1, j), (64, 16)), eltype(x)))
+        return nothing
+    end
     # A tile that a loop keeps for its next iteration and that a branch in the loop makes.
     function made_in_branch!(y, x, n::Int, tiles)
         j = nt.bid(1)
@@ -2332,9 +2346,6 @@ end
         core_code(f) = code_of(IRON.tile_kernel(TileKernels.broadcast_of!, Tuple{A, A, A, typeof(nt.Constant(f)), C}))
         # `t .^ 2`: Julia passes `^` and the exponent in references, which are operands like numbers.
         @test core_code(TileKernels.squared_sum) == core_code(TileKernels.product_sum)
-        # The build of a tile that is filled with `Inf32` fails in the core's compiler, without a word of the kernel.
-        @test_throws r"the tile filled with Inf at .*tile\.jl:\d+.*Fill it with `floatmax\(Float32\)`" core_code(TileKernels.below_infinity)
-        @test occursin("scf.for", core_code(TileKernels.below_largest))
         # A tile that a branch in a loop makes for the next iteration: the lines of both.
         @test_throws r"the tile made at .*tile\.jl:\d+ is kept for the next iteration of the loop at .*tile\.jl:\d+" code_of(
             IRON.tile_kernel(TileKernels.made_in_branch!, Tuple{A, A, Int, C})
@@ -3781,6 +3792,19 @@ if npu_present()
             y = NPUArray{BFloat16}(undef, 64, 64)
             quiet(() -> @npu grid = (4,) TileKernels.loop_number!(y, NPUArray(X)))
             @test Array(y) == BFloat16.(10 .* Float32.(X))
+        end
+
+        @testset "infinities in tiles" begin
+            for T in (Float32, BFloat16)
+                X = rand(rng, T[-Inf, Inf, 0, 1, -1, 0.5, 100, floatmax(T), -floatmax(T)], 64, 64)
+                X[:, 33:64] = T.(rand(rng, -64:63, 64, 32) ./ 64)
+                y, x = NPUArray{T}(undef, size(X)), NPUArray(X)
+                for f in TileKernels.INFINITE
+                    quiet(() -> @npu grid = (4,) TileKernels.infinite!(y, x, nt.Constant(f)))
+                    # The power of two of `-Inf` is `floatmin` on a core.
+                    @test all(isapprox.(Array(y), reduce(hcat, [f(X[:, (16j - 15):16j], T) for j in 1:4]); nans = true, atol = 1.0f-37))
+                end
+            end
         end
 
         @testset "products whose sums start at zero" begin
