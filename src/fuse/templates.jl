@@ -788,38 +788,6 @@ function fused_spread_pass!(y, groups::Int, tiles)
     return nothing
 end
 
-# The size of an image and of its result, the columns of the weights and the
-# images of a tile of the convolution `kernel`, as constants of a kernel.
-@generated function conv_tile_dims(::ConvKernel{G, D, KS, C, F, O}) where {G, D, KS, C, F, O}
-    g = conv_geometry(D, KS, C, F)
-    return :(($D, $((g.PW, g.PH, C)), $(g.blocks * (g.K + g.Q)), $G))
-end
-
-"""
-    fused_conv!(y, w, x, kernel)
-
-The template of a stage that is a convolution, with its function and its
-pooling, as a tile kernel: a grid point is the `G` images of `kernel`, a
-[`ConvKernel`](@ref) whose function is that of the stage. `x` and `y` are the
-arrays of `W x H x C x N` of the images and the results, and `w` the weights
-with the arguments of the function as [`pack_conv_weights!`](@ref) writes them.
-The last images of a batch that is not whole tiles are in two tiles.
-"""
-function fused_conv!(y, w, x, kernel)
-    image, result, columns, G = conv_tile_dims(kernel)
-    O = kernel_output(kernel)
-    j = nt.bid(1)
-    images = nt.load(x, (1, 1, 1, j), (image..., G); edge = (:pad, :pad, :pad, :overlap))
-    weights = nt.load(w, (1, 1), (16, columns))
-    results = Tile{O}(undef, result..., G)
-    conv_images!(
-        reshape(images, prod(image) * G), weights, reshape(results, prod(result) * G),
-        Tile{O}(undef, 16), Tile{BFloat16}(undef, 16, prod(image)), kernel,
-    )
-    nt.store(y, (1, 1, 1, j), results; edge = (:pad, :pad, :pad, :overlap))
-    return nothing
-end
-
 # The type that the template of a stage with weights of `T`, results of `O` and
 # the function `f` is given for its results: `Nothing` where they are the sums of
 # products of `Int8` themselves, which a core then adds up in the tile that it

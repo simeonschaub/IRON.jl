@@ -423,11 +423,9 @@ function launches_of(planning, statements::Vector{Statement}, slots = run_slots(
 end
 
 # Where the arrays and numbers of the localized stage `info` are among those
-# of its launch, by the roles of a `FusedStage`, with what a packed array of
-# a convolution is made of.
+# of its launch, by the roles of a `FusedStage`.
 stage_places(info::StageInfo) = (;
     a = info.arrays[1], b = info.arrays[2], dest = info.arrays[3], arguments = info.arguments, more = info.more,
-    flipped = info.producer === :conv && info.size[3],
 )
 
 # What `check_host_access` of `src/stream.jl` calls.
@@ -470,8 +468,7 @@ end
     IRON.empty_plans!()
 
 Forget the plans of the matrix products and convolutions of this session: close
-their designs on the device, with their instruction buffers, and let the arrays
-that the host packs weights into be freed. A plan is kept for every kind of
+their designs on the device, with their instruction buffers. A plan is kept for every kind of
 launch, and a program that computes products of many kinds, of many sizes for
 example, can call this to release what they hold. The next launch of each kind
 makes its plan again, from the design kept on disk if there is one. The

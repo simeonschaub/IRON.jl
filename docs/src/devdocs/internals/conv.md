@@ -4,7 +4,7 @@ CurrentModule = IRON
 
 # [Convolutions](@id internals-convolutions)
 
-Lazy convolutions (`src/fuse/operations/conv.jl`) and their core programs (`src/nn`).
+Lazy convolutions (`src/fuse/operations/conv.jl`) and the tile kernels that compute them (`src/fuse/operations/conv_tiles.jl`).
 
 ## Lazy objects
 
@@ -45,13 +45,4 @@ Modules = [IRON]
 Public = false
 Filter = x -> !(x isa Union{Function, Type}) || parentmodule(x) === IRON
 Pages = ["src/fuse/operations/conv_tiles.jl"]
-```
-
-## Core programs
-
-```@autodocs
-Modules = [IRON]
-Public = false
-Filter = x -> !(x isa Union{Function, Type}) || parentmodule(x) === IRON
-Pages = ["src/nn/kernels.jl"]
 ```

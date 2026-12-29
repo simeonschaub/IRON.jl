@@ -75,22 +75,6 @@ end
 # The statements of `stages`, each a `(destination, expression)`.
 stage_statements(stages) = Statement[stage_statement(dest, x) for (dest, x) in stages]
 
-# The step on the host before a launch of convolutions: the weights and the
-# arguments of each are packed for its kernel.
-struct PackedStep
-    packed::Vector{NPUArray}
-    tiles::TileRun
-    # The arrays of the launch before those that are packed, and the numbers of
-    # the list that are the numbers of the launch.
-    arrays::Int
-    numbers::Vector{Int}
-    types::Vector{Any}
-end
-function (p::PackedStep)(arrays::Vector{NPUArray}, numbers::Vector{Float32})
-    mine = Any[received_number(T, numbers[q]) for (q, T) in zip(p.numbers, p.types)]
-    return pack_weights!(p.packed, p.tiles, arrays[1:p.arrays], mine)
-end
-
 function plan_stages(::ProductPlanner, planning, stages, before::Int)
     statements = stage_statements(stages)
     slots = run_slots(statements)
@@ -123,14 +107,11 @@ function plan_stages(::ProductPlanner, planning, stages, before::Int)
             # (see `ready_launches`).
             plan = tile_plan(planning, tiles, given)
             plan === nothing && return nothing
-            prepare = isempty(plan.packed) ? nothing : PackedStep(
-                    plan.packed, tiles, length(given), before .+ launch.numbers, Any[typeof(numbers[q]) for q in launch.numbers],
-                )
-            return ReadyLaunch(tiles.stages, plan.launch, plan.lock, NPUArray[given; plan.packed], Int[], floats, checks, prepare)
+            return ReadyLaunch(tiles.stages, plan.launch, plan.lock, NPUArray[given; plan.unused], Int[], floats, checks, nothing)
         end
         # A product and its pass over columns that are two launches stay two.
-        apart = !isempty(tiles.packed) || isempty(launch.statements) || isempty(launch.stages)
-        push!(planned, PlannedLaunch(tiles.stages, given, Int[], floats, checks, apart, own, first(launch.statements) - 1 .+ tiles.of, tiles.packed))
+        apart = !isempty(tiles.unused) || isempty(launch.statements) || isempty(launch.stages)
+        push!(planned, PlannedLaunch(tiles.stages, given, Int[], floats, checks, apart, own, first(launch.statements) - 1 .+ tiles.of, tiles.unused))
     end
     return planned
 end

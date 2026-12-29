@@ -572,6 +572,8 @@ The examples have the layers of a network as tile kernels, written with what
   head to a core, with a softmax that is computed as the keys arrive.
 - `examples/tile_fmha.jl`: attention of batches of heads, as close to cuTile.jl's
   `examples/fmha.jl` as the NPU allows, with a list of what differs.
+- `examples/algorithms/conv.jl`: a convolution of images as one product of
+  tiles, alone and with a bias, `relu` and a max pooling.
 
 ```julia
 include("examples/tile_dense.jl")
@@ -584,8 +586,7 @@ tiles = nt.Constant((32, 16, K))
 
 Their `dense!` is not the one of this page: it takes the weights and the bias
 as one array. `examples/transformer_tiles.jl` builds a small GPT from these
-kernels. [`nt.conv!`](@ref) is a convolution of images, the one kernel that
-IRON has itself.
+kernels.
 
 **Tile sizes and a grid by default.** The calls above name no grid, and the
 last no tile sizes: a kernel can say what it takes without them, with a method

@@ -51,7 +51,7 @@ end
     |  the instructions of the launch                            and on disk
     v
  plan            `TilePlan`                                      src/fuse/tile_launch.jl
-    |  `run_entry!`: packed weights, numbers, `run_launch`
+    |  `run_entry!`: arrays, numbers, `run_launch`
     v
  NPU             XRT runs the instructions on the design         src/runtime.jl
 ```
@@ -259,12 +259,11 @@ needs another design, which the NPU loads before it runs (see `load_time`).
 
 **Stale contents.** The stages of a launch run one after another on the
 buffers themselves, so a stage reads what the ones before it stored. What the
-host copies or packs before the launch is outside of that order: an array
-that is loaded from a padded copy, the weights of a convolution. So stages
+host copies before the launch is outside of that order: an array
+that is loaded from a padded copy. So stages
 are no launch together (`arrays_share`) if an array that is padded shares
-its buffer with another array of the launch, or if an earlier stage stores
-what the host packs. The rule is about buffers, not arrays: a `reshape` is
-another array of the same buffer. [`StageInfo`](@ref) says which buffer each
+its buffer with another array of the launch. The rule is about buffers, not
+arrays: a `reshape` is another array of the same buffer. [`StageInfo`](@ref) says which buffer each
 array of a stage is on.
 
 **A design that turns out not to fit.** Whether the code of a launch fits its
@@ -292,8 +291,8 @@ are the reference. In outline:
   the tile language. A product has templates over tiles of columns of `x`, for
   many columns, and over bands of the weights, for few; both load weights that
   are too wide for a core in parts. Operands in low precision and `Int8` use
-  the same templates. A convolution is one kernel, whose weights the host
-  packs before the launch ([`PackedWeights`](@ref)).
+  the same templates. A convolution is a kernel with one product as well
+  (see [Convolutions](@ref internals-convolutions)).
 - The kernel of a product is its template with the code of the stage's
   function where the template calls [`stage_columns`](@ref)
   ([`fused_kernel`](@ref)). Kernels with the same code are one. The numbers of
@@ -329,10 +328,8 @@ are the reference. In outline:
 The kernel of a stage is a template with the stage's function in it. Where a
 template applies the function it calls [`stage_columns`](@ref), which
 [`splice_stage!`](@ref) replaces by the code of the `Epilogue` before the
-kernel is analyzed. The kernel of a convolution calls a function declared with
-[`@intrinsic`](@ref) instead, with a [`Hole`](@ref) that carries the key of the
-`Epilogue`, and its method of `emit_intrinsic!` (`src/nn/kernels.jl`) builds the
-code. For each call in the body of an `npu.map`, [`value!`](@ref) has
+kernel is analyzed. The kernel of a convolution with a pooling applies what comes before it and
+what comes after it apart (`pool_sides`). For each call in the body of an `npu.map`, [`value!`](@ref) has
 [`apply!`](@ref) take the structured code of the Julia function
 for the vector types at hand and copies it in with `RegionIR.inline!`.
 
@@ -371,16 +368,14 @@ These steps need the toolchain and no NPU.
 
 `tile_plan` makes the [`TilePlan`](@ref) of a launch the first time a launch
 of its kind is asked for: the design of its kernels (the one of the scope in
-`IRON.shared`), the instructions for its sizes, and an array for each
-convolution's weights as the cores read them. It needs a device, because a
+`IRON.shared`) and the instructions for its sizes. It needs a device, because a
 plan holds `NPUArray`s. A build that finds the kernels too much code for a
 core, or their stack too large, leaves no plan: the fact is recorded, and the
 launches of the list are made again, as others.
 [The design and the sequence](@ref) says how a design of tile kernels and the
 transfers of a launch are made.
 
-`run_entry!` takes the lock of each launch of the list, packs the weights of
-convolutions, checks that every array the launch reads has defined contents
+`run_entry!` takes the lock of each launch of the list, checks that every array the launch reads has defined contents
 (`check_defined`), and hands the arrays and the numbers of the launch to
 `run_launch`, which is what an `@npu` program runs on as well. It returns
 without waiting for the run (see [Streams](@ref)). Arrays whose sizes are not
@@ -424,6 +419,6 @@ good, and using its results or its design is an error. When the process ends,
 `finish_at_exit` waits for the runs that are left, because XRT aborts the
 process if a run is released before it has ended.
 
-A plan writes its padded copies and packed weights on every launch. `rotate!`
+A plan writes its padded copies on every launch. `rotate!`
 gives it the second of two buffers in place of one that a run still uses, so
 that launches of one plan overlap.

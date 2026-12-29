@@ -594,57 +594,15 @@ function sum_call(planning, summed, (tm, tn, forms))
     return FusedStage(kernel, (cld(N, tn),), copy(summed.roles), summed.sizes)
 end
 
-# Whether convolutions are products of tiles, and not `nt.conv!`.
-const CONV_IN_TILES = Ref(true)
-
 # The stage `info` that is a convolution as a call of a tile kernel: see
 # `fused_stages`. Of the forms of `conv_forms` whose call passes, the one that takes the
 # least by the estimate.
 function fused_convolution(planning, info::StageInfo, types, limit::Int; alone::Bool = true)
-    if CONV_IN_TILES[]
-        seconds(form) = conv_time(planning, info, form; alone)
-        forms = conv_forms(info, limit)
-        calls = picked_calls(planning, one_call_choices(form -> conv_call(planning, info, form, types; alone), forms; seconds))
-        calls === nothing || return calls
-        return @refused planning conv_problem(planning, info, sort!(forms; by = seconds, alg = MergeSort), types)
-    end
-    calls = picked_calls(planning, one_call_choices(G -> convolution_call(planning, info, G), convolution_forms(planning, info, limit)))
+    seconds(form) = conv_time(planning, info, form; alone)
+    forms = conv_forms(info, limit)
+    calls = picked_calls(planning, one_call_choices(form -> conv_call(planning, info, form, types; alone), forms; seconds))
     calls === nothing || return calls
-    return @refused planning begin
-        g = conv_geometry(conv_kernel(info, 1))
-        "an image of $(join(info.size[1][1:3], " x ")) ($(g.input * sizeof(BFloat16)) bytes), its result \
-        ($(g.output * sizeof(info.out)) bytes of `$(info.out)`) and the weights as a core reads them \
-        ($(16 * weight_columns(conv_kernel(info, 1)) * sizeof(BFloat16)) bytes) do not fit the $CORE_MEMORY bytes \
-        of a core, which holds two objects of the images and of the weights on their way in, one of the results \
-        on its way out, and the tiles its kernel computes in"
-    end
-end
-
-# The numbers of images that a core takes at a time for the convolution
-# `info`, in the order they are tried, of those whose tiles have at most
-# `limit` bytes. Of the numbers that compute as many images, whole tiles and
-# four grid points, the most images a grid point that leave one for each core.
-function convolution_forms(planning, info::StageInfo, limit::Int)
-    N = info.size[1][4]
-    batch(G) = max(cld(N, G), 4) * G
-    idle(G) = cld(N, G) < CORE_ROWS * tile_columns(planning)
-    return filter!(sort!(collect(CONV_IMAGES); by = G -> (batch(G), idle(G), -G))) do G
-        g = conv_geometry(conv_kernel(info, G))
-        max(G * g.input * sizeof(BFloat16), G * g.output * sizeof(info.out)) <= limit
-    end
-end
-
-# The call of the kernel of the convolution `info` for `G` images at a time:
-# `nothing` where no kernel compiles or the launch has no room for it.
-function convolution_call(planning, info::StageInfo, G::Int)
-    N, C = info.size[1][4], info.size[2][4]
-    packed = conv_kernel(info, G)
-    g = conv_geometry(packed)
-    argtypes = Tuple{TileArray{info.out, 4}, TileArray{BFloat16, 2}, TileArray{BFloat16, 4}, typeof(Constant(packed))}
-    kernel = launch_kernel(planning, fused_conv!, argtypes, info.fused)
-    kernel === nothing && return nothing
-    sizes = Dict{Any, Dims}(:dest => (g.PW, g.PH, C, N), :weights => (16, weight_columns(packed)), :a => info.size[1])
-    return FusedStage(kernel, (cld(N, G),), Any[:dest, :weights, :a], sizes, packed)
+    return @refused planning conv_problem(planning, info, sort!(forms; by = seconds, alg = MergeSort), types)
 end
 
 # The calls of the kernels that compute the function `f` of the columns of a

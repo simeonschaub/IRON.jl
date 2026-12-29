@@ -171,7 +171,6 @@ include("fuse/operation.jl")
 include("fuse/broadcast.jl")
 include("fuse/operations/matmul.jl")
 include("fuse/operations/columns.jl")
-include("nn/kernels.jl")
 include("fuse/operations/conv.jl")
 include("fuse/record.jl")
 include("fuse/templates.jl")
@@ -197,9 +196,6 @@ include("fuse/checks.jl")
 include("fuse/compile.jl")
 include("fuse/program.jl")
 include("fuse/folds.jl")
-
-# The convolution kernel is part of `NPUTile`, and uses what the files above define.
-Base.include(NPUTile, joinpath(@__DIR__, "tile", "library.jl"))
 
 function __init__()
     # Kinds are registered in the running session: RegionIR does not keep what a

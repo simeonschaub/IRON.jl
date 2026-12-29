@@ -605,7 +605,7 @@ function take_list!(dry::DryRun{MemoryNeed}, r::Recorder)
     entry = list_entry(r.program, r, r.scope)
     isempty(entry.launches) && foreach(((dest, _),) -> undefine!(dest, nothing), recorded_stages(r))
     for l in entry.launches
-        # The arrays of the list only: those of a launch's own, such as packed weights, hold whole tiles.
+        # The arrays of the list only: those of a launch's own hold whole tiles.
         arrays = NPUArray[q > 0 ? r.arrays[q] : l.blank for q in l.positions]
         record_needs!(dry, l.launch, arrays, findall(>(0), l.positions))
     end
@@ -841,8 +841,8 @@ function plan_text(planning, stages, lines::Vector{Symbol} = Symbol[])
             end
             stored[stage.stored] = i
         end
-        # What is packed has memory for its tiles.
-        all_arrays = NPUArray[l.arrays; map(p -> array_without_device(packed_shape(p)...), l.packed)]
+        # What is unused has memory for its tiles.
+        all_arrays = NPUArray[l.arrays; map(p -> array_without_device(p.type, p.size), l.unused)]
         for (b, reason) in launch_copies(launch_memory(l.stages, all_arrays, stages_borders(l.stages, all_arrays, planning.options.tiles)), all_arrays)
             q = findfirst(a -> same_place(a, all_arrays[b]), names)
             println(io, "  copies ", q === nothing ? "an array of its own" : "a$q", " every time: ", reason)

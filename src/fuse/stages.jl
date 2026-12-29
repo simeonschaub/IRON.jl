@@ -219,8 +219,8 @@ has a design of its own, or a step on the host before every run, gives a
 function without arguments that returns the [`IRON.ReadyLaunch`](@ref), or
 `nothing` if tile kernels do not run the launch after all. `apart` says that
 the launch is not joined with others: it has such a step, or its planner
-chose to launch it on its own. The arrays of the launch after `arrays` are what is
-`packed` on the host.
+chose to launch it on its own. The launch has arrays of its own after
+`arrays`, one for each that is `unused` (see [`UnusedArgument`](@ref)).
 """
 struct PlannedLaunch
     stages::Vector{TileStage}
@@ -231,7 +231,7 @@ struct PlannedLaunch
     apart::Bool
     own::Any
     of::Vector{Int}
-    packed::Vector{Any}
+    unused::Vector{Any}
 end
 PlannedLaunch(stages, arrays, fresh, floats, checks, apart, own, of) =
     PlannedLaunch(stages, arrays, fresh, floats, checks, apart, own, of, Any[])

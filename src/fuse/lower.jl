@@ -1,28 +1,7 @@
 # The code of the function of a stage in a core: `value!` inlines the Julia functions
 # of an `Epilogue` from their own structured code where a kernel is built. What
-# goes around it, the loads, stores and loops of a column, is in `templates.jl`
-# for products and in `src/nn/kernels.jl` for convolutions.
-
-"""
-    Hole{K}()
-
-Stands for the [`Epilogue`](@ref) with the key `K` in the type of a kernel of
-convolutions: where the kernel applies the function of its stage, it calls an
-intrinsic with this, and the code that is compiled there is made from the
-`Epilogue`.
-"""
-struct Hole{K} end
-
-hole(f::Epilogue) = Hole{f.key}()
-hole(::Nothing) = nothing
-
-epilogue(::Type{Hole{K}}) where {K} = EPILOGUES[K]
-epilogue(::Hole{K}) where {K} = epilogue(Hole{K})
-epilogue(::Type{Nothing}) = nothing
-epilogue(::Nothing) = nothing
-
-nargs(::Type{F}) where {F <: Union{Hole, Nothing}} = nargs(epilogue(F))
-nargs(h::Hole) = nargs(epilogue(h))
+# goes around it, the loads, stores and loops, is in `templates.jl` for products and
+# in `operations/conv_tiles.jl` for convolutions.
 
 # --- the values of a function -----------------------------------------------------------
 

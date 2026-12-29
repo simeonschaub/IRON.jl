@@ -81,20 +81,3 @@ function loop!(body, b::RegionIR.Builder, range::AbstractRange{Int}, carried...)
     end
     return RegionIR.results(ir, op)
 end
-
-# Emit into `block` the code that `build(builder, parameters...)` builds, with
-# the operands `given` of the kernel being compiled as its parameters. If `build`
-# returns a value of that code, this returns the MLIR value of it.
-function emit_code!(build, kc::KernelContext, block::IR.Block, given)
-    ir = RegionIR.IR(RegionIR.JuliaInfo, Any[Nothing; Any[value_type(kc, x) for x in given]])
-    b = RegionIR.Builder(ir)
-    parameters = RegionIR.arguments(ir, RegionIR.ROOT)[2:end]
-    result = build(b, parameters...)
-    RegionIR.return!(b, literal(nothing))
-    inner = KernelContext(kc, ir)
-    for (parameter, x) in zip(parameters, given)
-        inner.values[parameter] = lookup!(kc, block, x)
-    end
-    emit_block!(inner, block, RegionIR.ROOT)
-    return result isa RegionIR.Value ? inner.values[result] : nothing
-end

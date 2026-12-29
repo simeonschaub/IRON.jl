@@ -457,10 +457,6 @@ end
     # Next to other layers, in their launch.
     hidden = statement(narrowed_product(), host_array(BFloat16, 128, 1024), host_array(BFloat16, 128, 128), h, NPUArray[])
 
-    # What a core does: with its columns whole, every reduction and the result
-    # from one block; otherwise a block per step, and the padding passed over.
-    calls(ex, f) = ex isa Expr ? (ex.head === :call && ex.args[1] === f) + sum(a -> calls(a, f), ex.args; init = 0) : 0
-    F = typeof(IRON.hole(soft_of(100)))
     @test !IRON.keeps_operand(epilogue_of(x -> unevaluated.(x .- maximum(x; dims = 1)); M = 100))
     @test !IRON.keeps_operand(epilogue_of(x -> unevaluated.(x .+ softmax(x)); M = 100))
 
@@ -1650,7 +1646,7 @@ end
             @test last(last(IRON.kernel_tiles(stage_of(() -> biased!(N[128])).kernel))) > IRON.CORE_ROWS
             # What a function has no argument for is sent as zeros of the size of the stage.
             launch = only(IRON.shared(() -> IRON.launches_of(statements_of(() -> plain!(N[16]))), design))
-            @test any(p -> p isa IRON.UnusedArgument && first(p.size) == 128, launch.tiles.packed)
+            @test any(p -> first(p.size) == 128, launch.tiles.unused)
             rows && return
             # Many groups of columns are three transfers each, that of the results first, and what a
             # column is sent again for every band is one transfer that repeats.

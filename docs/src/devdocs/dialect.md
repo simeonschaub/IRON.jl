@@ -64,7 +64,7 @@ operand, and `bcast` says how each operand is broadcast against the result:
 | `:elem` | an array of the size of the result | 16 elements of a column |
 | `:row` | a vector with an element per row of the product (a bias) | the elements for those 16 rows |
 | `:col` | one row with a value per column (a reduction, or a map of only such values) | the column's value in every lane |
-| `:channel` | an array of `1 x 1 x channels` of a convolution | the elements for 16 output channels |
+| `:channel` | an array of `1 x 1 x channels` of a convolution | the element for the channel of the column in every lane |
 | `:scalar` | a number | the number in every lane |
 
 The body is a list of `julia.call` operations, RegionIR's kind for a call of a

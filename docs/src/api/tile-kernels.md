@@ -64,15 +64,6 @@ NPUTile.memory_tile_padding
 NPUTile.candidate_tiles
 ```
 
-## Library kernels
-
-Dense layers, attention and layer normalization as tile kernels are in
-`examples/tile_dense.jl` and `examples/tile_attention.jl`.
-
-```@docs
-NPUTile.conv!
-```
-
 ## Reflection
 
 ```@docs

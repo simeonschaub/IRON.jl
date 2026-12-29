@@ -14,8 +14,8 @@ together.
   patterns of DMAs.
 - [Fusion and the `npu` dialect](@ref): lazy objects, recording, the IR of a
   run, stages on tile kernels, and the code of fused functions.
-- [Convolutions](@ref internals-convolutions): lazy convolutions and their core
-  programs.
+- [Convolutions](@ref internals-convolutions): lazy convolutions and their tile
+  kernels.
 - [Tile kernels](@ref internals-tile-kernels): the analysis of a tile kernel, the
   code of a core, and the design and the transfers of a launch.
 - [Runtime and `aiecc` driver](@ref): arrays as buffers, launching, and the

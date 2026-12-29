@@ -1,10 +1,9 @@
-# A convolution written with tile operations, next to `nt.conv!`, the library's
-# kernel for it, whose core code is written by hand.
+# A convolution written with tile operations, next to the same with `@fuse`.
 #
 # Both kernels here are one product of tiles for all positions and channels at
 # once. A core fills a tile with patches of the image, a row for each position of
 # the result and a column for each element of a kernel, and multiplies it with
-# the weights. The product adds in another order than `nt.conv!`: with whole
+# the weights. The product adds in another order than the host: with whole
 # numbers in the images, as here, the results are the same.
 #
 # - `conv_patches!` is the convolution alone.
@@ -116,8 +115,8 @@ function conv_pooled!(y, w, b, x, sizes)
 end
 nt.memory_tile_padding(::typeof(conv_pooled!)) = true
 
-# `conv_pooled!` and the same with `@fuse`, which is `nt.conv!` with the function and the pooling in its
-# kernel, for `images`, `kernels` and a `bias` for each channel, in blocks of `1 / B` of the rows.
+# `conv_pooled!` and the same with `@fuse`, for `images`, `kernels` and a `bias` for each channel, in
+# blocks of `1 / B` of the rows.
 function pooled(images, kernels, bias, B; window = 2)
     (W, H, Cin, N), (KW, KH, _, C) = size(images), size(kernels)
     x, w, b, b4 = NPUArray(images), NPUArray(kernels), NPUArray(permutedims(bias)), NPUArray(reshape(bias, 1, 1, C, 1))
@@ -145,28 +144,18 @@ function main(; N = 256, layers = (((28, 28, 1), (5, 5), 6, 3), ((12, 12, 6), (5
     RUN || return println("conv: set IRON_RUN=1 to run it on the NPU")
     rng = Xoshiro(7)
     for ((W, H, Cin), (KW, KH), C, B) in layers
-        kernel = IRON.ConvKernel{1, (W, H, Cin), (KW, KH), C, Nothing, BFloat16}()
-        output = IRON.conv_geometry(kernel).output
         images = BFloat16.(rand(rng, -2:2, W, H, Cin, N))
         kernels = BFloat16.(rand(rng, -2:2, KW, KH, Cin, C))
         wide, wide_kernels = Float32.(images), Float32.(kernels)
         expected = BFloat16.(conv(wide, wide_kernels))
-
-        columns = IRON.pack_conv_weights!(zeros(BFloat16, 16, IRON.weight_columns(kernel)), kernels, (), kernel)
-        x, w, y = NPUArray(reshape(images, :, N)), NPUArray(columns), NPUArray{BFloat16}(undef, output, N)
-        by_hand() = @npu nt.conv!(y, w, x, nt.Constant(kernel))
-        REPORT && IRON.@device_code_tiles program = true nt.conv!(y, w, x, nt.Constant(kernel))
-        by_hand()
-        check(reshape(Array(y), size(expected)) == expected, "conv: the results of `nt.conv!` are not the host's")
 
         times = patches_times(images, kernels, expected, B)
         if CHECK
             launch, total = times
             summarize(
                 "conv $(W)x$(H)x$(Cin) to $C, $N images", launch, total, timed_host(() -> conv(wide, wide_kernels));
-                operations = 2 * KW * KH * Cin * output * N, bytes = sizeof(images) + sizeof(expected),
+                operations = 2 * KW * KH * Cin * length(expected), bytes = sizeof(images) + sizeof(expected),
             )
-            @printf("    `nt.conv!`, the kernel written by hand: launch %8.3f ms\n", timed(by_hand).min)
         end
         pooled(images, kernels, BFloat16.(rand(rng, -3:3, C)), Cin == 1 ? 3 : 2)
     end

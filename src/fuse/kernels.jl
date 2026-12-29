@@ -41,9 +41,7 @@ end
 A stage of `@fuse` as a call of a tile kernel: the `kernel`, the `grid`, and
 what the arguments of the kernel that a launch gives it are of the stage, in
 order: `:dest`, `:a`, `:b`, the number of an argument of its function, or the
-`RegionIR.Literal` of an integer, or `:weights` for the weights and the
-arguments of a convolution as the host packs them for `packed`, its
-[`ConvKernel`](@ref) (see [`PackedWeights`](@ref)). `padded` has the roles of the
+`RegionIR.Literal` of an integer. `padded` has the roles of the
 arrays that do not hold whole tiles, which a launch reads and writes as a copy
 that does, and `plan` is what the call moves for arrays of the stage's sizes.
 `own` is the bytes that the cores load on their own streams (see `rows_pay`),
@@ -56,7 +54,6 @@ struct FusedStage
     grid::Dims
     roles::Vector{Any}
     padded::Vector{Any}
-    packed::Union{Nothing, ConvKernel}
     plan::LaunchPlan
     own::Int
     seconds::NTuple{2, Float64}
@@ -64,14 +61,14 @@ struct FusedStage
 end
 
 # The call of `kernel` on `grid` for a stage whose arrays have `sizes`, by role.
-function FusedStage(kernel::TileKernel, grid::Dims, roles::Vector{Any}, sizes::Dict{Any, Dims}, packed = nothing; seconds = (0.0, 0.0), apart = seconds)
+function FusedStage(kernel::TileKernel, grid::Dims, roles::Vector{Any}, sizes::Dict{Any, Dims}; seconds = (0.0, 0.0), apart = seconds)
     arrays = Any[role for role in roles if haskey(sizes, role)]
     integers = Int[role.value for role in roles if role isa RegionIR.Literal && role.value isa Int]
     plan = plan_launch(kernel; sizes = Dims[sizes[role] for role in arrays], grid, integers, reach = grid_reach(grid, in_place(kernel)))
     of = Dict{Int, Any}(zip(kernel.arrays, arrays))
     padded = unique!(Any[of[m.access.arg] for m in plan.mappings if m.padded != m.dims])
     own = own_bytes(kernel, Dims[sizes[role] for role in arrays])
-    return FusedStage(kernel, grid, roles, padded, packed, plan, own, seconds, apart)
+    return FusedStage(kernel, grid, roles, padded, plan, own, seconds, apart)
 end
 
 # What `fused_kernel` made a kernel of: its template, argument types, and function.
@@ -173,8 +170,8 @@ function needed_padding(f::ProductTemplates, kernel::TileKernel, arg::Int)
     iseven(place) && return (1, 2)
     return eltype(kernel.argtypes.parameters[arg]) <: AbstractFloat ? (1,) : ()
 end
-# The images are whole tiles but for their number, and a function of columns is told how many rows they have.
-needed_padding(::Union{typeof(fused_conv!), typeof(fused_column_pass!), typeof(fused_spread_pass!)}, ::TileKernel, ::Int) = ()
+# A function of columns is told how many rows they have.
+needed_padding(::Union{typeof(fused_column_pass!), typeof(fused_spread_pass!)}, ::TileKernel, ::Int) = ()
 
 """
     shared_kernels(sources) -> (kernels, stages)

@@ -1,14 +1,10 @@
 # Tests for convolutions of `NPUArray`s: `NNlib.conv` and `NNlib.maxpool` of them,
-# the `@fuse` rewrite and the fused function, the layout of a launch, the weights
-# as the cores read them and the design. None of them needs the toolchain or an
-# NPU.
+# the `@fuse` rewrite and the fused function, the calls of their tile kernels and
+# the launches. None of them needs the toolchain or an NPU.
 
 @isdefined(IRON_TEST_SETUP) || include("setup.jl")
 
-using IRON: Conv, Pooled, Statement, ConvKernel, ConvStyle, lazy_call,
-    fuse_conv, conv_geometry, pack_conv_weights!,
-    weight_columns, CORE_MEMORY,
-    access_pattern
+using IRON: Conv, Pooled, Statement, ConvStyle, lazy_call, fuse_conv
 using NNlib: conv, maxpool, relu, DenseConvDims
 
 # The function that the lazy expression `f(c)` is of a convolution `c`, as the
@@ -308,43 +304,6 @@ end
     found, call, planning, read = forms((8, 8, 1), (3, 3), 4, 1, relu)
     wrong = IRON.ConvForm(merge(first(found).tiles, (; flipped = nothing)), first(found).grid)
     @test call(wrong) === nothing && occursin("with its function compiles: IRON: ", IRON.conv_problem(planning, read.info, [wrong], read.types))
-end
-
-@testset "weights as the cores read them" begin
-    w = BFloat16.(randn(Float32, 3, 2, 2, 20))
-    bias = BFloat16.(randn(Float32, 20))
-    biased = typeof(IRON.hole(conv_epilogue(c -> Broadcast.broadcasted(+, c, host_array(BFloat16, 1, 1, 6)))))
-    kernel = ConvKernel{1, (8, 8, 2), (3, 2), 20, biased, Float32}()
-    @test weight_columns(kernel) == 2 * (12 + 1)
-    columns = pack_conv_weights!(zeros(BFloat16, 16, 26), w, [bias], kernel)
-    # Channel `o` is lane `(o - 1) % 16 + 1` of the block `(o - 1) ÷ 16`; the
-    # kernel element read with image element `(kw, kh, ci)` (0-based but `kw`) is
-    # the flipped one.
-    for o in 1:20, ci in 0:1, kh in 0:1, kw in 1:3
-        b, lane = divrem(o - 1, 16)
-        @test columns[lane + 1, 13b + (ci * 2 + kh) * 3 + kw] == w[3 - kw + 1, 2 - kh, ci + 1, o]
-    end
-    @test columns[:, 13] == bias[1:16]
-    @test columns[1:4, 26] == bias[17:20]
-    @test all(iszero, columns[5:16, 14:26])
-    @test_throws DimensionMismatch pack_conv_weights!(zeros(BFloat16, 16, 26), w, [], kernel)
-    # Kernels flipped already (a cross-correlation) are read as they are, and a
-    # number is the same in every lane of its column.
-    columns = pack_conv_weights!(zeros(BFloat16, 16, 26), w, [BFloat16(3)], kernel; flipped = true)
-    for o in 1:20, ci in 0:1, kh in 0:1, kw in 1:3
-        b, lane = divrem(o - 1, 16)
-        @test columns[lane + 1, 13b + (ci * 2 + kh) * 3 + kw] == w[kw, kh + 1, ci + 1, o]
-    end
-    @test all(==(BFloat16(3)), columns[:, 13]) && all(==(BFloat16(3)), columns[1:4, 26])
-    # Up to 8 channels pooled 2 x 2: the second half of each column repeats the
-    # first, for the window's second position in a row.
-    pool = typeof(IRON.hole(conv_epilogue(c -> Broadcast.broadcasted(identity, maxpool(IRON.Unevaluated(Broadcast.broadcasted(+, c, host_array(BFloat16, 1, 1, 6))), (2, 2))))))
-    small = ConvKernel{1, (8, 8, 2), (3, 2), 6, pool, Float32}()
-    @test conv_geometry(small).S == 2 && conv_geometry(kernel).S == 1
-    columns = pack_conv_weights!(zeros(BFloat16, 16, 13), w[:, :, :, 1:6], [bias[1:6]], small)
-    @test columns[9:14, :] == columns[1:6, :]
-    @test columns[1:6, 13] == bias[1:6]
-    @test all(iszero, columns[[7:8; 15:16], :])
 end
 
 @testset "the sequence of a large batch" begin

@@ -126,9 +126,8 @@ function tile_workload()
                 design, CompiledProgram(program, UInt8[], UInt32[]), shims,
                 Dict{UInt, Int}(kernel_identity(k) => i for (i, k) in enumerate(kernels)), Dict{Any, Any}(), ReentrantLock(),
             )
-            packed = NPUArray[array(BFloat16, 16, weight_columns(p.kernel)) for p in run.packed]
-            all = NPUArray[given; packed]
-            parts = launch_parts(compiled, stage_kinds(compiled, stages), stages, all; whole_stores = true)
+            unused = NPUArray[array(p.type, p.size...) for p in run.unused]
+            parts = launch_parts(compiled, stage_kinds(compiled, stages), stages, NPUArray[given; unused]; whole_stores = true)
             generate_sequence(parts.program)
             header_words(design, parts.stages)
         end

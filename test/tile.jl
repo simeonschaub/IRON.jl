@@ -5015,19 +5015,6 @@ if npu_present()
             end
         end
 
-        @testset "convolution" begin
-            kernel = IRON.ConvKernel{1, (28, 28, 1), (5, 5), 6, Nothing, BFloat16}()
-            g = IRON.conv_geometry(kernel)
-            for N in (20, 3)
-                X = BFloat16.(rand(rng, -2:2, 28, 28, 1, N))
-                Wk = BFloat16.(rand(rng, -2:2, 5, 5, 1, 6))
-                columns = IRON.pack_conv_weights!(zeros(BFloat16, 16, IRON.weight_columns(kernel)), Wk, (), kernel)
-                y, w, x = NPUArray{BFloat16}(undef, g.output, N), NPUArray(columns), NPUArray(reshape(X, :, N))
-                quiet(() -> @npu nt.conv!(y, w, x, nt.Constant(kernel)))
-                @test reshape(Array(y), 24, 24, 6, N) == BFloat16.(NNlib.conv(Float32.(X), Float32.(Wk)))
-            end
-        end
-
         @testset "a program of two stages" begin
             M, K, N = 64, 128, 48
             W, X, B = ints(M, K), BFloat16.(randn(rng, Float32, K, N)), ints(M)

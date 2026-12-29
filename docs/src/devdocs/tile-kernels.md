@@ -18,9 +18,8 @@ A tile kernel goes through six steps, each a file of `src/tile`:
 [From Julia to the NPU](@ref) shows what each step produces for one kernel.
 
 What a kernel is written with (`language.jl`, `quantized.jl`, `integers.jl`,
-`strips.jl`) and the convolution kernel (`library.jl`) are the module
-[`IRON.NPUTile`](@ref), `nt` in what follows. The compiler and the launches
-are IRON's. `NPUTile.jl` declares the functions that the compiler gives their
+`strips.jl`) is the module [`IRON.NPUTile`](@ref), `nt` in what follows. The
+compiler and the launches are IRON's. `NPUTile.jl` declares the functions that the compiler gives their
 methods, such as `nt.report`.
 
 The front end follows cuTile.jl's: inference with IRON's interpreter, which

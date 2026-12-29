@@ -2,33 +2,18 @@
 # tiles, and the plan of a launch, which has its design.
 
 """
-    PackedWeights
-
-The weights and the arguments of a convolution of a launch as the host packs
-them before it runs (see [`pack_conv_weights!`](@ref)): for `kernel`, from the
-array `w` of the launch and the `arguments`, arrays of the launch or, negated,
-numbers of it.
-"""
-struct PackedWeights
-    kernel::ConvKernel
-    flipped::Bool
-    w::Int
-    arguments::Vector{Int}
-end
-
-"""
     TileRun
 
 A launch of `@fuse` that tile kernels run: its `stages`, which of the stages
 it was made of each is `of`, the numbers of the launch that their `Float32`
-arguments are, stage by stage in order, and what the host packs for it. The arrays of the stages are those of the launch, and
-after them the arrays of what is `packed`, or has no use (see [`UnusedArgument`](@ref)).
+arguments are, stage by stage in order, and what is `unused` (see [`UnusedArgument`](@ref)). The
+arrays of the stages are those of the launch, and after them one for each that is unused.
 """
 struct TileRun
     stages::Vector{TileStage}
     of::Vector{Int}
     floats::Vector{Int}
-    packed::Vector{Union{PackedWeights, UnusedArgument}}
+    unused::Vector{UnusedArgument}
     cols::Int                   # the columns of the array of its design
 end
 
@@ -42,11 +27,11 @@ The launch has `count` arrays, and `stand_ins` are those of the function of
 that name.
 """
 function tile_run(stages, count::Int, stand_ins::Dict{UnusedArgument, Int}, cols::Int)
-    run = TileRun(TileStage[], Int[], Int[], Union{PackedWeights, UnusedArgument}[], cols)
+    run = TileRun(TileStage[], Int[], Int[], UnusedArgument[], cols)
     function place(unused::UnusedArgument)
         haskey(stand_ins, unused) && return stand_ins[unused]
-        at = findfirst(==(unused), run.packed)
-        return count + something(at, length(at === nothing ? push!(run.packed, unused) : run.packed))
+        at = findfirst(==(unused), run.unused)
+        return count + something(at, length(at === nothing ? push!(run.unused, unused) : run.unused))
     end
     for (i, (places, calls)) in enumerate(stages), call in calls
         integers, placed, floats = Int[], Int[], Int[]
@@ -57,10 +42,6 @@ function tile_run(stages, count::Int, stand_ins::Dict{UnusedArgument, Int}, cols
                 role.value isa Float32 && push!(floats, 0)
             elseif role isa UnusedArgument
                 push!(placed, place(role))
-            elseif role === :weights
-                # What the host packs before the launch is an array of its own.
-                push!(run.packed, PackedWeights(call.packed, places.flipped, places.b, places.arguments))
-                push!(placed, count + length(run.packed))
             else
                 q = role_place(places, role)::Int
                 q > 0 ? push!(placed, q) : push!(floats, -q)
@@ -613,8 +594,7 @@ end
 
 # Whether the arrays of the stages `infos`, which are localized and whose calls
 # of tile kernels are `calls`, can be those of one launch: it has a host buffer
-# for each, none that the launch pads is on a buffer with another array, and
-# none that the host packs before the launch is stored by a stage before.
+# for each, and none that the launch pads is on a buffer with another array.
 # The stages run one after the other on the buffers themselves, so a stage
 # reads what the ones before it stored, through whichever array of the buffer.
 # An array that does not hold whole tiles is read and written as a copy that
@@ -622,7 +602,6 @@ end
 function arrays_share(planning, infos::Vector{StageInfo}, calls::Vector{Vector{FusedStage}})
     on_buffer = Dict{Int, Set{Int}}()
     padded = Set{Int}()
-    stored = Set{Int}()
     # The plans of the calls, and the array of each of their arguments that has one.
     plans, places = LaunchPlan[], Dict{Int, Int}[]
     for (s, stage) in zip(infos, calls)
@@ -635,7 +614,7 @@ function arrays_share(planning, infos::Vector{StageInfo}, calls::Vector{Vector{F
         foreach(call -> union!(padded, Int[array(role) for role in call.padded if !(role isa UnusedArgument)]), stage)
         for call in stage
             push!(plans, call.plan)
-            of_launch(role) = !(role isa UnusedArgument || role === :weights)
+            of_launch(role) = !(role isa UnusedArgument)
             roles = Iterators.filter(role -> !(role isa RegionIR.Literal) && !(of_launch(role) && array(role) < 0), call.roles)
             push!(places, Dict{Int, Int}(arg => array(role) for (arg, role) in zip(call.kernel.arrays, roles) if of_launch(role)))
         end
@@ -644,17 +623,9 @@ function arrays_share(planning, infos::Vector{StageInfo}, calls::Vector{Vector{F
             s.buffers[3] in (s.buffers[1:2]..., s.argument_buffers..., s.more_buffers...) &&
                 return (@refused planning "a stage stores into the array that it computes from, and its tiles overlap: store into another array"; false)
         end
-        # What the host packs before the launch is none of what the launch stores.
-        if any(call -> call.packed !== nothing, stage)
-            packed = Int[b for (q, b) in zip((s.arrays[2], s.arguments...), (s.buffers[2], s.argument_buffers...)) if q > 0]
-            isdisjoint(packed, stored) ||
-                return (@refused planning "the weights of a convolution are packed on the host before the launch, and an earlier stage of it stores them"; false)
-        end
-        push!(stored, s.buffers[3])
     end
-    packs = count(call -> call.packed !== nothing, Iterators.flatten(calls)) +
-        length(setdiff(Any[role for call in Iterators.flatten(calls) for role in call.roles if role isa UnusedArgument], keys(stand_ins(infos, calls))))
-    sum(length, values(on_buffer); init = 0) + packs < TILE_BUFFERS ||
+    unused = length(setdiff(Any[role for call in Iterators.flatten(calls) for role in call.roles if role isa UnusedArgument], keys(stand_ins(infos, calls))))
+    sum(length, values(on_buffer); init = 0) + unused < TILE_BUFFERS ||
         return (@refused planning "a launch takes at most $(TILE_BUFFERS - 1) arrays"; false)
     all(arrays -> length(arrays) == 1 || isdisjoint(arrays, padded), values(on_buffer)) ||
         return (@refused planning "an array that is loaded with padding shares its memory with another array of the launch, such as a `reshape` of it"; false)
@@ -673,14 +644,13 @@ end
 """
     TilePlan
 
-The plan of a launch of tile kernels: the `TileLaunch` it runs, the
-arrays that the host packs weights into before it does (see
-[`PackedWeights`](@ref)), and the lock that the task that runs it holds.
+The plan of a launch of tile kernels: the `TileLaunch` it runs, the arrays that it has for what
+is `unused` (see [`TileRun`](@ref)), and the lock that the task that runs it holds.
 """
 struct TilePlan
     lock::ReentrantLock
     launch::TileLaunch
-    packed::Vector{NPUArray}
+    unused::Vector{NPUArray}
 end
 
 # The bytes of stack that a core is to have on a shared design, whose code of several functions
@@ -747,7 +717,7 @@ function plan_key(planning, run::TileRun, arrays::Vector{NPUArray})
     shared = planning.shared
     return (
         :tiles, map(s -> kernel_identity(s.kernel), run.stages), stages_key(run.stages, arrays),
-        map(p -> p isa PackedWeights ? p.kernel : p, run.packed), with_tiles(planning; columns = run.cols).options,
+        run.unused, with_tiles(planning; columns = run.cols).options,
         shared === nothing ? nothing : map(kernel_identity, shared.design),
     )
 end
@@ -788,36 +758,7 @@ function tile_plan(planning, run::TileRun, arrays::Vector{NPUArray})
             empty!(PASSES_APART)
             return nothing
         end
-        packed = NPUArray[packed_array(p) for p in run.packed]
-        TilePlan(ReentrantLock(), new_launch(stages, NPUArray[arrays; packed], design; options, whole_stores = true), packed)
+        unused = NPUArray[fill!(NPUArray{p.type}(undef, p.size...), zero(p.type)) for p in run.unused]
+        TilePlan(ReentrantLock(), new_launch(stages, NPUArray[arrays; unused], design; options, whole_stores = true), unused)
     end
-end
-
-# The array of a launch's own for what is packed, or for no use.
-function packed_array(p::Union{PackedWeights, UnusedArgument})
-    T, dims = packed_shape(p)
-    return fill!(NPUArray{T}(undef, dims...), zero(T))
-end
-packed_shape(p::PackedWeights) = (BFloat16, (16, weight_columns(p.kernel)))
-packed_shape(p::UnusedArgument) = (p.type, p.size)
-
-# Pack the weights of the launch `run` into the arrays `packed` of its plan,
-# from the `arrays` and the `numbers` of the launch.
-function pack_weights!(packed::Vector{NPUArray}, run::TileRun, arrays::Vector{NPUArray}, numbers::Vector{Any})
-    for (p, columns) in zip(run.packed, packed)
-        p isa PackedWeights || continue
-        w = arrays[p.w]
-        host_read!(w)
-        values = map(p.arguments) do q
-            q < 0 && return numbers[-q]
-            host_read!(arrays[q])
-            elements(arrays[q])
-        end
-        # The plan's buffer, swapped for its spare if a launch still reads it.
-        rotate!(columns)
-        host_write!(columns)
-        pack_conv_weights!(columns.data, elements(w), values, p.kernel; p.flipped)
-        host_wrote!(columns)
-    end
-    return nothing
 end

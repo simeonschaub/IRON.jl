@@ -672,7 +672,7 @@ Program(device::AIEDevice, rt::Runtime, args::AbstractVector{<:NPUArray}; name::
     rotate!(a::NPUArray) -> a
 
 Make `a`, an array of a plan's own that it writes on every launch (a padded
-stand-in, the packed weights, a header), a buffer that no unfinished work uses:
+stand-in, a header), a buffer that no unfinished work uses:
 if one does, `a` swaps buffers with its spare, which is made the first time as a
 copy of `a`. Back-to-back launches of a plan then use the two in turn, and the
 host writes one while a run reads the other. The spare holds what `a` held the

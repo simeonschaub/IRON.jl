@@ -223,9 +223,9 @@ places to touch, with `npu.pool` as the model:
 6. **The run IR**: add the kind to the list in `stage_ops`
    (`src/fuse/launch.jl`).
 7. **Core code**: [`value!`](@ref) computes maps and inputs and raises an error
-   for anything else, so the code of the new kind is built by the intrinsic
-   that knows where its operand comes from ([`fused_value`](@ref) for
-   `npu.pool`).
+   for anything else, so the new kind is computed by the template
+   that knows where its operand comes from ([`fused_conv_tiles!`](@ref)
+   for `npu.pool`).
 8. **Tests**: the rules in "the npu dialect" of `test/fuse.jl`, recording in
    `test/conv.jl` or `test/linalg.jl`, and a run on the NPU in `test/npu.jl`.
 
@@ -274,7 +274,7 @@ dialect" in `test/fuse.jl` does.
 | `STRUCTURED` (`src/compiler/builder.jl`) | the signature of a call in a map body | its structured code | any new method definition; `empty_plans!` |
 | `DesignContext.structured` (`src/compiler/mlir/dataflow.jl`) | a worker's function and its argument types | its structured code | kept only while `generate_mlir` compiles one design |
 | `FUSED_WORLDS` (`src/fuse/epilogue.jl`) | `Epilogue.key` | the world age of the code it calls | any new method definition; [`empty_plans!`](@ref) |
-| `PLANS` (`src/fuse/launch.jl`) | `plan_key`: the kernels of the launch's stages, what tells two launches of their design apart (`stages_key`), the packed weights, the columns of cores, and on a shared design its kernels | a [`TilePlan`](@ref) | `empty_plans!` |
+| `PLANS` (`src/fuse/launch.jl`) | `plan_key`: the kernels of the launch's stages, what tells two launches of their design apart (`stages_key`), the arrays it has no use for, the columns of cores, and on a shared design its kernels | a [`TilePlan`](@ref) | `empty_plans!` |
 | on disk, `IRON/design` and `IRON/checkpointed-design` | content hashes of the three toolchain artifacts, the `aiecc` flags, the MLIR text | xclbin and instructions, with the checkpoint for the second | never; a changed design is a new entry |
 | on disk, `IRON/program-overflow` | as `IRON/design` | the core whose code does not fit its program memory, and by how many bytes | never |
 | on disk, `IRON/instructions` | content hash of `mlir_aie_jll`, the checkpoint, the text of the runtime sequence | instructions | never |
