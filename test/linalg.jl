@@ -1026,6 +1026,29 @@ end
         end
     end
 
+    @testset "small products of every element type compile" begin
+        # `aiecc` rejects a core that needs more stack than it has. What a core needs
+        # depends on the sizes of its tiles, and tiles of 32 columns of B, which only few
+        # columns of a product give, take the most for `Int8`.
+        stack(program) = only(unique(w.stack_size for w in program.runtime.workers))
+        @test stack(matmul_program(Int8, 16, 64, 32; m = 16, n = 32, rows = 1, cols = 1)) == IRON.FUSED_STACK
+        @test stack(matmul_program(Int8, 16, 64, 64; m = 16, rows = 1, cols = 1)) == 1024
+        # Not more than the tiles leave.
+        @test stack(matmul_program(Int8, 128, 144, 32; k = 144, n = 32, rows = 1, cols = 1)) == IRON.CORE_MEMORY - 2 * (128 + 32) * 144 - 4 * 128 * 32
+        plan(A, N) = redirect_stdio(; stdout = devnull, stderr = devnull) do
+            T, S = A isa NPUArray ? (eltype(A), IRON.acctype(eltype(A))) : (BFloat16, Float32)
+            M, K = size(A)
+            IRON.matmul_plan([MatMulOp(nothing, host_array(S, M, N), A, host_array(T, K, N), NPUArray[])])
+        end
+        for (M, K, N) in ((64, 64, 32), (128, 64, 64), (16, 40, 32), (64, 64, 256))
+            layout = plan(host_array(Int8, M, K), N).layout
+            @test (layout.k, layout.n) == (K, N == 256 ? 64 : 32)
+        end
+        for A in (host_array(BFloat16, 64, 64), host_array(BFloat16, 16, 64), host_array(E4, 64, 64), (quantized(T, 64, 64) for T in kinds)...)
+            @test plan(A, 32).layout.k == 64
+        end
+    end
+
     @testset "functions of columns and Float32 lanes" begin
         lazy(f, args...) = Broadcast.instantiate(Broadcast.broadcasted(f, args...))
         stacks(program) = unique(w.stack_size for w in program.runtime.workers)

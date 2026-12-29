@@ -161,6 +161,11 @@ function max_arguments(::Type{TA}, m::Integer, k::Integer) where {TA}
     return sizeof(TA) * chunk_rows(TA, m) * (k ÷ chunk_columns(TA, m)) ÷ (sizeof(T) * m)
 end
 
+# The stack of a core that multiplies whole `Int8` tiles. With tiles of B of `8 * BLOCKS` columns, all
+# blocks of B are loaded before the loop over the rows, and spilled: 1344 bytes for `k = 64`, 3392 for
+# `k = 128`. Such a core has `FUSED_STACK`, or what its tiles leave if that is less.
+int8_stack(m, k, n) = n > 8 * BLOCKS ? 1024 : min(FUSED_STACK, (CORE_MEMORY - 2 * (m * k + k * n) - sizeof(Int32) * m * n) ÷ 64 * 64)
+
 # The stack of a core of the staged design of `stages` with tiles of `m x k` of
 # `TA`, `k x n` of `TB` and `m x n`, and the bytes of its memory that its tiles,
 # arguments and stack take (see `core_bytes`).
@@ -649,7 +654,7 @@ function matmul_program(
         start!(
             rt, Worker(
                 matmul_core, [consumer(a[c]), consumer(b[r]), producer(c_core[r, c])],
-                Val(KT); manual = true, tile = (c - 1, r + 1),
+                Val(KT); manual = true, tile = (c - 1, r + 1), stack_size = int8_stack(m, k, n),
             )
         )
     end
@@ -759,7 +764,7 @@ function matmul_transposed_program(
             rt, Worker(
                 matmul_transposed_core,
                 [consumer(a[r]), consumer(b[c]), producer(c_core[r, c])],
-                Val(KT); manual = true, tile = (c - 1, r + 1),
+                Val(KT); manual = true, tile = (c - 1, r + 1), stack_size = int8_stack(m, k, n),
             )
         )
     end
