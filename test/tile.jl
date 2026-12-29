@@ -2143,6 +2143,9 @@ end
         @test copies(relu, (64, 8)) == [4, 4]
         @test copies(relu, (64, 1)) == [4]
         @test copies(relu, (64, 16); T = Int8) == [4]
+        # Products of `Float32` with one factor that was `BFloat16`, and with none.
+        @test copies((a, b) -> BFloat16.(Float32.(a) .* (Float32.(b) .+ 1)), (64, 1); T = BFloat16) == [4]
+        @test copies((a, b) -> a .* b, (64, 1)) == [1]
         # Columns that do not fill the last iteration are in a loop of their own, if there are enough.
         @test copies(relu, (16, 9)) == [4]
         @test copies(relu, (16, 6)) == [2]

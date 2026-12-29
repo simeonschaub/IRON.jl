@@ -673,7 +673,8 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, V, ::typeof(vunpack
     return kernel_error("cannot `vunpack` $(latest_string(V)) from a $(latest_string(T)): $(something(why, "unsupported"))")
 end
 
-# Whether `value` is a vector of `Float32` lanes that an `arith.extf` widened.
+# Whether `value` is a vector of `Float32` lanes that an `arith.extf` widened. `operations`
+# in `src/tile/unroll.jl` finds the same before there is MLIR.
 is_widened(value::IR.Value) = IR.is_op_res(value) && IR.name(IR.op_owner(value)) == "arith.extf"
 
 # The three `BFloat16` limbs of the `Float32` vector `x`, each widened again: what
@@ -694,12 +695,13 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vfma), 
     a, b, c = (lookup!(kc, block, o) for o in ops)
     result = mlir_type(kc.ctx, T)
     fma(x, y, acc) = push_result!(block, vector.fma(x, y, acc; result, location = loc(kc.ctx)))
-    if eltype(T) === Float32 && !(is_widened(a) && is_widened(b))
-        # The vector unit multiplies `BFloat16` lanes. Factors that are not two
-        # of them widened are multiplied as `limbs_muladd` does it.
-        x, y = widened_limbs!(kc, block, a, lanes(T)), widened_limbs!(kc, block, b, lanes(T))
+    if eltype(T) === Float32
+        # The vector unit multiplies `BFloat16` lanes. A factor that is not one of them
+        # widened is multiplied in limbs, as `limbs_muladd` does it.
+        limbs(x) = is_widened(x) ? [x] : widened_limbs!(kc, block, x, lanes(T))
+        x, y = limbs(a), limbs(b)
         for (i, j) in ((1, 1), (1, 2), (2, 1), (2, 2), (1, 3), (3, 1), (2, 3), (3, 2))
-            c = fma(x[i], y[j], c)
+            i <= length(x) && j <= length(y) && (c = fma(x[i], y[j], c))
         end
         return c
     end

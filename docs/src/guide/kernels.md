@@ -207,7 +207,7 @@ except for the sign of a zero.
 | `<`, `<=`, `==`, `!=` with `ifelse` | compare integers that are ordered like the floats, select bits; a NaN is ordered by its bits | the unit's comparisons, 16 or 32 lanes; no `!=` |
 | `max`, `min`, `clamp` | integer `max` and `min` of the same integers; do not propagate a NaN | the unit's, 16 or 32 lanes |
 | `x + y`, `x - y` | the unit's adder, within 1.5 last places of the larger operand | the nearest `BFloat16` to the sum, 16 or 32 lanes; a product among the operands is not rounded before it is added |
-| `x * y`, `x^2`, `abs2`, `x^p` | eight `BFloat16` multiply-accumulates a product, within a relative 3e-7 | one multiplication, rounded to `BFloat16`, 16 or 32 lanes |
+| `x * y`, `x^2`, `abs2`, `x^p` | eight `BFloat16` multiply-accumulates a product, within a relative 3e-7; three if one factor was widened from `BFloat16`, and one, which is exact, if both were | one multiplication, rounded to `BFloat16`, 16 or 32 lanes |
 | `muladd`, `fma`, `evalpoly` | a product that starts from the third operand | one multiply-accumulate, rounded once |
 | `inv`, `x / y` | Newton's iteration and a product, 3e-7; a quotient by a number is one product | as `Float32` |
 | `inverse_sqrt` | the core's instruction for one number, lane after lane; 2e-7 | as `Float32` |

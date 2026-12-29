@@ -28,7 +28,7 @@
 # products of `Float32`, fills the vector unit by itself and gains little.
 
 # The operations of a nest up to which its body is in an iteration four
-# times, and twice. A product of `Float32` is 42 operations, and four of them
+# times, and twice. A product of `Float32` counts as 42 operations, and four of them
 # in an iteration were measured at 38 cycles a vector instead of 42: its
 # chains of accumulators fill the registers of the vector unit, and the rest
 # is stored and loaded again. An addition and `max` of `Float32` are 25.
@@ -37,12 +37,25 @@ const UNROLLED_OPERATIONS = Ref((32, 32))
 # The iterations of a loop over the constants `bounds`, exclusive of the upper one.
 nest_trips((lower, upper, step, inclusive)) = max(0, cld(upper - lower + (inclusive ? 1 : 0), step))
 
+# As how many operations `op` counts: a product of `Float32` lanes as those on the
+# `BFloat16` limbs of its factors, which are fewer for one that was widened from
+# `BFloat16` (as `is_widened` finds it in the MLIR).
+function operations(ir::RegionIR.IR, op::RegionIR.Op)
+    called(ir, op) === vfma && eltype(RegionIR.type(ir, RegionIR.result(ir, op))) === Float32 || return 1
+    function widened(factor)
+        d = RegionIR.def(ir, factor)
+        return d isa RegionIR.ResultOf && called(ir, d.op) === vcast &&
+            eltype(RegionIR.type(ir, RegionIR.operands(ir, d.op, :args)[2])) === BFloat16
+    end
+    return (42, 11, 1)[count(widened, RegionIR.operands(ir, op, :args)[1:2]) + 1]
+end
+
 # The operations of the bodies of a nest, without the loops in it and what ends a body.
 function nest_operations(ir::RegionIR.IR, nest::LaneLoop)
     n = 0
     for loop in nest.loops
         r = RegionIR.region(ir, loop, :body)
-        n += count(o -> o != RegionIR.terminator(ir, r) && !(o in nest.loops), RegionIR.ops(ir, r))
+        n += sum(o -> o == RegionIR.terminator(ir, r) || o in nest.loops ? 0 : operations(ir, o), RegionIR.ops(ir, r))
     end
     return n
 end

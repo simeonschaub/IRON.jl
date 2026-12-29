@@ -201,6 +201,11 @@ end
         for f in (x -> x^2, abs2, x -> x * x)
             @test count("vector.fma", lanewise(f, Float32, 16)) == 8
         end
+        # A factor that was `BFloat16` is one limb and not three.
+        wide(x) = Vec{16, Float32}(x)
+        for (f, products) in ((x -> wide(x) * wide(x), 1), (x -> wide(x) * (wide(x) - 1), 3), (x -> muladd(wide(x) - 1, wide(x), 1), 3))
+            @test count("vector.fma", lanewise(f, BFloat16, 16, Float32)) == products
+        end
         @test count("vector.fma", lanewise(x -> x^3, Float32, 16)) == 16
         @test count("vector.fma", lanewise(x -> x^8, Float32, 16)) == 24
         @test count("arith.mulf", lanewise(x -> x^5, BFloat16, 32)) == 3

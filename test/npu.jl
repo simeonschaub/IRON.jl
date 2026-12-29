@@ -714,6 +714,21 @@ if npu_present()
                     @test all(isnan(w) ? isnan(g) : g == w || abs(g - w) <= o for (g, w, o) in zip(got, want, off))
                 end
             end
+            # The product of two widened lanes is exact, and that of one with a `Float32` has the
+            # bits that the products of all limbs give.
+            wide(v::Vec{N}) where {N} = Vec{N, Float32}(v)
+            in_limbs(a, b) = IRON.limbs_muladd(IRON.bf16_limbs3(a), IRON.bf16_limbs3(b), zero(a))
+            products = (
+                (x, y) -> wide(x) * wide(y), (x, y) -> in_limbs(wide(x), wide(y)),
+                (x, y) -> wide(x) * (wide(y) + 1.0f0 / 3), (x, y) -> in_limbs(wide(x), wide(y) + 1.0f0 / 3),
+            )
+            some = filter(v -> v == 0 || 2.0f0^-40 < abs(v) < 2.0f0^40, numbers)
+            x, y = rand(Xoshiro(5), some, 1024), rand(Xoshiro(6), some, 1024)
+            for N in (16, 32)
+                got = on_lanes(products, N, x, y, Float32)
+                @test got[1] == got[2] == Float32.(x) .* Float32.(y)
+                @test got[3] == got[4]
+            end
             # The approximations of `@fastmath`, in relative terms: a unit in the last place is
             # between 2^-8 and 2^-7 of the value.
             for N in (16, 32), (f, exact, limit, error) in (
