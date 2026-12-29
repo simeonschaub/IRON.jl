@@ -29,6 +29,27 @@ function misaligned_load(a::Tile{Int8, Tuple{8, 16, 2}}, c::Tile{Int32, Tuple{8,
     return nothing
 end
 
+# Copies one of two parts of `a`, through a cursor or not: a branch gives the view, so where it
+# is in `a` is lost.
+function chosen_view!(a, b, Cursor)
+    part = Tile{Int32, Tuple{16}}
+    v = b[1] > 3 ? IRON.tile_view(part, a, 16) : IRON.tile_view(part, a, 32)
+    x = Cursor ? vload(Vec{16, Int32}, IRON.cursor(v, 0)) : vload(Vec{16, Int32}, IRON.tile_view(part, v, 0), 1)
+    vstore!(x, b, 1)
+    return nothing
+end
+
+# The lanes of `a` plus those of `b`, 32 at a time, through cursors.
+function adds_through_cursors!(a, b, c)
+    vstore!(vload(Vec{32, BFloat16}, IRON.cursor(a, 0)) + vload(Vec{32, BFloat16}, IRON.cursor(b, 0)), IRON.cursor(c, 0))
+    return nothing
+end
+
+function copies_wide_cursor!(a, b, c)
+    vstore!(vload(Vec{32, Int32}, IRON.cursor(a, 16)), IRON.cursor(c, 16))
+    return nothing
+end
+
 # A core program: hold one output tile across `KT` input pairs.
 function accumulate_core(a, b, c, ::Val{KT}) where {KT}
     ct = acquire!(c)
@@ -317,6 +338,46 @@ end
     @test count("vector.contract", ir) == 1
     T16 = Tile{Int16, Tuple{8, 8}}
     @test_throws "no transpose for" lower(wide_transpose, Tuple{T16, T16})
+end
+
+# The code of a core that calls `kernel` with two tiles `T` of input and one of output.
+function core_code(kernel, T)
+    fa, fb, fc = ObjectFifo{T}("a"), ObjectFifo{T}("b"), ObjectFifo{T}("c")
+    rt = Runtime()
+    start!(rt, Worker(kernel, [consumer(fa), consumer(fb), producer(fc)]))
+    fill!(rt, producer(fa), 1)
+    fill!(rt, producer(fb), 2)
+    drain!(rt, consumer(fc), 3)
+    return generate_mlir(Program(npu2, rt, [T, T, T]))
+end
+
+@testset "cursors and views of tiles" begin
+    # `aiecc` would take a store that says nothing of its alignment apart.
+    ir = core_code(adds_through_cursors!, Tile{BFloat16, Tuple{32}})
+    @test count("llvm.load", ir) == 2 && count(r"\"llvm.store\".*alignment = 64", ir) == 1
+    # Of a vector of two registers only one is known to be aligned.
+    ir = core_code(copies_wide_cursor!, Tile{Int32, Tuple{128, 2}})
+    @test count(r"\"llvm\.(load|store)\".*alignment = 64 ", ir) == count(r"llvm\.(load|store)", ir) == 2
+
+    # A view whose place in its buffer is lost is refused.
+    for cursors in (true, false)
+        fa, fb = ObjectFifo{Tile{Int32, Tuple{64}}}("a"), ObjectFifo{Tile{Int32, Tuple{16}}}("b")
+        rt = Runtime()
+        start!(rt, Worker(cursors ? (a, b) -> chosen_view!(a, b, true) : (a, b) -> chosen_view!(a, b, false), [consumer(fa), producer(fb)]))
+        fill!(rt, producer(fa), 1)
+        drain!(rt, consumer(fb), 2)
+        @test_throws "place of a view" generate_mlir(Program(npu2, rt, [Tile{Int32, Tuple{64}}, Tile{Int32, Tuple{16}}]))
+    end
+    # So is one that is not within its tile, or of other elements.
+    T = Tile{Int32, Tuple{32}}
+    @test_throws "does not lie within a tile of 32" core_code(T) do a, b, c
+        IRON.tile_view(Tile{Int32, Tuple{16}}, c, 24)[1] = a[1]
+        return nothing
+    end
+    @test_throws "has elements of that type" core_code(T) do a, b, c
+        IRON.tile_view(Tile{Float32, Tuple{16}}, c, 0)[1] = 1.0f0
+        return nothing
+    end
 end
 
 @testset "multi-tile designs" begin

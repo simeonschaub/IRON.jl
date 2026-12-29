@@ -24,6 +24,35 @@ npu_present() = get(ENV, "IRON_TEST_NPU", "1") != "0" && isdir("/dev/accel") &&
 # A 7-bit microfloat, for packed storage with a single spare bit per byte.
 Microfloats.@microfloat Float7_E3M3FN exponent = 3 significand = 3 nonfinite = Microfloats.FiniteOnly
 
+# Copies parts of a tile through cursors of views: the second quarter of `a` through a view of a
+# view, and the part that `b` has the number of, which the core computes, into parts of `o`.
+function moves_parts!(a::Tile{Int32, Tuple{64}}, b::Tile{Int32, Tuple{16}}, o::Tile{Int32, Tuple{64}})
+    part = Tile{Int32, Tuple{16}}
+    half = IRON.tile_view(Tile{Int32, Tuple{32}}, a, 0)
+    n = Int(@inbounds b[1])
+    vstore!(vload(Vec{64, Int32}, IRON.cursor(a, 0)) * Int32(0), IRON.cursor(o, 0))
+    vstore!(vload(Vec{16, Int32}, IRON.cursor(IRON.tile_view(part, half, 16), 0)), IRON.cursor(IRON.tile_view(part, o, 32), 0))
+    vstore!(vload(Vec{16, Int32}, IRON.cursor(IRON.tile_view(part, a, 16 * n), 0)), IRON.cursor(IRON.tile_view(part, o, 16 * n), 0))
+    return nothing
+end
+
+# The sums of the columns of `a`, read through a cursor that a loop carries, with a step that is
+# a constant and one that the core reads from `b`.
+function sums_columns!(a::Tile{Int32, Tuple{32, 4}}, b::Tile{Int32, Tuple{16}}, o::Tile{Int32, Tuple{32}})
+    n = Int(@inbounds b[1])
+    p, q = IRON.cursor(a, 0), IRON.cursor(o, 0)
+    for _ in 1:2
+        sum, column = zero(Vec{16, Int32}), p
+        for _ in 1:4
+            sum += vload(Vec{16, Int32}, column)
+            column = IRON.stepped(column, n)
+        end
+        vstore!(sum, q)
+        p, q = IRON.stepped(p, 16), IRON.stepped(q, 16)
+    end
+    return nothing
+end
+
 function max_window!(a::Tile{Int32, Tuple{64}}, o::Tile{Int32, Tuple{64}})
     V = Vec{16, Int32}
     w = vwindow(vload(V, a, 1), vload(V, a, 17), 3)
@@ -1865,6 +1894,14 @@ end
         w = zeros(Float32, 16, 16)
         run_kernel(matmul_vec!, Tuple{A, A, C}, u, v, w)
         @test w == Float32.(u) * Float32.(v)
+
+        # Views of tiles, and cursors in them and carried by loops.
+        a, o = Int32.(1:64), zeros(Int32, 64)
+        run_kernel(moves_parts!, Tuple{Tile{Int32, Tuple{64}}, Tile{Int32, Tuple{16}}, Tile{Int32, Tuple{64}}}, a, fill(Int32(3), 16), o; core = true)
+        @test o == [zeros(Int32, 32); a[17:32]; a[49:64]]
+        a, o = reshape(Int32.(1:128), 32, 4), zeros(Int32, 32)
+        run_kernel(sums_columns!, Tuple{Tile{Int32, Tuple{32, 4}}, Tile{Int32, Tuple{16}}, Tile{Int32, Tuple{32}}}, a, fill(Int32(32), 16), o; core = true)
+        @test o == vec(sum(a; dims = 2))
 
         # The FP8 vector kernel is checked as MLIR above but cannot be run here:
         # lowering `vector<16xf8E4M3FN>` to LLVM asks x86's DataLayout for the

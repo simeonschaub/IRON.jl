@@ -97,6 +97,18 @@ function jit_kernel(@nospecialize(f), @nospecialize(argtypes); core::Bool = fals
     return engine, fptr
 end
 
+# The bytes that the address of a tile is a multiple of: those of the longest vector, so that
+# loads through a `Cursor` are aligned as on a core.
+const TILE_ALIGNMENT = 256
+
+# A copy of `A` at such an address, and the memory that it is in, which has to be kept.
+function aligned_copy(A::AbstractArray{T}) where {T}
+    memory = Vector{UInt8}(undef, sizeof(T) * length(A) + TILE_ALIGNMENT)
+    start = pointer(memory) + mod(-Int(pointer(memory)), TILE_ALIGNMENT)
+    copied = unsafe_wrap(Array, Ptr{T}(start), size(A))
+    return copyto!(copied, A), memory
+end
+
 """
     run_kernel(f, argtypes, arrays...; keywords...) -> nothing
 
@@ -105,12 +117,13 @@ logical layout. Outputs are updated in place. The keywords are those of `jit_ker
 """
 function run_kernel(@nospecialize(f), @nospecialize(argtypes), arrays::AbstractArray...; keywords...)
     engine, fptr = jit_kernel(f, argtypes; keywords...)
-    storage = [copy(A) for A in arrays]
+    copies = map(aligned_copy, arrays)
+    storage = map(first, copies)
     descriptors = [
         Ref(descriptor(s, size(A))) for (s, A) in zip(storage, arrays)
     ]
 
-    GC.@preserve engine storage descriptors begin
+    GC.@preserve engine copies descriptors begin
         ptrs = [Base.unsafe_convert(Ptr{Cvoid}, d) for d in descriptors]
         if length(ptrs) == 2
             @ccall $fptr(ptrs[1]::Ptr{Cvoid}, ptrs[2]::Ptr{Cvoid})::Cvoid

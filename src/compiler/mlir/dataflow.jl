@@ -688,8 +688,15 @@ mutable struct CoreContext
     # The names of the core's endpoints that have others than their FIFOs, by the
     # FIFO's: those that a memory tile's program feeds (see `kept_endpoint`).
     const endpoints::Dict{String, String}
+    # The views of tiles that the code of the core has made (see `tile_view`): for the MLIR
+    # value of each, the buffer it is a view of and the offset of its first element
+    # in that buffer, an `Int` or an MLIR value. A `memref.reinterpret_cast` places its
+    # result from the start of a buffer, not from the start of the memref it is
+    # given, so a view of a view is made from the buffer.
+    const views::Dict{IR.Value, Tuple{IR.Value, Any}}
 end
-CoreContext(design::DesignContext, endpoints = Dict{String, String}()) = CoreContext(design, false, endpoints)
+CoreContext(design::DesignContext, endpoints = Dict{String, String}()) =
+    CoreContext(design, false, endpoints, Dict{IR.Value, Tuple{IR.Value, Any}}())
 
 # The core body of a worker: an unbounded scf.for, so the core loops forever and is
 # paced by FIFO backpressure. Each iteration either acquires one tile per endpoint,
@@ -1011,5 +1018,13 @@ function generate_mlir(p::Program; canonicalize::Bool = true, ctx::IR.Context = 
     )
     canonicalize && canonicalize!(mod, ctx)
 
-    return replace(string(IR.Operation(mod)), "\"$EXTERNAL_CALL\"" => "\"func.call\"")
+    # The MLIR of this process and the newer one of `aiecc` write the alignment of an
+    # `llvm.load` or `llvm.store` in two ways. Both read the generic form of the operation.
+    return replace(
+        string(IR.Operation(mod)), "\"$EXTERNAL_CALL\"" => "\"func.call\"",
+        r"llvm\.load (%\S+) \{(alignment = \d+ : i64)\} : (\S+) -> (.*)" =>
+            s"\"llvm.load\"(\1) <{\2, ordering = 0 : i64}> : (\3) -> \4",
+        r"llvm\.store (%\S+), (%\S+) \{(alignment = \d+ : i64)\} : (.*)" =>
+            s"\"llvm.store\"(\1, \2) <{\3, ordering = 0 : i64}> : (\4) -> ()",
+    )
 end

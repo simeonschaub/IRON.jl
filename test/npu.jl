@@ -763,6 +763,14 @@ if npu_present()
             @test all(((i, j),) -> o[i] == a[j], offset_results(12))
         end
 
+        @testset "cursors of views" begin
+            a = Int32.(1:64)
+            c = run_on_npu(moves_parts!, a, fill(Int32(3), 16), Tile{Int32, Tuple{64}})
+            @test c == [zeros(Int32, 32); a[17:32]; a[49:64]]
+            a = reshape(Int32.(1:128), 32, 4)
+            @test run_on_npu(sums_columns!, a, fill(Int32(32), 16), Tile{Int32, Tuple{32}}) == vec(sum(a; dims = 2))
+        end
+
         @testset "subtracting a widened vector" begin
             # Small integers: aligning either operand to the other drops no
             # bits, so the core's adder, which does not round correctly, is

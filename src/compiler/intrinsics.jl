@@ -127,9 +127,169 @@ function check_vector_alignment(@nospecialize(tile), @nospecialize(V), indices)
     return nothing
 end
 
+# --- views of tiles -----------------------------------------------------------
+
+# The memref type of a tile of type `T` that starts `offset` elements into a
+# buffer: contiguous where it starts with it, and strided, with the strides of
+# its own dimensions, from an offset that is not zero. `offset` is `nothing`
+# where it is known at run time only.
+function view_type(ctx::IR.Context, @nospecialize(T::Type{<:Tile}), offset::Union{Int, Nothing})
+    offset === 0 && return memref_type(ctx, T)
+    dims = reverse(Int[size(T)...])
+    strides = reverse(cumprod(Int[1; collect(Int, size(T))[1:(end - 1)]]))
+    return parse(
+        IR.Type,
+        "memref<$(join(dims, "x"))x$(mlir_eltype(ctx, eltype(T))), \
+        strided<[$(join(strides, ", "))], offset: $(something(offset, "?"))>>";
+        context = ctx,
+    )
+end
+
+"""
+    emit_view!(kc, block, T, source, offset) -> IR.Value
+
+The MLIR value of the tile of type `T` that starts `offset` elements, an `Int`
+or an MLIR value of type `index`, into the tile `source`. It is made from the
+buffer `source` is in, with the offsets added up (see `CoreContext`).
+"""
+function emit_view!(kc::KernelContext, block::IR.Block, @nospecialize(T::Type{<:Tile}), source::IR.Value, offset)
+    ctx = kc.ctx
+    in_core(kc) || throw(KernelError("a view of a tile is compiled in the core of a design only"))
+    base, before = view_base(kc, source)
+    total = if before isa Int && offset isa Int
+        before + offset
+    elseif before === 0
+        offset
+    elseif offset === 0
+        before
+    else
+        a = before isa Int ? lookup!(kc, block, before) : before
+        b = offset isa Int ? lookup!(kc, block, offset) : offset
+        push_result!(block, arith.addi(a, b; result = IR.type(a), location = loc(ctx)))
+    end
+    dims = reverse(Int[size(T)...])
+    strides = reverse(cumprod(Int[1; collect(Int, size(T))[1:(end - 1)]]))
+    i64s(v) = IR.Attribute(API.mlirDenseI64ArrayGet(ctx, length(v), collect(Int64, v)))
+    i32s(v) = IR.Attribute(API.mlirDenseI32ArrayGet(ctx, length(v), collect(Int32, v)))
+    static = total isa Int
+    op = create_op(
+        "memref.reinterpret_cast", loc(ctx);
+        operands = static ? IR.Value[base] : IR.Value[base, total],
+        results = IR.Type[view_type(ctx, T, static ? total : nothing)],
+        properties = [
+            # An offset that is an operand is marked by the smallest `Int64`.
+            "static_offsets" => i64s([static ? total : typemin(Int64)]),
+            "static_sizes" => i64s(dims), "static_strides" => i64s(strides),
+            "operandSegmentSizes" => i32s([1, static ? 0 : 1, 0, 0]),
+        ],
+    )
+    push!(block, op)
+    view = IR.result(op, 1)
+    kc.core.views[view] = (base, total)
+    return view
+end
+
+function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(tile_view), ops)
+    S = value_type(kc, ops[2])
+    (T isa DataType && S isa DataType && S <: Tile) ||
+        throw(KernelError("a view of a $S as a $T: both are tiles of constant sizes"))
+    eltype(T) === eltype(S) ||
+        throw(KernelError("a view of a tile of $(eltype(S)) has elements of that type, not of $(eltype(T))"))
+    source = lookup!(kc, block, ops[2])
+    offset = ops[3]
+    if offset isa Integer
+        0 <= offset && offset + length(T) <= length(S) || throw(
+            KernelError("a view of $(length(T)) elements from element $offset on does not lie within a tile of $(length(S))")
+        )
+        return emit_view!(kc, block, T, source, Int(offset))
+    end
+    return emit_view!(kc, block, T, source, lookup!(kc, block, offset))
+end
+
+# --- cursors ------------------------------------------------------------------
+
+function pointer_type(ctx::IR.Context)
+    IR.get_or_load_dialect!("llvm"; context = ctx)
+    return parse(IR.Type, "!llvm.ptr"; context = ctx)
+end
+
+# `n` as the 64-bit integer that pointers are computed with.
+pointer_offset!(ctx::IR.Context, block::IR.Block, n::IR.Value) =
+    push_result!(block, arith.index_cast(n; out = parse(IR.Type, "i64"; context = ctx), location = loc(ctx)))
+
+# The pointer `n` elements of `T` after `p`. A constant is part of the operation, which is
+# what makes a load and the step after it one instruction.
+function pointer_step!(kc::KernelContext, block::IR.Block, p::IR.Value, n, ::Type{T}) where {T}
+    ctx = kc.ctx
+    constant = n isa Integer
+    index = constant ? Int32(n * sizeof(T)) : STEP_OPERAND
+    operands = constant ? IR.Value[p] : IR.Value[p, pointer_offset!(ctx, block, n isa IR.Value ? n : lookup!(kc, block, n))]
+    return push_result!(block, pointer_step_op(ctx, operands, index, constant ? "i8" : "i$(8 * sizeof(T))"))
+end
+
+# What stands for an operand among the constant steps of a `llvm.getelementptr`.
+const STEP_OPERAND = typemin(Int32)
+
+# `operands` are the pointer and, if `index` is `STEP_OPERAND`, the number of elements to step.
+pointer_step_op(ctx::IR.Context, operands::Vector{IR.Value}, index::Int32, element::String) = create_op(
+    "llvm.getelementptr", loc(ctx); operands, results = IR.Type[pointer_type(ctx)],
+    properties = [
+        "rawConstantIndices" => parse(IR.Attribute, "array<i32: $index>"; context = ctx),
+        "elem_type" => parse(IR.Attribute, element; context = ctx),
+    ],
+)
+
+# The bytes that the address of an access to lanes of `type` is a multiple of.
+lane_alignment(type::IR.Type) = min(64, prod(size(type)) * something(element_bytes(type), 1))
+
+# The bytes of an element of the vectors `type`, or `nothing` for one that is not whole bytes or
+# of a type that is none of MLIR's own.
+function element_bytes(type::IR.Type)
+    element = eltype(type)
+    bits = API.mlirTypeIsAInteger(element) ? IR.bitwidth(element) :
+        API.mlirTypeIsAFloat(element) ? API.mlirFloatTypeGetWidth(element) : 1
+    return bits % 8 == 0 ? Int(bits ÷ 8) : nothing
+end
+
+# A load and a store of the lanes of a vector at a pointer, which is a multiple of
+# `lane_alignment`. Both say so. Where a load says nothing it promises the alignment of its
+# type, 128 bytes for two registers. Where a store says nothing `aiecc` goes by the element,
+# and takes the store of a vector of two halves apart into one of each element.
+pointer_load(ctx::IR.Context, pointer::IR.Value, type::IR.Type, at) = create_op(
+    "llvm.load", at; operands = IR.Value[pointer], results = IR.Type[type], properties = [stated_alignment(ctx, type)],
+)
+pointer_store(ctx::IR.Context, value::IR.Value, pointer::IR.Value, at) = create_op(
+    "llvm.store", at; operands = IR.Value[value, pointer],
+    properties = [stated_alignment(ctx, IR.type(value))],
+)
+stated_alignment(ctx::IR.Context, type::IR.Type) =
+    "alignment" => parse(IR.Attribute, "$(lane_alignment(type)) : i64"; context = ctx)
+
+function emit_intrinsic!(kc::KernelContext, block::IR.Block, C, ::typeof(cursor), ops)
+    ctx = kc.ctx
+    address = push_result!(
+        block, memref.extract_aligned_pointer_as_index(
+            lookup!(kc, block, ops[1]); aligned_pointer = IR.IndexType(; context = ctx), location = loc(ctx),
+        )
+    )
+    start = push_result!(
+        block, create_op("llvm.inttoptr", loc(ctx); operands = IR.Value[pointer_offset!(ctx, block, address)], results = IR.Type[pointer_type(ctx)])
+    )
+    # The aligned pointer of a view is that of the buffer it is a view of.
+    _, offset = view_base(kc, lookup!(kc, block, ops[1]))
+    offset === 0 || (start = pointer_step!(kc, block, start, offset, C.parameters[1]))
+    return pointer_step!(kc, block, start, ops[2], C.parameters[1])
+end
+
+emit_intrinsic!(kc::KernelContext, block::IR.Block, C, ::typeof(stepped), ops) =
+    pointer_step!(kc, block, lookup!(kc, block, ops[1]), ops[2], C.parameters[1])
+
 # --- vector memory ------------------------------------------------------------
 
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, V, ::typeof(vload), ops)
+    if value_type(kc, ops[2]) <: Cursor
+        return push_result!(block, pointer_load(kc.ctx, lookup!(kc, block, ops[2]), mlir_type(kc.ctx, V), loc(kc.ctx)))
+    end
     # The first operand is the vector type, known from the result.
     tile = lookup!(kc, block, ops[2])
     check_vector_alignment(value_type(kc, ops[2]), V, @view ops[3:end])
@@ -143,6 +303,10 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vstore!
     value = lookup!(kc, block, ops[1])
     tile = lookup!(kc, block, ops[2])
     V, stored = value_type(kc, ops[1]), value_type(kc, ops[2])
+    if stored <: Cursor
+        push!(block, pointer_store(kc.ctx, value, tile, loc(kc.ctx)))
+        return nothing
+    end
     mlir_type(kc.ctx, eltype(V)) == mlir_type(kc.ctx, eltype(stored)) || kernel_error(
         "`vstore!` of a $(latest_string(V)) into a tile of $(latest_string(eltype(stored))): convert the lanes first, as `Vec{$(lanes(V)), $(latest_string(eltype(stored)))}(v)` does"
     )
