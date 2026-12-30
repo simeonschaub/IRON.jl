@@ -105,7 +105,7 @@ end
         # What `fmha!` launches for these shapes: whole tiles of keys, a causal one, and shared keys.
         for (queries, keys, group, causal) in ((128, 128, 1, false), (256, 128, 1, true), (128, 100, 2, false))
             q, k = host_array(zeros(BFloat16, 64, queries, 8)), host_array(zeros(BFloat16, 64, keys, 8 ÷ group))
-            args = (q, k, k, q, 0.125f0, 0, 0, causal ? 1 : queries ÷ 128, cld(keys, 32), map(nt.Constant, (64, 32, 32, group, causal, keys % 32 == 0))...)
+            args = (q, k, k, q, 0.125f0, 0, 1, causal ? 1 : queries ÷ 128, cld(keys, 32), map(nt.Constant, (64, 32, 32, group, causal, keys % 32 == 0))...)
             report = sprint(io -> nt.report(io, TileExamples.fmha_kernel, args...; grid = (4, group, 8 ÷ group)))
             # The keys arrive as they are stored, and the core turns them.
             @test occursin("64x32x1", report)

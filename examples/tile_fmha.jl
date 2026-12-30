@@ -24,7 +24,7 @@ const INV_LOG_2 = Float32(1.0 / log(2.0))
 const CORES = 4    # of a column, which share the keys of a head
 
 function fmha_kernel(
-        Q, K, V, Out, qk_scale::Float32, input_pos::Int, rounds_before::Int, rounds::Int, k_blocks::Int,
+        Q, K, V, Out, qk_scale::Float32, input_pos::Int, first_round::Int, last_round::Int, k_blocks::Int,
         TILE_D::Int, TILE_M::Int, TILE_N::Int, QUERY_GROUP_SIZE::Int, CAUSAL::Bool, EVEN_K::Bool,
     )
     T = eltype(Q)
@@ -35,8 +35,8 @@ function fmha_kernel(
     offs_n_tile = reshape(nt.arange(TILE_N; start = 0), (TILE_N, 1))
     k_seqlen = size(K, 2)
 
-    for round in 1:rounds
-        idx_x = CORES * (rounds_before + round - 1) + nt.bid(1)    # the tile of queries
+    for round in first_round:last_round
+        idx_x = CORES * (round - 1) + nt.bid(1)           # the tile of queries
         offs_m = (idx_x - 1) * TILE_M + input_pos .+ offs_m_tile
 
         # The largest score, the sum of the weights, and the weighted values so far.
@@ -89,9 +89,10 @@ end
 function fmha_rounds!(Q, K, V, Out, qk_scale, input_pos, grid, tile_m, tile_n, causal, constants)
     rounds = cld(size(Q, 2), CORES * tile_m)
     at_once = causal ? 1 : rounds
-    for before in 0:at_once:(rounds - 1)
-        seen = causal ? min(size(K, 2), input_pos + CORES * tile_m * (before + 1)) : size(K, 2)
-        @tile grid = grid fmha_kernel(Q, K, V, Out, qk_scale, input_pos, before, at_once, cld(seen, tile_n), constants...)
+    for first_round in 1:at_once:rounds
+        last_round = first_round + at_once - 1
+        seen = causal ? min(size(K, 2), input_pos + CORES * tile_m * last_round) : size(K, 2)
+        @tile grid = grid fmha_kernel(Q, K, V, Out, qk_scale, input_pos, first_round, last_round, cld(seen, tile_n), constants...)
     end
     return nothing
 end
