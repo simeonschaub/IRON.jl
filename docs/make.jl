@@ -39,6 +39,7 @@ makedocs(;
                 "devdocs/internals/index.md",
                 "devdocs/internals/compiler.md",
                 "devdocs/internals/dataflow.md",
+                "devdocs/internals/tile.md",
                 "devdocs/internals/fusion.md",
                 "devdocs/internals/linalg.md",
                 "devdocs/internals/conv.md",
