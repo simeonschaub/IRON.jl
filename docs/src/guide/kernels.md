@@ -202,6 +202,7 @@ except for the sign of a zero.
 | `copysign` | operations on the bits; exact | the same, 16 or 32 lanes |
 | `sign` | selects by the integers ordered like the floats; a NaN gives `1` or `-1` | compares, 16 or 32 lanes; exact |
 | `<`, `<=`, `==`, `!=` with `ifelse` | compare integers that are ordered like the floats, select bits; a NaN is ordered by its bits | the unit's comparisons, 16 or 32 lanes; no `!=` |
+| `isnan`, `isinf`, `isfinite` with `ifelse` | compare the bits; exact | the same, 16, 32 or 64 lanes |
 | `max`, `min`, `clamp` | integer `max` and `min` of the same integers; do not propagate a NaN | the unit's, 16 or 32 lanes |
 | `NNlib.relu` | integer `max` of the bits and zero, exact; a NaN stays one, or gives zero if its sign bit is set; that of `Inf - Inf` on a core has none | the unit's `max`, 16 or 32 lanes; a NaN stays one |
 | `x + y`, `x - y` | the unit's adder, within 1.5 last places of the larger operand | the nearest `BFloat16` to the sum, 16 or 32 lanes; a product among the operands is not rounded before it is added |
@@ -267,7 +268,7 @@ elements in place of 4489:
 Write `0.5f0 .* a` in the broadcast: in a function of one element `0.5f0 * x` is a `Float32`,
 whose `tanh` stays accurate.
 
-Four things differ from the host:
+Five things differ from the host:
 
 - The negation of a zero is a positive zero, and other functions may give a zero
   of the other sign too. `copysign` keeps the sign.
@@ -281,6 +282,10 @@ Four things differ from the host:
   infinities as the host does, and `exp2` gives zero and infinity for them. `exp` gives
   the value at the end of its range. So scale the scores of a softmax before a mask
   makes some of them `-Inf`, not after.
+- `max` and `min` do not propagate a NaN. Both this and the products of `Float32` as on
+  the host would take several times as long. Where a kernel can meet such numbers and
+  they matter, it says what it wants, as in `ifelse.(isnan.(a), a, max.(a, b))` or
+  `ifelse.(isinf.(a), a, a .* scale)` for a positive `scale`.
 - Nothing is an error: `sqrt` of a negative lane is a NaN, and a float that an
   integer type cannot hold converts to an unspecified integer.
 

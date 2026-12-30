@@ -958,6 +958,20 @@ if npu_present()
             @test only(on_lanes(((x, y) -> Vec{16, BFloat16}(x),), 16, n, n, BFloat16)) == BFloat16.(Float32.(n))
         end
 
+        @testset "NaNs and infinities that a kernel asks for" begin
+            fs = (
+                (x, y) -> ifelse(isnan(x), y, x), (x, y) -> ifelse(isinf(x), y, x), (x, y) -> ifelse(isfinite(x), x, y),
+                (x, y) -> ifelse(isnan(x), x, ifelse(isnan(y), y, max(x, y))),
+            )
+            for (T, lanes) in ((Float32, (16,)), (BFloat16, (16, 32))), N in lanes
+                x = repeat(T[NaN, -NaN, Inf, -Inf, 0, 1, -1, floatmax(T), -floatmax(T), 0.5, 100, -3, 2, -2, 7, 8], 8)
+                y = circshift(x, 5)
+                for (got, f) in zip(on_lanes(fs, N, x, y), fs)
+                    @test isequal(got, f.(x, y))
+                end
+            end
+        end
+
         @testset "integer lanes" begin
             for (T, N) in ((Int32, 16), (Int16, 32), (UInt32, 16))
                 x, y = rand(rng, T, 64), rand(rng, T, 64)

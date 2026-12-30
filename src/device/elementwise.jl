@@ -176,6 +176,24 @@ function Base.ifelse(mask::Vec{N, Bool}, a::Union{Vec{N}, Number}, b::Union{Vec{
 end
 
 """
+    isnan(v::Vec)
+    isinf(v::Vec)
+    isfinite(v::Vec)
+
+Whether each lane of `Float32` or `BFloat16` is a NaN, an infinity or neither, from its
+bits, as a mask for `ifelse`: 16 lanes, or 32 or 64 of `BFloat16`.
+"""
+Base.isnan(x::Vec{N, T}) where {N, T <: UnitFloat} = vlt(infinite_bits(x), magnitude_bits(x))
+Base.isinf(x::Vec{N, T}) where {N, T <: UnitFloat} = veq(magnitude_bits(x), infinite_bits(x))
+Base.isfinite(x::Vec{N, T}) where {N, T <: UnitFloat} = vlt(magnitude_bits(x), infinite_bits(x))
+# Sixteen integers of 16 bits do not compare.
+for f in (:isnan, :isinf, :isfinite)
+    @eval Base.$f(x::Vec{16, BFloat16}) = $f(Vec{16, Float32}(x))
+end
+magnitude_bits(x::Vec{N, T}) where {N, T} = vreinterpret(Vec{N, lane_bits(T)}, x) & typemax(lane_bits(T))
+infinite_bits(::Vec{N, T}) where {N, T} = Vec{N, lane_bits(T)}(reinterpret(lane_bits(T), T(Inf)))
+
+"""
     clamp(v::Vec, low, high)
 
 The lanes of `v` limited to `low` and `high`, which are vectors or numbers:

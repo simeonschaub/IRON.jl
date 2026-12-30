@@ -389,6 +389,9 @@ end
         @test count("vector.fma", lanewise(x -> muladd(x, x, 1), Float32, 16)) == 8
         @test count("vector.fma", lanewise(x -> fma(2, x, x), Float32, 16)) == 3
         @test logistic(0.0f0) == 0.5f0 && inverse_sqrt(4.0f0) == 0.5f0
+        for f in (isnan, isinf, isfinite), (T, N) in ((Float32, 16), (BFloat16, 16), (BFloat16, 32), (BFloat16, 64))
+            @test occursin("cmp", lanewise(x -> ifelse(f(x), zero(x), x), T, N))
+        end
         # NNlib's names of them, which IRON's extension defines for lanes: its `tanh_fast`
         # is `@fastmath tanh` of `Float32`.
         @test lanewise(NNlib.sigmoid, Float32, 16) == lanewise(NNlib.sigmoid_fast, Float32, 16) == lanewise(logistic, Float32, 16)

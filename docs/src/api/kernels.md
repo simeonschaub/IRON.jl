@@ -50,6 +50,7 @@ Base.copysign(::Vec{N, T}, ::Vec{N, T}) where {N, T <: IRON.UnitFloat}
 Base.sign(::Vec{N, T}) where {N, T <: Signed}
 Base.:<(::Vec{N, T}, ::Vec{N, T}) where {N, T}
 Base.ifelse(::Vec{N, Bool}, ::Vec{N, T}, ::Vec{N, T}) where {N, T}
+Base.isnan(::Vec{N, T}) where {N, T <: IRON.UnitFloat}
 Base.clamp(::Vec, ::Any, ::Any)
 Base.clamp(::Vec{N, S}, ::Type{T}) where {N, S <: Signed, T <: Signed}
 Base.rem(::Vec{N, S}, ::Type{T}) where {N, S <: Integer, T <: Integer}
