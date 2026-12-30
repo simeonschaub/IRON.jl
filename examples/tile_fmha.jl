@@ -21,6 +21,7 @@ import IRON.NPUTile as nt
 using BFloat16s: BFloat16
 
 const INV_LOG_2 = Float32(1.0 / log(2.0))
+const CORES = 4    # of a column, which share the keys of a head
 
 function fmha_kernel(
         Q, K, V, Out, qk_scale::Float32, input_pos::Int, rounds::Int,
@@ -35,7 +36,7 @@ function fmha_kernel(
 
     for group in 1:QUERY_GROUP_SIZE, round in 1:rounds
         head_idx = (off_kv_h - 1) * QUERY_GROUP_SIZE + group
-        idx_x = 4 * (round - 1) + nt.bid(1)               # the tile of queries
+        idx_x = CORES * (round - 1) + nt.bid(1)           # the tile of queries
         offs_m = (idx_x - 1) * TILE_M + input_pos .+ offs_m_tile
 
         # The largest score, the sum of the weights, and the weighted values so far.
@@ -82,33 +83,33 @@ function fmha!(Out, Q, K, V; qk_scale = 1 / sqrt(Float32(size(Q, 1))), input_pos
     D_k, SeqLen_Q, Heads, Batch = size(Q)
     SeqLen_KV, KV_Heads = size(K, 2), size(K, 3)
     heads_in_a_row(A) = reshape(A, size(A, 1), size(A, 2), :)
-    @npu grid = (4, KV_Heads * Batch) fmha_kernel(
-        map(heads_in_a_row, (Q, K, V, Out))..., qk_scale, input_pos, cld(SeqLen_Q, 4 * tile_m),
+    @npu grid = (CORES, KV_Heads * Batch) fmha_kernel(
+        map(heads_in_a_row, (Q, K, V, Out))..., qk_scale, input_pos, cld(SeqLen_Q, CORES * tile_m),
         nt.Constant(D_k), nt.Constant(tile_m), nt.Constant(tile_n), nt.Constant(Heads ÷ KV_Heads),
         nt.Constant(causal), nt.Constant(SeqLen_KV % tile_n == 0),
     )
     return Out
 end
 
-function ref_fmha(Q, K, V; causal = false)
+function ref_fmha(Q, K, V; qk_scale = 1 / sqrt(Float32(size(Q, 1))), input_pos = 0, causal = false)
     Q, K, V = Float32.(Q), Float32.(K), Float32.(V)
     Out = similar(Q)
     for b in axes(Q, 4), h in axes(Q, 3)
         kh = cld(h, size(Q, 3) ÷ size(K, 3))
-        scores = K[:, :, kh, b]' * Q[:, :, h, b] ./ sqrt(Float32(size(Q, 1)))
-        causal && (scores[[n > m for n in axes(scores, 1), m in axes(scores, 2)]] .= -Inf32)
+        scores = K[:, :, kh, b]' * Q[:, :, h, b] .* qk_scale
+        causal && (scores[[n > m + input_pos for n in axes(scores, 1), m in axes(scores, 2)]] .= -Inf32)
         weights = exp.(scores .- maximum(scores; dims = 1))
         Out[:, :, h, b] = V[:, :, kh, b] * (weights ./ sum(weights; dims = 1))
     end
     return Out
 end
 
-function test_fmha(batch, heads, seq_q, seq_kv, d; causal = false, query_group_size = 1)
+function test_fmha(batch, heads, seq_q, seq_kv, d; query_group_size = 1, options...)
     random(length, heads) = rand(BFloat16, d, length, heads, batch) .- BFloat16(0.5)
     Q, K, V = random(seq_q, heads), random(seq_kv, heads ÷ query_group_size), random(seq_kv, heads ÷ query_group_size)
-    out = fmha!(NPUArray(zeros(BFloat16, size(Q))), map(NPUArray, (Q, K, V))...; causal)
-    @assert isapprox(Float32.(Array(out)), ref_fmha(Q, K, V; causal); rtol = 1.0e-2, atol = 1.0e-3)
-    return println("B=$batch H=$heads M=$seq_q N=$seq_kv D=$d causal=$causal: passed")
+    out = fmha!(NPUArray(zeros(BFloat16, size(Q))), map(NPUArray, (Q, K, V))...; options...)
+    @assert isapprox(Float32.(Array(out)), ref_fmha(Q, K, V; options...); rtol = 1.0e-2, atol = 1.0e-3)
+    return println("B=$batch H=$heads M=$seq_q N=$seq_kv D=$d $(NamedTuple(options)): passed")
 end
 
 if abspath(PROGRAM_FILE) == @__FILE__

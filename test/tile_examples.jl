@@ -101,6 +101,17 @@ end
         @test occursin("has no tile sizes of its own", message) && occursin("nt.candidate_tiles", message)
     end
 
+    @testset "attention as cuTile.jl's example has it" begin
+        # What `fmha!` launches for these shapes: whole tiles of keys, a causal one, and shared keys.
+        for (queries, keys, group, causal) in ((128, 128, 1, false), (256, 128, 1, true), (128, 100, 2, false))
+            q, k = host_array(zeros(BFloat16, 64, queries, 8)), host_array(zeros(BFloat16, 64, keys, 8 ÷ group))
+            args = (q, k, k, q, 0.125f0, 0, queries ÷ 128, map(nt.Constant, (64, 32, 32, group, causal, keys % 32 == 0))...)
+            report = sprint(io -> nt.report(io, TileExamples.fmha_kernel, args...; grid = (4, 8 ÷ group)))
+            # The keys arrive as they are stored, and the core turns them.
+            @test occursin("64x32x1", report)
+        end
+    end
+
     @testset "what the kernels compile to" begin
         A(n) = nt.TileArray{BFloat16, n}
         plan(f, T) = (kernel = IRON.tile_kernel(f, T); IRON.core_plan(kernel, IRON.design_streams([kernel])))
@@ -131,11 +142,12 @@ if npu_present()
         @testset "attention as cuTile.jl's example has it" begin
             (; test_fmha) = TileExamples
             # Each compares with the host and throws where it differs.
-            quiet(() -> test_fmha(2, 8, 128, 128, 64))
-            quiet(() -> test_fmha(1, 8, 256, 128, 64; causal = true))
+            @test quiet(() -> test_fmha(2, 8, 128, 128, 64; qk_scale = 0.25f0)) === nothing
+            @test quiet(() -> test_fmha(1, 8, 256, 128, 64; causal = true)) === nothing
+            # Queries after 48 others, whose keys they see too.
+            @test quiet(() -> test_fmha(1, 8, 128, 192, 64; causal = true, input_pos = 48)) === nothing
             # Queries that share keys, and keys that are no whole number of tiles.
-            quiet(() -> test_fmha(1, 8, 128, 100, 64; query_group_size = 2))
-            @test true
+            @test quiet(() -> test_fmha(1, 8, 128, 100, 64; query_group_size = 2)) === nothing
         end
 
         @testset "dense layers" begin
