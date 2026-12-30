@@ -259,7 +259,7 @@ end
 # The planner of the stage `dest = x`.
 stage_planner(@nospecialize(x)) = planner(operation_of(x))::StagePlanner
 
-plan_stages(::KernelPlanner, planning, stages, before::Int) = plan_list(stages, before, planning.options.tiles)
+plan_stages(::KernelPlanner, planning, stages, before::Int) = plan_list(planning, stages, before)
 
 # One launch of all of `planned`, or `nothing` if they are not one: one that
 # stays apart, kernels that do not fit one design, or arrays of two of them

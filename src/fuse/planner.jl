@@ -4,21 +4,9 @@
 # `IRON.kernel` and the tiles that the kernel has by default, which is all
 # that a user's operation needs.
 #
-# Lists without products are planned from choices here, the first choice of
-# every stage. Products, convolutions and poolings have a planner of their
-# own (`src/fuse/products.jl`), which estimates and compares its forms.
-
-"""
-    IRON.StageChoice(calls, between = NPUArray[])
-
-One way to run a stage: the `calls` of tile kernels in the order they run, and
-the arrays `between` them, which every run makes anew.
-"""
-struct StageChoice
-    calls::Vector{TileCall}
-    between::Vector{NPUArray}
-end
-StageChoice(calls::Vector{TileCall}) = StageChoice(calls, NPUArray[])
+# Lists without products are planned from choices here, stage by stage (see
+# `picked_choice`). Products, convolutions and poolings have a planner of their
+# own (`src/fuse/products.jl`), which also compares whole launches.
 
 """
     IRON.Asked(; alone)
@@ -35,8 +23,9 @@ Base.show(io::IO, asked::Asked) = print(io, asked.alone ? "alone in its launch" 
 """
     IRON.choices(op, dest, f, asked) -> Vector{StageChoice}
 
-The ways to run the stage `dest = f(op)`, in the order that the operation
-prefers them: `f` is the function of the stage ([`IRON.StageFunction`](@ref)),
+The ways to run the stage `dest = f(op)`, each with an estimate of its `seconds`, or
+all without one in the order that the operation prefers them. The first that compiles and
+fits a core is taken. `f` is the function of the stage ([`IRON.StageFunction`](@ref)),
 and `asked` what the planner asks ([`IRON.Asked`](@ref)). An empty vector says
 that the operation has no kernel for this stage, which is an error.
 
@@ -112,31 +101,33 @@ end
 # The stage `dest = x` as the stages of a launch: itself, or, if it reads what
 # it stores into in another order (see `in_place`), a stage into an array
 # `spare` that every run makes anew and one that copies that into `dest`.
-function stage_steps(dest::NPUArray, @nospecialize(x), alone::Bool)
+function stage_steps(planning, dest::NPUArray, @nospecialize(x), alone::Bool)
     found = stage_choices(dest, x, Asked(; alone))
-    found === nothing || return Any[(dest, x, first(found))], nothing
+    picked(found, x) = picked_choice(planning, found, stage_name(something(operation_of(x), dest)))
+    found === nothing || return Any[(dest, x, picked(found, x))], nothing
     spare = array_like(dest, eltype(dest), size(dest))
     copy = Broadcast.instantiate(Broadcast.broadcasted(identity, spare))
     asked = Asked(; alone = false)
-    return Any[(spare, x, first(stage_choices(spare, x, asked))), (dest, copy, first(stage_choices(dest, copy, asked)))], spare
+    return Any[(spare, x, picked(stage_choices(spare, x, asked), x)), (dest, copy, picked(stage_choices(dest, copy, asked), copy))], spare
 end
 
 """
-    plan_list(stages, before) -> Vector{PlannedLaunch}
+    plan_list(planning, stages, before) -> Vector{PlannedLaunch}
 
 The launches of `stages`, each a `(destination, expression)` without a planner
-of its own: for every stage the first of its choices. `before` numbers of
+of its own: for every stage one of its choices (see `picked_choice`). `before` numbers of
 the list precede those of `stages`. They are one launch, unless an array of a
 stage overlaps one of the stages before it (see [`IRON.may_overlap`](@ref)):
 that stage begins another launch. Arrays that are the same place are one
 array of a launch (see [`IRON.same_place`](@ref)).
 """
-function plan_list(stages, before::Int, options::TileOptions = TileOptions())
+function plan_list(planning, stages, before::Int)
+    options = planning.options.tiles
     planned = PlannedLaunch[]
     arrays, fresh, tile_stages, floats = NPUArray[], Int[], TileStage[], Int[]
     checks, of = Tuple{Vector{Int}, Int}[], Int[]
     for (i, (dest, x)) in enumerate(stages)
-        steps, spare = stage_steps(dest, x, length(stages) == 1)
+        steps, spare = stage_steps(planning, dest, x, length(stages) == 1)
         mine = NPUArray[a for (_, _, choice) in steps for call in choice.calls for a in array_arguments(call)]
         if any(a -> any(b -> may_overlap(a, b), arrays), mine) || reloads_padding(tile_stages, arrays, steps, options)
             # An array of this stage overlaps one of the launch: what the

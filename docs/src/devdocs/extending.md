@@ -146,8 +146,8 @@ What a stage is made of, and what an operation may say about it:
 | [`IRON.choices`](@ref)`(op, dest, f, asked)` | the ways to run the stage | one: the kernel with its default tiles and grid |
 
 **Choices.** An operation that can run with other tiles or another kernel
-gives a [`IRON.StageChoice`](@ref) for each, in the order it prefers them; the
-planner takes the first for now. A choice is the calls of tile kernels of the
+gives a [`IRON.StageChoice`](@ref) for each, in the order it prefers them: the
+planner takes the first that compiles and fits a core. A choice is the calls of tile kernels of the
 stage. A call says its tiles as the last argument, an `nt.Constant`, and its
 grid by keyword; without them `IRON.tile_call` takes those of
 `nt.default_tiles` and `nt.default_grid`:
@@ -165,12 +165,22 @@ function IRON.choices(op::Added, dest::NPUArray, f::IRON.StageFunction, asked::I
 end
 ```
 
+An operation that can estimate what its choices take gives their `seconds`, as matrix
+products do. The planner then tries the one with the least first, whatever their order:
+
+```julia
+IRON.StageChoice(IRON.TileCall[call]; seconds = columns * (2.0e-7 + 1.5e-9 * rows))
+```
+
+Only a comparison is made of the estimates of one stage, so they need not be exact, but
+all of its choices have one or none has: some with and some without are an error.
+If no choice can run, the error says what is wrong with the one that was tried first.
+
 [`IRON.Asked`](@ref) is what the planner asks of every stage of the launch it
 tries (whether the stage is `alone`); an empty vector says that there is no
 kernel for it, which is an error that names what was asked. A choice may also
-give arrays `between` its calls, which every run makes anew. An estimate of
-its own, or a step on the host before every run, is not something a choice
-can give yet.
+give arrays `between` its calls, which every run makes anew. A step on the host
+before every run is not something a choice can give yet.
 
 **Arrays of one buffer.** A stage may store into an array that it reads. A
 broadcast without an operation does so in place; for an operation the planner

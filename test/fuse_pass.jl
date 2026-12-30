@@ -1116,11 +1116,30 @@ end
     dest, x = only(only(lists))
     found = IRON.stage_choices(dest, x)
     @test map(c -> only(c.calls).grid, found) == [(1,), (2,)]
+    # The first is taken, or the one with the shortest estimate where they have one, and one that
+    # cannot run is passed over: here one whose kernel is given a text or a symbol for an array.
+    f = IRON.StageFunction{IRON.Result}((), ())
+    choice_of(args, columns; seconds = nothing) = IRON.StageChoice(
+        IRON.TileCall[IRON.tile_call(IRON.elementwise!, (args..., f, IRON.nt.Constant((16, columns))); grid = (cld(32, columns),))]; seconds,
+    )
+    wide(; seconds...) = choice_of((dest, a), 32; seconds...)
+    narrow(; seconds...) = choice_of((dest, a), 16; seconds...)
+    text(; seconds...) = choice_of((dest, "text"), 32; seconds...)
+    symbol(; seconds...) = choice_of((dest, :symbol), 32; seconds...)
+    picked(choices...) = only(IRON.picked_choice(IRON.Planning(), collect(choices), "`PassChosen`").calls).grid
+    @test picked(wide(), narrow()) == (1,) && picked(narrow(), wide()) == (2,)
+    @test picked(wide(seconds = 2), narrow(seconds = 1)) == (2,)
+    @test picked(wide(seconds = 1), narrow(seconds = 1)) == (1,)
+    @test picked(text(), narrow()) == (2,) && picked(text(seconds = 1), narrow(seconds = 2)) == (2,)
+    @test_throws "1 of the 2 choices of `PassChosen` have no `seconds`" picked(wide(seconds = 2), narrow())
+    @test_throws "`NaN`" picked(wide(seconds = NaN), narrow(seconds = 1))
+    @test_throws r"none of the 2 choices of `PassChosen` can run. The one to prefer: .*String" picked(text(), symbol())
+    @test_throws r"The one to prefer: .*Symbol" picked(text(seconds = 2), symbol(seconds = 1))
     # A launch that cannot be made says what was tried: the kernel and the
     # grid of every stage.
     stored, cube = host_array(BFloat16, 16, 32), host_array(BFloat16, 16, 32)
     _, lists = pass_lists(() -> pass_cube!(stored, cube))
-    planned = only(IRON.plan_list(only(lists), 0))
+    planned = only(IRON.plan_list(IRON.Planning(), only(lists), 0))
     unmade = IRON.unmade_launch(IRON.KernelError("the kernels do not fit", " at a place"), planned.stages)
     @test unmade.at == " at a place" && startswith(unmade.msg, "the kernels do not fit\nTried as one launch")
     @test occursin("`elementwise!` on a grid of 2", unmade.msg)
@@ -1421,19 +1440,19 @@ IRON.nt.default_grid(::typeof(pass_diff!), y, a, b, f, tiles) = (cld(size(a, 2),
     # A `reshape` to the size that the array has is the array: the second
     # stage reads what the first stores.
     result, lists = pass_lists(() -> pass_through_reshape(x, z))
-    planned = only(IRON.plan_list(only(lists), 0))
+    planned = only(IRON.plan_list(IRON.Planning(), only(lists), 0))
     @test length(planned.arrays) == 3 && planned.arrays[1] !== x && IRON.same_place(planned.arrays[1], x)
     @test [s.arrays for s in planned.stages] == [[1, 2], [3, 1, 2]]
     @test planned.checks == [([2], 1), ([1, 2], 3)]
     # So is an array that the caller gives twice by two objects.
     _, lists = pass_lists(() -> pass_stored_twice!(reshape(x, 16, 32), x, z))
-    planned = only(IRON.plan_list(only(lists), 0))
+    planned = only(IRON.plan_list(IRON.Planning(), only(lists), 0))
     @test length(planned.arrays) == 3 && [s.arrays[1:2] for s in planned.stages] == [[1, 1], [3, 1]]
 
     # A `reshape` to another size overlaps the array: the launch ends before
     # the stage that reads it, and the two are not joined to one.
     _, lists = pass_lists(() -> pass_other_size(x, wide))
-    planned = IRON.plan_list(only(lists), 0)
+    planned = IRON.plan_list(IRON.Planning(), only(lists), 0)
     @test length(planned) == 2 && map(l -> length(l.stages), planned) == [1, 1]
     @test size(planned[1].arrays[1]) == (8, 64) && planned[2].arrays[2] === x
     @test IRON.joined(IRON.Planning(), planned) === nothing
@@ -1441,16 +1460,16 @@ IRON.nt.default_grid(::typeof(pass_diff!), y, a, b, f, tiles) = (cld(size(a, 2),
     # A broadcast that stores into an array it reads does so in place: every
     # element needs its own place only.
     _, lists = pass_lists(() -> pass_in_place!(x))
-    planned = only(IRON.plan_list(only(lists), 0))
+    planned = only(IRON.plan_list(IRON.Planning(), only(lists), 0))
     @test only(planned.arrays) === x && only(planned.stages).arrays == [1, 1] && isempty(planned.fresh)
     _, lists = pass_lists(() -> pass_updated!(x, z))
-    planned = only(IRON.plan_list(only(lists), 0))
+    planned = only(IRON.plan_list(IRON.Planning(), only(lists), 0))
     @test length(planned.arrays) == 2 && only(planned.stages).arrays[1:2] == [1, 1] && planned.checks == [([1, 2], 1)]
     # An operation that reads its destination stores into an array of the
     # launch, which a second stage copies.
     a, b = host_array(BFloat16, 16, 32), host_array(BFloat16, 16, 32)
     _, lists = pass_lists(() -> pass_diff_in_place!(a, b))
-    planned = only(IRON.plan_list(only(lists), 0))
+    planned = only(IRON.plan_list(IRON.Planning(), only(lists), 0))
     spare = only(planned.fresh)
     @test spare == 1 && [s.arrays for s in planned.stages] == [[1, 2, 3], [2, 1]]
     @test planned.arrays[2] === a && planned.arrays[3] === b && planned.checks == [([2, 3], 2)]
@@ -1463,7 +1482,7 @@ IRON.nt.default_grid(::typeof(pass_diff!), y, a, b, f, tiles) = (cld(size(a, 2),
     @test length(two.stages) == 2 && occursin("of = PassDiff(", two.stages[1]) && occursin("f = identity", two.stages[1])
     @test occursin("of = PassDiff(", two.stages[2]) && occursin("f = p -> BFloat16(pass_relu(p + ", two.stages[2])
     _, lists = pass_lists(() -> pass_diff_two(a, b))
-    planned = only(IRON.plan_list(only(lists), 0))
+    planned = only(IRON.plan_list(IRON.Planning(), only(lists), 0))
     @test [IRON.written_kernel(s.kernel.f) for s in planned.stages] == [pass_diff!, pass_diff!]
     @test planned.stages[2].arrays[4] == planned.stages[1].arrays[1]
 end

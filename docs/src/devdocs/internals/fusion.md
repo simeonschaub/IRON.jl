@@ -57,7 +57,7 @@ Pages = ["src/fuse/shared.jl"]
 Modules = [IRON]
 Public = false
 Filter = x -> !(x isa Union{Function, Type}) || parentmodule(x) === IRON
-Pages = ["src/fuse/templates.jl", "src/fuse/kernels.jl", "src/fuse/forms.jl", "src/fuse/planning.jl", "src/fuse/cost.jl", "src/fuse/choice.jl", "src/fuse/tile_launch.jl"]
+Pages = ["src/fuse/templates.jl", "src/fuse/stage_choice.jl", "src/fuse/kernels.jl", "src/fuse/forms.jl", "src/fuse/planning.jl", "src/fuse/cost.jl", "src/fuse/choice.jl", "src/fuse/tile_launch.jl"]
 ```
 
 ## Code of fused functions

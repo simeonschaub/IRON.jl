@@ -38,15 +38,11 @@ end
 # Whether elements of `T` are more bits than the cores compute with.
 wide_result(@nospecialize(T)) = T isa DataType && isbitstype(T) && sizeof(T) > 4
 
-# `nothing`, for a stage or a launch that tile kernels do not compute, with the
-# reason `why` noted where `planning` asks for them (see `launch_refusal`). The search for the tiles of a launch
-# meets many of these, so the text is only made then.
-macro refused(planning, why)
-    return quote
-        reasons = $(esc(planning)).reasons
-        reasons === nothing || push!(reasons, $(esc(why)))
-        nothing
-    end
+# An error if the cores of one design have no room for `kernels`.
+function check_fit(planning, kernels::Vector{TileKernel})
+    kernels_fit(planning, kernels...) && return nothing
+    planned_design(planning, kernels)
+    throw(KernelError("a build found that a core has no room for the code or the stack of the kernels"))
 end
 
 # What a core lacks to hold `kernels` in one design, or `nothing` if it has
@@ -145,35 +141,18 @@ function fused_stages(planning, read::StageRead, limit::Int = typemax(Int), comm
     product = product_stage(info, types, f)
     K = product.size[2]
     forms = product_forms(planning, product, limit, common; alone)
-    choices = [(pass, form) for pass in passes for form in forms]
-    # With a pass in the launch of the product, the two are taken together.
-    first(passes) !== nothing && !apart && sort!(choices; by = choice -> padded_time(planning, product, choice...), alg = MergeSort)
-    spare = nothing
     # Where reasons are asked for: what the cores lack for a product with its pass.
     problems = Unfit[]
-    for (pass, form) in choices
-        call = product_call(planning, product, form)
-        call === nothing && continue
-        if pass !== nothing && !apart && !launch_takes(planning, call.kernel, pass.kernel)
-            if planning.reasons !== nothing && planning.shared === nothing
-                problem = fit_problem(planning, call.kernel, pass.kernel)
-                problem === nothing || push!(problems, problem)
-            end
-            continue
-        end
-        pass === nothing && return FusedStage[call]
-        # The first whose rounds take no more transfers than the interface has
-        # descriptors for, or else the first.
-        both = FusedStage[call, pass]
-        (apart || launch_transfers(planning, [both]).most <= SHIM_DESCRIPTORS) && return both
-        spare === nothing && (spare = both)
-    end
-    spare === nothing && @refused(
-        planning,
-        first(passes) === nothing ? "no kernel for the $M x $K x $N product of `$TA` and `$TB` compiles and fits a core" :
-            long_columns(M, least_problem(problems))
-    )
-    return spare
+    choices = StageChoice[
+        StageChoice(() -> product_calls(planning, product, form, pass, apart, problems); seconds = choice_time(planning, product, form, apart ? nothing : pass))
+            for pass in passes for form in forms
+    ]
+    tried = reasons_given(planning)
+    calls = picked_calls(planning, choices; apart)
+    calls === nothing || return calls
+    return @refused planning first(passes) === nothing ?
+        "no kernel for the $M x $K x $N product of `$TA` and `$TB` compiles and fits a core$(first_reason(planning, tried))" :
+        long_columns(M, least_problem(problems))
 end
 
 """
@@ -283,8 +262,32 @@ function product_forms(planning, product::ProductStage, limit::Int, common = not
     return forms
 end
 
-# The estimate that a `form` of `product` is ordered by where `pass` shares its
-# launch. The product and the pass store tiles of `Float32` on one stream, in
+# The calls of the kernels that compute `product` in the `form` and then the `pass` over its columns,
+# if there is one, in one launch or `apart`: `nothing` where a core has no room for them. What it lacks
+# for the two is added to the `problems`.
+function product_calls(planning, product::ProductStage, form, pass, apart::Bool, problems::Vector{Unfit})
+    call = product_call(planning, product, form)
+    call === nothing && return nothing
+    pass === nothing && return FusedStage[call]
+    (apart || launch_takes(planning, call.kernel, pass.kernel)) && return FusedStage[call, pass]
+    if planning.reasons !== nothing && planning.shared === nothing
+        problem = fit_problem(planning, call.kernel, pass.kernel)
+        problem === nothing || push!(problems, problem)
+    end
+    return nothing
+end
+
+# The estimate that a `form` of `product` is chosen by, with a `pass` over its columns in the same launch if
+# there is one.
+function choice_time(planning, product::ProductStage, form, pass)
+    (TA, TB), (M, K, N) = product.operands, product.size
+    pass === nothing || return padded_time(planning, product, pass, form)
+    # As `dense_forms` orders them, whatever the results are.
+    TA === TB === BFloat16 && return dense_time(planning, form, M, K, N)
+    return dense_time(planning, form, M, K, N, TA, TB; out = sizeof(product.out), sums = product.f === nothing, product.beside, product.turned)
+end
+
+# That estimate where `pass` shares the launch. The product and the pass store tiles of `Float32` on one stream, in
 # objects of the larger of the two: the smaller tiles are padded to it, which
 # the stream moves like the tiles.
 function padded_time(planning, product::ProductStage, pass, form)
@@ -329,8 +332,8 @@ function product_call(planning, product::ProductStage, form)
     tiles = typeof(Constant((form.tm, form.tn, form.Kp, Mp, steps...)))
     results = results_type(dense_template(form, K), TA, product.out, f)
     types = Any[product.arrays..., map(_ -> Int, counts)..., tiles, Type{results}, product.arguments...]
-    kernel = fused_kernel(planning, flat_template(dense_template(form, K), types)..., f)
-    (kernel !== nothing && launch_takes(planning, kernel)) || return nothing
+    kernel = launch_kernel(planning, flat_template(dense_template(form, K), types)..., f)
+    kernel === nothing && return nothing
     roles = Any[product.roles..., map(RegionIR.Literal, counts)...]
     seconds(strips) = map(rows -> dense_time(planning, form, M, K, N, TA, TB; rows, out = sizeof(product.out), sums = f === nothing, strips, product.beside, product.turned), (false, true))
     return FusedStage(
@@ -365,11 +368,7 @@ function fused_shared(planning, info::StageInfo, outer, limit::Int)
     # Bands of groups of rows are stored whole only if the rows are whole bands.
     (is_grouped(info.operands[1]) && info.size[1] % BAND_ROWS != 0) && return nothing
     shared = shared_stage(info, outer)
-    for tiles in shared_tiles(planning, shared, limit)
-        call = shared_call(planning, shared, tiles)
-        call === nothing || return FusedStage[call]
-    end
-    return nothing
+    return picked_calls(planning, one_call_choices(tiles -> shared_call(planning, shared, tiles), shared_tiles(planning, shared, limit)))
 end
 
 # What the choice of a kernel of [`fused_shared!`](@ref) needs of the stage `info`
@@ -416,8 +415,8 @@ function shared_call(planning, shared, tiles)
     parts = map((Kt, Kp) -> shared_parts(TA, TB, Kt, Kp), shared.Ks, forms)
     (any(isnothing, parts) || !(tm == 16 || tm < M + 16)) && return nothing
     types = Any[shared.dest, Int, Int, typeof(Constant(tiles)), Type{info.out}, shared.operands..., shared.arguments...]
-    kernel = fused_kernel(planning, flat_template(fused_shared!, types)..., info.fused)
-    (kernel !== nothing && launch_takes(planning, kernel)) || return nothing
+    kernel = launch_kernel(planning, flat_template(fused_shared!, types)..., info.fused)
+    kernel === nothing && return nothing
     design = planning.shared
     stage = design === nothing ? nothing : design.stages[kernel_identity(kernel)]
     over_bands, wide = design === nothing ? (true, 1) :
@@ -515,12 +514,11 @@ function fused_sum(planning, info::StageInfo, outer, limit::Int, common)
         "the function of a sum of products of `$TA` is one of whole columns of $(column_rows(f)) rows, and a tile of those holds at most $BAND_ROWS"
     )
     summed = sum_stage(info, outer)
-    for tiles in sum_forms(planning, summed, limit)
-        call = sum_call(planning, summed, tiles)
-        call === nothing || return FusedStage[call]
-    end
+    tried = reasons_given(planning)
+    calls = picked_calls(planning, one_call_choices(tiles -> sum_call(planning, summed, tiles), sum_forms(planning, summed, limit)))
+    calls === nothing || return calls
     M, Ks = info.size[1], (info.size[2], info.terms...)
-    return @refused planning "no kernel for the sum of $(length(Ks)) products of $M rows and $(join(Ks, ", ")) terms compiles and fits a core"
+    return @refused planning "no kernel for the sum of $(length(Ks)) products of $M rows and $(join(Ks, ", ")) terms compiles and fits a core$(first_reason(planning, tried))"
 end
 
 # What the choice of a kernel of [`fused_sum_columns!`](@ref) needs of the
@@ -593,8 +591,8 @@ function sum_call(planning, summed, (tm, tn, forms))
     M, N = info.size[1], info.size[3]
     tiles = typeof(Constant((tm, tn, cld(M, tm) * tm, forms)))
     types = Any[summed.dest, tiles, Type{info.out}, summed.operands..., summed.arguments...]
-    kernel = fused_kernel(planning, flat_template(fused_sum_columns!, types)..., info.fused)
-    (kernel !== nothing && launch_takes(planning, kernel)) || return nothing
+    kernel = launch_kernel(planning, flat_template(fused_sum_columns!, types)..., info.fused)
+    kernel === nothing && return nothing
     return FusedStage(kernel, (cld(N, tn),), copy(summed.roles), summed.sizes)
 end
 
@@ -602,10 +600,8 @@ end
 # `fused_stages`. The first of the numbers of `convolution_forms` whose call
 # passes is taken.
 function fused_convolution(planning, info::StageInfo, limit::Int)
-    for G in convolution_forms(planning, info, limit)
-        call = convolution_call(planning, info, G)
-        call === nothing || return FusedStage[call]
-    end
+    calls = picked_calls(planning, one_call_choices(G -> convolution_call(planning, info, G), convolution_forms(planning, info, limit)))
+    calls === nothing || return calls
     return @refused planning begin
         g = conv_geometry(conv_kernel(info, 1))
         "an image of $(join(info.size[1][1:3], " x ")) ($(g.input * sizeof(BFloat16)) bytes), its result \
@@ -637,8 +633,8 @@ function convolution_call(planning, info::StageInfo, G::Int)
     packed = conv_kernel(info, G)
     g = conv_geometry(packed)
     argtypes = Tuple{TileArray{info.out, 4}, TileArray{BFloat16, 2}, TileArray{BFloat16, 4}, typeof(Constant(packed))}
-    kernel = fused_kernel(planning, fused_conv!, argtypes, info.fused)
-    (kernel !== nothing && launch_takes(planning, kernel)) || return nothing
+    kernel = launch_kernel(planning, fused_conv!, argtypes, info.fused)
+    kernel === nothing && return nothing
     sizes = Dict{Any, Dims}(:dest => (g.PW, g.PH, C, N), :weights => (16, weight_columns(packed)), :a => info.size[1])
     return FusedStage(kernel, (cld(N, G),), Any[:dest, :weights, :a], sizes, packed)
 end

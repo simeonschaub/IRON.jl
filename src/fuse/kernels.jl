@@ -344,6 +344,28 @@ function launch_takes(planning, kernels::TileKernel...)
     return all(kernel -> kernel_identity(kernel) in shared.ids, kernels)
 end
 
+# The kernel of `template` for `argtypes` and `f` if it compiles and a launch can have it, or `nothing`.
+function launch_kernel(planning, @nospecialize(template), @nospecialize(argtypes), f)
+    kernel = fused_kernel(planning, template, argtypes, f)
+    kernel === nothing && return @refused planning compile_problem(template, argtypes, f)
+    launch_takes(planning, kernel) && return kernel
+    return @refused planning begin
+        problem = planning.shared === nothing ? fit_problem(planning, kernel) : nothing
+        problem !== nothing ? problem.why : planning.shared === nothing ? "a build found that a core has no room for its code or stack" : "the shared design has no such kernel"
+    end
+end
+
+# Why `template` is no tile kernel for `argtypes` and `f`: for a message, as it is compiled again.
+function compile_problem(@nospecialize(template), @nospecialize(argtypes), f)
+    try
+        tile_kernel(template, argtypes; splice = ir -> splice_stage!(ir, f), distinct = false)
+    catch e
+        e isa KernelError || rethrow()
+        return e.msg
+    end
+    return "its kernel does not compile"
+end
+
 # Whether a template applies the function `f`: one of the elements, and of
 # whole columns.
 function template_applies(f::Epilogue)
