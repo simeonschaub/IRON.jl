@@ -87,21 +87,41 @@ The three are returned as they are after the block.
         weighted, largest, total = attend_block(weighted, largest, total, queries, keys, values, hidden)
     end
 
-Nothing is copied in such a loop: a core computes in the memory of a tile that
-the kernel does not use afterwards.
+The three tiles that it is given are overwritten. The softmax is a loop over
+the queries, not broadcasts of whole tiles: that is 4 KB less of code, which
+`transformer_tiles.jl` needs for its other kernels.
 """
 @inline function attend_block(weighted, largest, total, queries, keys, values, hidden)
     kb, tn = size(keys, 1), size(queries, 2)
+    (kb == 16 && size(queries, 1) % 16 == 0) || throw(
+        IRON.KernelError("attention takes keys in blocks of 16 and heads of a multiple of 16 rows, not $kb and $(size(queries, 1))")
+    )
+    V = Vec{16, Float32}
     sharpness = inv(sqrt(Float32(size(queries, 1))))
     scores = muladd(keys, queries, zeros(Float32, kb, tn)) .* sharpness .+ Float32.(hidden)
-    top = max.(largest, maximum(scores; dims = 1))
-    # What was summed for a smaller maximum shrinks.
-    kept = total .* exp.(largest .- top)
-    weights = exp.(scores .- top)
-    summed = kept .+ sum(weights; dims = 1)
-    share = inv.(summed)
-    weighted = muladd(values, BFloat16.(weights .* share), weighted .* (kept .* share))
-    return weighted, top, summed
+    weights = Tile{BFloat16}(undef, kb, tn)
+    # A query at a time: its scores are a vector, and what is kept of it is in
+    # all lanes of one, of which `lanes` passes on the first.
+    lanes = Tile{Float32}(undef, 16)
+    for j in 1:tn
+        score = vload(V, scores, 1, j)
+        before = vbroadcast(V, largest[1, j])
+        top = max(before, IRON.reduce_lanes(max, score))
+        # What was summed for a smaller maximum shrinks.
+        kept = vbroadcast(V, total[1, j]) * exp(before - top)
+        weight = exp(score - top)
+        summed = kept + IRON.reduce_lanes(+, weight)
+        share = inv(summed)
+        vstore!(Vec{16, BFloat16}(weight * share), weights, 1, j)
+        for i in 1:16:size(queries, 1)
+            vstore!(vload(V, weighted, i, j) * (kept * share), weighted, i, j)
+        end
+        vstore!(top, lanes, 1)
+        largest[1, j] = lanes[1]
+        vstore!(summed, lanes, 1)
+        total[1, j] = lanes[1]
+    end
+    return muladd(values, weights, weighted), largest, total
 end
 
 # --- the kernels ----------------------------------------------------------------------------

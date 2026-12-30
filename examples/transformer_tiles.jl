@@ -28,8 +28,15 @@
 # by the head and by blocks of 16 tokens, with a mask that keeps a token from
 # the keys after it. Each further token is one column (`decode!`), a tile of
 # its own whose layers are dealt to the cores by the rows of their weights,
-# and sees the keys that the cache marks as stored. The kernels of a text and those of a token are
-# two designs: the code of all of them is more than the 16 KiB of a core.
+# and sees the keys that the cache marks as stored.
+#
+# The kernels of a text and those of a token are two designs: the code of all of
+# them is more than the 16 KiB of a core. Going from one design to another takes
+# about 3 ms, several times as long as a whole text, so the launches of a text
+# have to share one. Its code leaves 80 bytes of a core free, that of a token
+# 2848. To fit, the first stage and the hidden layer are one kernel
+# (`bias_and_gelu`). Code that is too long is compiled again to be shorter, and
+# then is slower.
 #
 #     IRON_RUN=1 julia --project=examples -t 6 examples/transformer_tiles.jl
 
@@ -54,16 +61,24 @@ const LAYER_TOKENS = 4
 # `TOKENS` tokens: `whole` says which.
 tokens(whole) = whole ? LAYER_TOKENS : 1
 
-# The hidden layer of the MLP applies `gelu` to its sums with the bias.
-gelu_plus_bias(sums::Tile, bias::Tile) = BFloat16.(gelu.(sums .+ Float32.(bias)))
+# The last step of the first stage and of the hidden layer. Only the hidden
+# layer has `gelu`, for which `active` is 1. It is a number of the launch, so
+# both layers are the same kernel.
+function bias_and_gelu(sums::Tile, bias::Tile, active::Int)
+    y = sums .+ Float32.(bias)
+    if active == 1
+        y = gelu.(y)
+    end
+    return BFloat16.(y)
+end
 
-# A dense layer `y = f(W * normalized(x) + b)`.
-function layer!(y, wb, x, f, rows, whole, blocks)
+# A dense layer `y = f(W * normalized(x), b, options...)`.
+function layer!(y, wb, x, f, rows, whole, blocks, options...)
     tiles = nt.Constant((rows, tokens(whole), GPT.d))
     if whole
-        @tile grid = (blocks * TOKENS ÷ LAYER_TOKENS,) dense_columns!(y, wb, x, normalized, f, tiles)
+        @tile grid = (blocks * TOKENS ÷ LAYER_TOKENS,) dense_columns!(y, wb, x, normalized, f, tiles, options...)
     else
-        @tile dense!(y, wb, x, normalized, f, tiles)
+        @tile dense!(y, wb, x, normalized, f, tiles, options...)
     end
     return nothing
 end
@@ -80,7 +95,7 @@ function residual_layer!(y, wb, x, r, parts, whole, blocks)
 end
 
 # The queries, keys and values of a block from the activations `x`.
-projection!(a, x, w, whole, blocks) = layer!(a.qkv, w.project, x, plus_bias, 32, whole, blocks)
+projection!(a, x, w, whole, blocks) = layer!(a.qkv, w.project, x, bias_and_gelu, 32, whole, blocks, 0)
 
 # A block from its attention on: `a.out` from the activations `x`, the queries
 # in `a.qkv` and the `blocks` first blocks of `cache`. `mask` is that of the
@@ -96,7 +111,7 @@ function after_projection!(a, x, cache, mask, blocks, w)
         @tile grid = grid attend_heads!(a.attended, a.qkv, cache, blocks, nt.Constant(tiles))
     end
     residual_layer!(a.x, w.output, a.attended, x, 1, whole, blocks)
-    layer!(a.h, w.hidden, a.x, gelu_plus_bias, 32, whole, blocks)
+    layer!(a.h, w.hidden, a.x, bias_and_gelu, 32, whole, blocks, 1)
     residual_layer!(a.out, w.out, a.h, a.x, hidden ÷ d, whole, blocks)
     return nothing
 end

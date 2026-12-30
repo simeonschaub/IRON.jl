@@ -200,13 +200,13 @@ and a text have a design each ([`nt.design`](@ref)).
 | | launches | ms a token | in launches | on the host |
 |:--|--:|--:|--:|--:|
 | `@fuse`, tokens 17 to 64 | 5 a token | 0.93 to 0.95 | 0.79 | 0.14 |
-| tile kernels, tokens 17 to 64 | 3 a token | 0.38 | 0.35 | 0.03 |
+| tile kernels, tokens 17 to 64 | 3 a token | 0.40 | 0.33 | 0.07 |
 
 | a text as a whole | `@fuse`, 5 launches | tile kernels, 3 launches |
 |:--|--:|--:|
-| 16 tokens | 1.04 ms | 0.53 ms |
-| 64 tokens | 1.92 ms | 0.70 ms |
-| 128 tokens | 3.13 ms | 0.90 ms |
+| 16 tokens | 1.04 ms | 0.43 ms |
+| 64 tokens | 1.92 ms | 0.54 ms |
+| 128 tokens | 3.13 ms | 0.72 ms |
 
 The tile kernels are more than twice as fast, with three launches for a token
 instead of five. Their logits are within 0.113 of the `Float32`

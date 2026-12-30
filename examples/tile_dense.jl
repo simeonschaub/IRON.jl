@@ -111,48 +111,50 @@ end
 # --- the kernels ----------------------------------------------------------------------------
 
 """
-    dense!(y, wb, x, pre, f, tiles)
+    dense!(y, wb, x, pre, f, tiles, options...)
 
 A dense layer, `y = f(W * pre(x), b)`, over the rows of the weights: grid
 point `i` is tile `i` of `wb` (`pack_dense`), which a core holds while
 it is sent `x`, `tn` columns at a time. `pre` is a function of the tile of `x`
 (`identity`, or `normalized`) and `f` one of the tile of sums and the
-tile of the bias, such as `plus_bias`. `tiles` is `(tm, tn, K)`.
+tile of the bias, such as `plus_bias`. `tiles` is `(tm, tn, K)`. `f` is given
+the `options`, numbers of the launch, too: with them, layers that differ in
+what `f` does share the code of one kernel.
 
     wb = NPUArray(pack_dense(W, b))
     @npu dense!(y, wb, x, identity, plus_bias, nt.Constant((32, 16, K)))
 """
-function dense!(y, wb, x, pre::P, f::F, tiles) where {P, F}
+function dense!(y, wb, x, pre::P, f::F, tiles, options...) where {P, F}
     tm, tn, K = tiles
     i = nt.bid(1)
     w, bias = unpack(nt.load(wb, (1, i), (tm * K + tm, 1)), tm, K)
     for j in 1:nt.num_tiles(x, 2, (K, tn))
         xs = pre(nt.load(x, (1, j), (K, tn)))
-        nt.store(y, (i, j), f(muladd(w, xs, zeros(Float32, tm, tn)), bias))
+        nt.store(y, (i, j), f(muladd(w, xs, zeros(Float32, tm, tn)), bias, options...))
     end
     return nothing
 end
 # Without `grid`, `@npu` and `@tile` ask for the grid of a kernel.
-nt.default_grid(::typeof(dense!), y, wb, x, pre, f, tiles) = (size(wb, 2),)
+nt.default_grid(::typeof(dense!), y, wb, x, pre, f, tiles, options...) = (size(wb, 2),)
 
 """
-    dense_columns!(y, wb, x, pre, f, tiles)
+    dense_columns!(y, wb, x, pre, f, tiles, options...)
 
 The layer of `dense!` over the columns of `x`: grid point `j` is `tn`
 columns, for which a core holds the tile of `x` and is sent the weights a tile
 at a time.
 """
-function dense_columns!(y, wb, x, pre::P, f::F, tiles) where {P, F}
+function dense_columns!(y, wb, x, pre::P, f::F, tiles, options...) where {P, F}
     tm, tn, K = tiles
     j = nt.bid(1)
     xs = pre(nt.load(x, (1, j), (K, tn)))
     for i in 1:size(wb, 2)
         w, bias = unpack(nt.load(wb, (1, i), (tm * K + tm, 1)), tm, K)
-        nt.store(y, (i, j), f(muladd(w, xs, zeros(Float32, tm, tn)), bias))
+        nt.store(y, (i, j), f(muladd(w, xs, zeros(Float32, tm, tn)), bias, options...))
     end
     return nothing
 end
-nt.default_grid(::typeof(dense_columns!), y, wb, x, pre, f, tiles) = (cld(size(x, 2), tiles[][2]),)
+nt.default_grid(::typeof(dense_columns!), y, wb, x, pre, f, tiles, options...) = (cld(size(x, 2), tiles[][2]),)
 
 # The tile sizes that `nt.candidates` tries for the two kernels: the rows of a
 # tile are those the weights are packed with, and the columns 16 or fewer.
