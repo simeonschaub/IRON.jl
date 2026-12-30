@@ -74,7 +74,7 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(store_b
     state = push_named_op!(kc, block, "aievec.fifo_start", (tile, offset), STORE_STATE)
     # The `freeze` keeps the conversion and the store two instructions. Peano has one for
     # both, `vst.push.576.conv.bfp16ebs8.fp32`, and `vst.flush.512.conv` to go with it. Up to
-    # 22.0.0+3 it may place these 4 cycles after a store of 8 or 16 bits (`st.s8`, `st.s16`),
+    # 22.0.0+4 it may place these 4 cycles after a store of 8 or 16 bits (`st.s8`, `st.s16`),
     # where both write one port in the same cycle and the store of 8 or 16 bits is lost.
     # Without the conversion they are placed at least 7 cycles after such a store.
     # llvm-aie 99cd5a6834dc has the fix: the `freeze` can go once Peano is built with it.

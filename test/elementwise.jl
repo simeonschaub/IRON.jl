@@ -148,8 +148,8 @@ end
             x, y = T.(FLOATS), T.(reverse(FLOATS))
             @test agrees(on_host(CLASS_FUNCTIONS, x, y), CLASS_FUNCTIONS, x, y)
         end
-        # Of a `BFloat16` as well, they are a subtraction and comparisons: Peano
-        # cannot compile what LLVM makes of BFloat16s' comparisons of the bits.
+        # Of a `BFloat16` as well, they are a subtraction and comparisons, and not the
+        # comparisons of `BFloat16` that LLVM makes of those of the bits.
         BT = Tile{BFloat16, Tuple{16}}
         ir = lower((a, b) -> (b[1] = ifelse(isinf(a[1]) | isfinite(a[2]), a[1], a[2]); nothing), Tuple{BT, BT})
         @test count("arith.subf", ir) == 2

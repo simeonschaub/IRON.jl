@@ -717,7 +717,8 @@ const ROUTINE_COMPARED = (Float32, NARROW_FLOATS...)
 # A comparison of floats on a core, as compiler-rt's routine for `Float32`, which
 # the narrow floats are widened to, exactly. It is called here and not left to the
 # core compiler, which narrows an `arith.cmpf` of widened operands to a comparison
-# of the narrow type again, and that one takes negative zero as less than zero.
+# of the narrow type again. Of `BFloat16` it makes `!=` a call in a hardware loop,
+# and such a loop gave wrong numbers.
 function core_comparison!(kc::KernelContext, block::IR.Block, fn, S, x::IR.Value, y::IR.Value)
     x, y = (convert_core_float!(kc, block, v, S, Float32) for v in (x, y))
     routine, predicate = COMPARISON_ROUTINES[fn]
