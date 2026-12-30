@@ -223,11 +223,12 @@ except for the sign of a zero.
 | `sqrt` | `x * inverse_sqrt(x)`, 5e-7; a NaN for a negative `x` | two multiply-accumulates with it |
 | `round`, `floor`, `ceil`, `trunc` | the rounding of the unit's adder, `(abs(x) + 2^23) - 2^23`, corrected by one; exact | as `Float32` |
 | `round(Int32, x)` and the like, `Vec{16,Int32}(x)`, `Vec{16,Float32}(n)` | the core compiler's conversion, lane after lane; exact | to and from `Int16`, 16 or 32 lanes |
-| `exp`, `exp2` | 1.2e-5 | one unit in the last place |
-| `tanh`, `expm1` | 3e-6, 8e-6 | one unit in the last place |
+| `exp`, `exp2`, `exp10` | 1.2e-5 | one unit in the last place |
+| `tanh`, `expm1` | 3e-6, 8e-6; `@fastmath tanh` within 5e-6 of the value | one unit in the last place |
 | `logistic` | within 5e-6 of the value, 1.5e-5 where it is small | one unit in the last place |
 | `log`, `log2`, `log10`, `log1p` | 3e-6 | one unit in the last place |
-| `sin`, `cos`, `sincos`, `tan`, `sinpi`, `cospi` | within 2.5e-6 of the sine or cosine, for `x` up to 2e5 in magnitude, of `sinpi` and `cospi` up to 4e6 | as `Float32` |
+| `sin`, `cos`, `sincos`, `tan` | within 2.5e-6 of the sine or cosine, for `x` up to 2e5 in magnitude | as `Float32` |
+| `sinpi`, `cospi` | within 2.5e-6 of the value, for `x` up to 4e6 in magnitude | one unit in the last place, for every finite `x` |
 | `IRON.erf`, `IRON.erfc` | within 3e-6 of the value | as `Float32` |
 | `x^y` with a float | 1.2e-5 for `y` up to 4 in magnitude | as `Float32` |
 | `sinh`, `cosh`; `asinh`, `acosh`, `atanh` | 1.2e-5; 3e-6 | as `Float32` |

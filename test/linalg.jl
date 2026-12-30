@@ -218,7 +218,7 @@ end
     @test_throws "cannot fuse" IRON.fuse(lazy(+, p, zeros(Float32, 64)))
     # A function a core cannot run is rejected when the expression is evaluated.
     @test_throws "`cbrt` cannot be fused" IRON.fuse(lazy(cbrt, p))
-    @test_throws "`exp10` cannot be fused" IRON.fuse(lazy(exp10, p))
+    @test IRON.fuse(lazy(exp10, p))[1] === Fused{Apply{typeof(exp10), Tuple{Product}}, 0}()
     # Float32 lanes have a product and a quotient, made of BFloat16 multiplies.
     @test IRON.fuse(lazy(*, p, 2.0f0))[1] === Fused{Apply{typeof(*), Tuple{Product, Literal{2.0f0}}}, 0}()
     @test IRON.fuse(lazy(/, p, bias))[1] === Fused{Apply{typeof(/), Tuple{Product, Argument{1}}}, 1}()

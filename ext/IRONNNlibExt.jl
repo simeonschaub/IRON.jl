@@ -105,11 +105,11 @@ NNlib.relu(x::Vec) = max(x, zero(x))
 
 # NNlib's `sigmoid` takes the exponential of a magnitude it selects with a
 # comparison, and its `tanh_fast` is a rational function with a division of
-# lanes. Of a `Vec` the first is `IRON.logistic`, and the second is accurate in
-# absolute terms only and faster than `tanh`.
+# lanes. Of a `Vec` the first is `IRON.logistic`, and the second `@fastmath tanh`. For
+# `BFloat16` lanes that is `tanh`.
 NNlib.sigmoid(x::Vec) = IRON.logistic(x)
 NNlib.sigmoid_fast(x::Vec) = IRON.logistic(x)
-NNlib.tanh_fast(x::Vec) = IRON.fast_tanh(x)
+NNlib.tanh_fast(x::Vec) = @fastmath tanh(x)
 # Of `BFloat16` lanes these round once, not after each of their operations.
 NNlib.swish(x::IRON.ShortLanes) = IRON.swish(x)
 NNlib.gelu_tanh(x::IRON.ShortLanes) = IRON.gelu_tanh(x)
@@ -128,7 +128,7 @@ NNlib.softplus(x::Vec) = max(x, zero(x)) + log1p(exp(-abs(x)))
 const MISH_LIMIT = 20.0f0
 function NNlib.mish(x::Vec{N, Float32}) where {N}
     low = max(x, IRON.EXP_RANGE[1])
-    w = IRON.limited_exp(min(low, MISH_LIMIT))
+    w = IRON.scaled_exp(min(low, MISH_LIMIT), IRON.LOG2_E)
     n = w * (w + 2.0f0)
     return low * (n * inv(n + 2.0f0))
 end

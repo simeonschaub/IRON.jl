@@ -498,8 +498,8 @@ if npu_present()
             logistic(x) = 1 / (1 + exp(-x))
             gelu(x) = x * logistic(sqrt(8 / big(pi)) * (x + big"0.044715" * x^3))
             fs = (
-                (exp, exp, -87, 88), (exp2, exp2, -126, 127), (log, x -> x > 0 ? log(x) : x * 0, 0, Inf), (tanh, tanh, -Inf, Inf),
-                (IRON.logistic, logistic, -87, Inf), (NNlib.swish, x -> x * logistic(x), -87, Inf), (NNlib.gelu_tanh, gelu, -10, Inf),
+                (exp, exp, -87, 88), (exp2, exp2, -126, 127), (exp10, exp10, -37.75, 38), (log, x -> x > 0 ? log(x) : x * 0, 0, Inf), (tanh, tanh, -Inf, Inf),
+                (sinpi, sinpi, -Inf, Inf), (cospi, cospi, -Inf, Inf), (IRON.logistic, logistic, -87, Inf), (NNlib.swish, x -> x * logistic(x), -87, Inf), (NNlib.gelu_tanh, gelu, -10, Inf),
             )
             # 1024 numbers a launch: all that are up to 128 in magnitude and more than 2^-10.
             x = filter(v -> 2.0f0^-10 < abs(v) <= 128, normal)
@@ -516,10 +516,17 @@ if npu_present()
             @test got[2][[1:4; 10:11]] == [0, 0, 1, -1, 1, -1]
             @test got[3][[1:3; 10]] == [0.5, 0.5, 1, 1] && 0 < got[3][4] < 1.0e-36
             @test got[4][1:2] == [1, 1] && 0 < got[4][4] < 1.0e-36 && isfinite(got[4][3])
+            # The zeros of the sines, and numbers above 128, which are all integers.
+            x = repeat(BFloat16[0, -0.0, 0.5, -0.5, 1, -1, 1.5, 2.5, 127, 129, -129, 200, 255, 256, 1000, 1.0f30], 2)
+            for N in (16, 32)
+                got = on_lanes(((x, y) -> sinpi(x), (x, y) -> cospi(x)), N, x, x)
+                @test got[1] == sinpi.(Float64.(x)) && got[2] == cospi.(Float64.(x))
+            end
             # A NaN gives a NaN, and an infinity the limit or the value at the end of the range.
             x = repeat(BFloat16[NaN, -NaN, Inf, -Inf], 8)
             for N in (16, 32), (f, above, below) in (
-                        (exp, >(1.6f38), <(1.0f-36)), (exp2, >(1.6f38), <(1.0f-36)), (log, ==(Inf), isnan), (tanh, ==(1), ==(-1)),
+                        (exp, >(1.6f38), <(1.0f-36)), (exp2, >(1.6f38), <(1.0f-36)), (exp10, >(0.9f38), <(1.0f-36)),
+                        (sinpi, isnan, isnan), (cospi, isnan, isnan), (log, ==(Inf), isnan), (tanh, ==(1), ==(-1)),
                         (IRON.logistic, ==(1), <(1.0f-36)), (NNlib.swish, ==(Inf), v -> -1.0f-35 < v < 0),
                         (NNlib.gelu_tanh, ==(Inf), v -> -1.0f-36 < v < 0), (sqrt, ==(Inf), isnan),
                     )
@@ -538,7 +545,9 @@ if npu_present()
             @test relative(got[1], sqrt, w) < 5.0e-7 && relative(got[2], x -> 1 / sqrt(x), w) < 2.0e-7
             e = Float32[[254 * rand(r, Float32) - 126.5f0 for _ in 1:500]; -126; 127; 0; 1; -1; 0.5; -0.5; 126.99; -125.99; 10; 64; -64]
             e = clamp.(e, -126, 127)
-            @test relative(only(on_lanes(((x, y) -> exp2(x),), 16, e, e)), exp2, e) < 1.2e-5
+            t = clamp.(0.3f0 .* e, -37.75f0, 38.0f0)
+            got = on_lanes(((x, y) -> exp2(x), (x, y) -> exp10(y)), 16, e, t)
+            @test relative(got[1], exp2, e) < 1.2e-5 && relative(got[2], exp10, t) < 1.2e-5
             p = Float32[10.0f0^(28 * rand(r) - 14) * rand(r, (-1, 1)) for _ in 1:512]
             q = reverse(p)
             got = on_lanes(((x, y) -> x * y, (x, y) -> x^2, (x, y) -> inv(x), (x, y) -> x / y), 16, p, q)

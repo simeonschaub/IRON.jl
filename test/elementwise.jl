@@ -353,7 +353,7 @@ end
 
     @testset "a kernel that always throws" begin
         @test_throws "always throws: `cbrt` has no method for (Vec{16, Float32})" lanewise(cbrt, Float32, 16)
-        @test_throws "always throws: `exp10` has no method for (Vec{32, BFloat16})" lanewise(x -> exp10(x) + x, BFloat16, 32)
+        @test_throws "always throws: `cbrt` has no method for (Vec{32, BFloat16})" lanewise(x -> cbrt(x) + x, BFloat16, 32)
     end
 
     @testset "signs" begin
@@ -430,7 +430,7 @@ end
         @test all(occursin(ir), ("arith.xori", "arith.andi", "arith.ori"))
     end
 
-    @testset "the values of converted lanes" begin
+    @testset "the values of lanes" begin
         function on_host(f, x::Vector{T}, ::Type{O}; keywords...) where {T, O}
             n = length(x)
             o = zeros(O, n)
@@ -444,6 +444,9 @@ end
         # 8 lanes are narrowed to bytes as 16.
         @test on_host(x -> x % Int8, x[5:12], Int8) == x[5:12] .% Int8
         @test on_host(x -> x % UInt8, UInt16[0, 1, 127, 128, 255, 256, 40000, 65535], UInt8) == [0, 1, 127, 128, 255, 0, 0x40, 255]
+        # A polynomial of `BFloat16` lanes, with values that it rounds none of.
+        cubic(x) = evalpoly(x, (0.5f0, -1.0f0, 0.25f0, 2.0f0))
+        @test on_host(cubic, BFloat16.(-2:0.25:1.75), Float32) == cubic.(-2:0.25f0:1.75)
         # Unsigned lanes are widened as signed ones and lose the bits of the sign.
         @test on_host(x -> x % UInt32, collect(0x7ff8:0x8007), UInt32) == 0x7ff8:0x8007
         @test on_host(x -> x % UInt16, UInt8[0:15; 120:135], UInt16) == [0:15; 120:135]
@@ -501,7 +504,7 @@ end
         @test count("vector.fma", lanewise(x -> x / 3, Float32, 16)) == 8
         @test occursin("vector.fma", lanewise(x -> x / (x + 1), BFloat16, 16))
         # Functions this large are inlined into the kernel like any other.
-        for f in (exp2, tanh, logistic, x -> x * logistic(x), x -> evalpoly(x, (0.5f0, -1.0f0, 0.25f0)))
+        for f in (exp2, exp10, tanh, logistic, x -> x * logistic(x), x -> evalpoly(x, (0.5f0, -1.0f0, 0.25f0)))
             @test occursin("vector.fma", lanewise(f, Float32, 16))
         end
         @test occursin("arith.truncf", lanewise(tanh, BFloat16, 16))
@@ -511,9 +514,14 @@ end
         @test count("vector.fma", lanewise(x -> fma(2, x, x), Float32, 16)) == 8
         @test logistic(0.0f0) == 0.5f0 && inverse_sqrt(4.0f0) == 0.5f0
         # NNlib's names of them, which IRON's extension defines for lanes: its `tanh_fast`
-        # is the faster `IRON.fast_tanh`.
+        # is `@fastmath tanh` of `Float32`.
         @test lanewise(NNlib.sigmoid, Float32, 16) == lanewise(NNlib.sigmoid_fast, Float32, 16) == lanewise(logistic, Float32, 16)
-        @test lanewise(NNlib.tanh_fast, Float32, 16) == lanewise(IRON.fast_tanh, Float32, 16)
+        products(f, T, N) = count("vector.fma", lanewise(f, T, N))
+        @test products(NNlib.tanh_fast, Float32, 16) < products(tanh, Float32, 16)
+        @test count("vector.fma", elementwise(x -> @fastmath(tanh(x)), Float32)) == products(NNlib.tanh_fast, Float32, 16)
+        @test lanewise(NNlib.tanh_fast, BFloat16, 32) == lanewise(tanh, BFloat16, 32)
+        # Each step of a polynomial of `BFloat16` lanes is one product.
+        @test count("vector.fma", lanewise(x -> evalpoly(x, (0.5f0, -1.0f0, 0.25f0, 2.0f0)), BFloat16, 32, Float32)) == 3
         @test lanewise(NNlib.relu6, BFloat16, 32) == lanewise(x -> clamp(x, 0, 6), BFloat16, 32)
     end
 end
@@ -545,7 +553,7 @@ const ACTIVATIONS = (
         end
     end
     # Functions that a single number already had are computed as lanes too.
-    for f in (exp, exp2, tanh, sqrt, logistic, NNlib.σ, NNlib.sigmoid_fast, NNlib.tanh_fast)
+    for f in (exp, exp2, exp10, tanh, sqrt, logistic, NNlib.σ, NNlib.sigmoid_fast, NNlib.tanh_fast)
         @test occursin("vector.reduction", elementwise(f, Float32))
     end
     # A power with a float that is a number, of either operand.
@@ -557,7 +565,7 @@ const ACTIVATIONS = (
     end
     # These have code of their own for `BFloat16` lanes, with fewer products, which 32
     # lanes take too.
-    for f in (exp, exp2, log, tanh, logistic, NNlib.swish, NNlib.gelu_tanh)
+    for f in (exp, exp2, exp10, log, tanh, sinpi, cospi, logistic, NNlib.swish, NNlib.gelu_tanh)
         products = count("vector.fma", lanewise(f, BFloat16, 16))
         @test products == count("vector.fma", lanewise(f, BFloat16, 32)) < count("vector.fma", lanewise(f, Float32, 16))
     end
@@ -585,7 +593,7 @@ end
 @testset "coefficients of the functions of lanes" begin
     relative(f, g, xs) = maximum(abs(f(x) / g(x) - 1) for x in xs)
     absolute(f, g, xs) = maximum(abs(f(x) - g(x)) for x in xs)
-    p(x, c) = evalpoly(x, reverse(c))
+    p(x, c) = evalpoly(x, c)
     steps(low, high) = range(low, high; length = 2000)
     mantissas = steps(sqrt(0.5) - 1, sqrt(2) - 1)
     h(a) = 1 / (1 + exp(-a))
@@ -594,7 +602,8 @@ end
             (relative(r -> r + r^2 * p(r, IRON.SHORT_LOG_POLY), log1p, mantissas), 6.1e-5),
             (relative(f -> p(f, IRON.EXP2_POLY), exp2, steps(-0.5, 0.5)), 1.0e-5),
             (relative(f -> f * p(f, IRON.EXPM1_POLY), f -> expm1(f * log(2)), steps(-0.5, 0.5)), 2.5e-8),
-            (relative(f -> f + f^3 * p(f^2, IRON.SIN_POLY), sin, steps(0.001, 1.6)), 1.9e-8),
+            (relative(f -> f + f^3 * p(f^2, IRON.SIN_POLY), sin, steps(0.001, 1.6)), 1.0e-8),
+            (relative(f -> f * p(f^2, IRON.SHORT_SINPI_POLY), sinpi, steps(0.001, 0.5)), 1.2e-4),
             (relative(w -> w + w^3 * p(w^2, IRON.ATAN_POLY), atan, steps(0.001, 1.0)), 1.3e-7),
             (relative(x -> x * (IRON.ERF_SLOPE + x^2 * p(x^2, IRON.ERF_NEAR)), SpecialFunctions.erf, steps(0.001, 1.0)), 1.0e-7),
             (absolute(x -> p(x - IRON.ERF_MIDDLE, IRON.ERF_FAR), SpecialFunctions.erf, steps(1.0, 3.6)), 7.9e-7),
