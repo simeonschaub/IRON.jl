@@ -178,8 +178,8 @@ function looped_stage_column_code!(
             end
         end
     end
-    loop!(b, 1:(R ÷ 16)) do inner, i
-        row = first_row(inner, i)
+    # The counter is the row itself, by which the loops over all columns are known as one over whole tiles.
+    loop!(b, 1:16:R) do inner, row
         values = copy(shared)
         values[something(kept, product)] = load!(inner, V, acc, row, j)
         value = stored_value!(inner, O, shift, value!(inner, f, result, values, stage_argument(inner, arguments, offset, row)))
