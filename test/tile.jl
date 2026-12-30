@@ -884,7 +884,11 @@ module TileKernels
         nt.store(y, (1, 1, 1, n), pooled)
         return nothing
     end
-    nt.memory_tile_padding(::typeof(pooled_blocks_inserted!)) = true
+    function unrolled_blocks_inserted!(y, w, b, x)
+        nt.@compiler_options unroll = true
+        return pooled_blocks_inserted!(y, w, b, x)
+    end
+    nt.memory_tile_padding(::Union{typeof(pooled_blocks_inserted!), typeof(unrolled_blocks_inserted!)}) = true
 
     function patches_of_images!(y, x, tiles)
         M, N, C = tiles
@@ -4093,13 +4097,15 @@ if npu_present()
 
         @testset "blocks of maxima that are inserted" begin
             X, W, B = BFloat16.(rand(rng, -2:2, 12, 12, 2, 32)), BFloat16.(rand(rng, -2:2, 5, 5, 2, 16)), BFloat16.(rand(rng, -3:3, 1, 16))
-            y, w, b, x = NPUArray(fill(BFloat16(99), 4, 4, 16, 32)), NPUArray(W), NPUArray(B), NPUArray(X)
-            quiet(() -> @npu grid = (32,) TileKernels.pooled_blocks_inserted!(y, w, b, x))
             sums = [sum(Float32.(X[i .+ (4:-1:0), j .+ (4:-1:0), :, n]) .* W[:, :, :, c]) + B[c] for i in 1:8, j in 1:8, c in 1:16, n in 1:32]
             largest = [max(maximum(sums[(2i - 1):2i, (2j - 1):2j, c, n]), 0) for i in 1:4, j in 1:4, c in 1:16, n in 1:32]
-            # The core compiler of toolchain 22.0.0+3 moves some loads above stores to the same address, so with several
-            # vectors in an iteration (`unroll = true`) this is wrong. 22.0.0+4 has the fix (llvm-aie #1675).
-            @test Array(y) == BFloat16.(largest)
+            # The second is wrong with toolchain 22.0.0+3, whose core compiler moves some loads above stores to the
+            # same address. 22.0.0+4 has the fix (llvm-aie #1675).
+            for f! in (TileKernels.pooled_blocks_inserted!, TileKernels.unrolled_blocks_inserted!)
+                y, w, b, x = NPUArray(fill(BFloat16(99), 4, 4, 16, 32)), NPUArray(W), NPUArray(B), NPUArray(X)
+                quiet(() -> @npu grid = (32,) f!(y, w, b, x))
+                @test Array(y) == BFloat16.(largest)
+            end
         end
 
         @testset "functions of rounded products" begin
