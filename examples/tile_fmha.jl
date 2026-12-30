@@ -10,7 +10,7 @@
 # | a causal kernel stops at the last block of keys it sees | it goes over all blocks | the blocks are sent to four cores that stop at different ones |
 # | one mask, a tile of `Bool` | two sums with `ifelse` | a core cannot store a tile of `Bool` |
 # | scores are masked, then scaled | the queries are scaled | once for all keys, and a product of `Float32` with `-Inf` is a NaN on a core |
-# | exponentials in `Float32` | in `BFloat16`, with sums in `Float32` | a core computes them in a third of the time, and the error stays well within what the test allows |
+# | exponentials in `Float32` | in `BFloat16`, with sums in `Float32` | a core computes them in a third of the time; the relative error of the results is 0.2% to 0.6% for 128 to 4096 keys, the most where few keys have most of the weight, and 0.2% in `Float32` |
 # | `ct.@compiler_options`, `latency = ...` | none | there are no such hints |
 # | `ct.@fpmode` | none | the vector unit always takes subnormal numbers as zero |
 # | `Float16`, tiles of 128 x 128 or 64 x 64 | `BFloat16`, 32 x 32 | a core multiplies `BFloat16` and has 64 KiB |
