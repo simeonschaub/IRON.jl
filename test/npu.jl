@@ -1288,7 +1288,11 @@ if npu_present()
             fs = ((x, y) -> Float32(Int(x) << 7 + Int(y)), (x, y) -> Float32(Int(x) << 31 + Int(y)))
             @test agrees(on_core(fs, x, reverse(x), Float32), fs, x, reverse(x))
             x, y = BFloat16.(COUNTS), Float32.(INTEGERS)
-            fs = ((x, y) -> Float32(Int(unsafe_trunc(Int32, x)) + 1),)
+            fs = (
+                (x, y) -> Float32(Int(unsafe_trunc(Int32, x)) + 1), (x, y) -> Float32(unsafe_trunc(Int, x) + 1),
+                (x, y) -> Float32(unsafe_trunc(Int, y)), (x, y) -> Float32(unsafe_trunc(Int, y * 4096.0f0) + 1),
+                (x, y) -> Float32(unsafe_trunc(UInt64, abs(y) * 4096.0f0)),
+            )
             @test agrees(on_core(fs, x, y, Float32), fs, x, y)
         end
     end
