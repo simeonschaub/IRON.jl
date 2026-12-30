@@ -9,7 +9,8 @@
 # | `off_kv_h = cld(head_idx, QUERY_GROUP_SIZE)` | a loop over the heads of a group | the same |
 # | a causal kernel stops at the last block of keys it sees | it goes over all blocks | the blocks are sent to four cores that stop at different ones |
 # | one mask, a tile of `Bool` | two sums with `ifelse` | a core cannot store a tile of `Bool` |
-# | scores are masked, then scaled | scaled, then masked | a product of `Float32` with `-Inf` is a NaN on a core |
+# | scores are masked, then scaled | the queries are scaled | once for all keys, and a product of `Float32` with `-Inf` is a NaN on a core |
+# | exponentials in `Float32` | in `BFloat16`, with sums in `Float32` | a core computes them in a third of the time, and the error stays well within what the test allows |
 # | `ct.@compiler_options`, `latency = ...` | none | there are no such hints |
 # | `ct.@fpmode` | none | the vector unit always takes subnormal numbers as zero |
 # | `Float16`, tiles of 128 x 128 or 64 x 64 | `BFloat16`, 32 x 32 | a core multiplies `BFloat16` and has 64 KiB |
@@ -44,6 +45,7 @@ function fmha_kernel(
         l_i = zeros(Float32, (1, TILE_M))
         acc = zeros(Float32, (TILE_D, TILE_M))
         q = reshape(nt.load(Q; index = (1, idx_x, head_idx), shape = (TILE_D, TILE_M, 1)), (TILE_D, TILE_M))
+        q = convert(nt.Tile{T}, q .* qk_scale)
 
         # The first block of keys that some query does not see whole.
         mask_start = fld(k_seqlen, TILE_N)
@@ -51,7 +53,7 @@ function fmha_kernel(
 
         for j in 0:(cld(k_seqlen, TILE_N) - 1)
             k = reshape(nt.load(K; index = (j + 1, 1, off_kv_h), shape = (TILE_N, TILE_D, 1), order = (2, 1, 3)), (TILE_N, TILE_D))
-            qk = muladd(k, q, zeros(Float32, (TILE_N, TILE_M))) .* qk_scale
+            qk = muladd(k, q, zeros(Float32, (TILE_N, TILE_M)))
 
             if (CAUSAL | !EVEN_K) & (j >= mask_start)
                 offs_n = j * TILE_N .+ offs_n_tile
@@ -60,14 +62,14 @@ function fmha_kernel(
             end
 
             m_ij = max.(m_i, maximum(qk; dims = 1))
-            p = exp2.(qk .- m_ij)
-            l_ij = sum(p; dims = 1)
-            alpha = exp2.(m_i .- m_ij)
+            p = exp2.(convert(nt.Tile{T}, qk .- m_ij))
+            l_ij = sum(convert(nt.Tile{Float32}, p); dims = 1)
+            alpha = exp2.(convert(nt.Tile{T}, m_i .- m_ij))
             l_i = l_i .* alpha .+ l_ij
             acc = acc .* alpha
 
             v = reshape(nt.load(V; index = (1, j + 1, off_kv_h), shape = (TILE_D, TILE_N, 1)), (TILE_D, TILE_N))
-            acc = muladd(v, convert(nt.Tile{T}, p), acc)
+            acc = muladd(v, p, acc)
             m_i = m_ij
         end
 
