@@ -138,6 +138,9 @@ const KEPT_LAUNCH_TIME = 3.0e-5
 const GROUPS_ROUND_TIME = 5.4e-6
 const GROUPS_RESULT_TILES = 4.6
 const GROUPS_NORM = 10
+# The seconds that each line of a cache takes besides of weights that are stored turned and sent in the
+# rows of a tile. Fitted to 42 times of 15 sizes, and the same to 0.1 ns whichever size is left out.
+const TURNED_LINE_TIME = 4.0e-10
 
 # The seconds that the columns of the array together wait where the next run of bytes of the
 # results is in another page of host memory than the one before it, as for `Int8` on NPU2
@@ -335,9 +338,9 @@ of the array together move, and of what a core computes, all in the constants fr
 for every group of columns. In a design over `rows` a column of the array is sent the `x` of
 one row of cores, and else, as with few columns, that of all four.
 
-- The weights are read in the columns of a tile, or in its rows where they are stored `turned`, and
-  `x` in runs of as many rows as a memory tile holds. A column of a tile of results may be in
-  another page than the one before it (`page_time`).
+- The weights are read in the columns of a tile, or in its rows where they are stored `turned` (in all
+  of the band's where the memory tiles keep it), and `x` in runs of as many rows as a memory tile
+  holds. A column of a tile of results may be in another page than the one before it (`page_time`).
 - A core that has no room for two tiles of results (`two_results`) waits until each is sent. Tiles
   of fewer than `INT8_SUM_ROWS` rows take it longer, and those that are not in `strips` too (see
   `takes_strips`).
@@ -349,8 +352,8 @@ one row of cores, and else, as with few columns, that of all four.
   (see [`rows_ahead!`](@ref)).
 """
 function groups_time(
-        planning, form::DenseForm, M::Int, K::Int, N::Int, out::Int; rows::Bool = true, beside::Bool = false, kept::Bool = int8_kept(planning, form, M, K, N, rows, out, beside),
-        strips::Bool = true, turned::Bool = false,
+        planning, form::DenseForm, M::Int, K::Int, N::Int, out::Int; rows::Bool = true, beside::Bool = false, turned::Bool = false,
+        kept::Bool = int8_kept(planning, form, M, K, N, rows, out, beside; turned), strips::Bool = true,
     )
     most = tile_columns(planning)
     shares = launch_shares(dense_grid(form, M, N, most); most)
@@ -362,14 +365,16 @@ function groups_time(
     turns = form.kind === :groups ? groups : 1
     band, sent = form.tm * covered, kept ? 1 : turns
     # The runs of bytes in host memory that a band of the weights is read in.
-    runs = turned ? parts * form.tm : covered
+    whole = kept && sends_whole(form, K)
+    runs = !turned ? covered : whole ? form.tm : parts * form.tm
+    lines = turned && !whole ? cld(form.Kp, LINE_SIZE) : 0
     # A run is read in whole lines of a cache.
     weights = rounds * turns * (kept ? band / GROUPS_STREAM_RATE : runs * max(band ÷ runs, LINE_SIZE) / WEIGHT_BYTE_RATE)
     x = rounds * columns * (covered / WEIGHT_BYTE_RATE + (kept ? covered / held * KEPT_X_RUN_TIME : 0.0))
     # The columns of the array that read `x`: over rows one for each row of cores.
     readers = rows ? CORE_ROWS : cols
     moved = (sent * cols * rounds * band + rounds * readers * columns * covered + out * M * N) / (kept ? KEPT_HOST_RATE : SENT_HOST_RATE) +
-        rounds * readers * columns * covered / held * GROUPS_RUN_TIME + sent * cols * rounds * runs * GROUPS_COLUMN_TIME +
+        rounds * readers * columns * covered / held * GROUPS_RUN_TIME + sent * cols * rounds * runs * (GROUPS_COLUMN_TIME + lines * TURNED_LINE_TIME) +
         page_time(form.tm, M, N, out)
     sums, slower = form.tm * form.tn, INT8_SUM_ROWS / min(form.tm, INT8_SUM_ROWS)
     blocked = strips ? 0 : form.tm * form.Kp + form.Kp * form.tn + sizeof(Int32) * sums

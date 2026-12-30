@@ -268,19 +268,27 @@ end
 # with results of `out` bytes an element, and whether it does in the design over rows of the product
 # alone (see `launch_kept`).
 int8_kept_bytes(form::DenseForm, out::Int) = kept_bytes(max(form.hold, form.Kp) * form.tn, form.tm * form.Kp, form.tm * form.tn * out)
-function int8_kept(planning, form::DenseForm, M::Int, K::Int, N::Int, over::Bool, out::Int, beside::Bool = false)
+function int8_kept(planning, form::DenseForm, M::Int, K::Int, N::Int, over::Bool, out::Int, beside::Bool = false; turned::Bool = false)
     (over && form.kind === :groups && planning.options.tiles.keep !== false && planning.shared === nothing) || return false
     kept_walks(8 * form.Kp) || return false
     cols = tile_columns(planning)
     # With columns of the array that have no band, the others wait for those.
     cld(M, form.tm) >= cols || return false
     groups, band, room = cld(cld(N, CORE_ROWS), form.tn), form.tm * dense_parts(form, K) * form.Kp, int8_kept_bytes(form, out)
-    (band <= room && kept_pieces(groups) <= KEPT_PIECES) || return false
+    (groups > 1 && band <= room && kept_pieces(groups) <= KEPT_PIECES) || return false
     bands = cld(M, form.tm)
     descriptors_fit(int8_kept_descriptors(form, M, K, N, room, beside, cols)) || return false
     waited = (2 * band > room ? bands * band / KEPT_BAND_RATE : 0.0) + (beside ? cld(bands, cols) * KEPT_BESIDE_TIME : 0.0)
-    return (groups - 1) * bands * K * cld(form.tm, KEPT_RUN_BYTES) * KEPT_RUN_TIME > KEPT_TIME + waited
+    # Whole columns, which are sent only where they are kept, are hardly any runs, and the rows
+    # of tiles that they replace count in lines of a cache.
+    less, run = turned && sends_whole(form, K) ? (groups, LINE_SIZE) : (groups - 1, KEPT_RUN_BYTES)
+    runs = turned ? dense_parts(form, K) * form.tm * cld(form.Kp, run) : K * cld(form.tm, run)
+    return less * bands * runs * KEPT_RUN_TIME > KEPT_TIME + waited
 end
+
+# Whether the host sends the columns of weights that are stored turned whole to memory tiles that keep them
+# (see `kept_whole`).
+sends_whole(form::DenseForm, K::Int) = form.step == form.Kp && K % form.Kp == 0 && K ÷ 8 <= KEPT_COUNT
 
 # The descriptors that the memory tile's tasks take in a launch of such a product (see
 # `kept_descriptors_used`) on `cols` columns, whose weights have `room` bytes in it.

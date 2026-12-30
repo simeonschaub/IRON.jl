@@ -1745,10 +1745,13 @@ function launch_kept(kernels::Vector{TileKernel}, stages::Vector{StageLaunch}, l
         saved -= count(round -> any(c -> length(c.shared) > 1, round), columns) * KEPT_BESIDE_TIME
         for round in columns, c in round, (parts, times) in c.shared
             elements = shared_elements(design, stage, parts)
-            again, bytes = times - kept_host_repeat(link, elements, times), sizeof(design.streams.eltypes[SHARED_STREAM])
-            again > 0 || continue
-            repeats = true
-            saved += again * sum(((_, p),) -> part_runs(p.dims, KEPT_RUN_BYTES ÷ bytes), parts) * KEPT_RUN_TIME
+            host, T = kept_host_repeat(link, elements, times), design.streams.eltypes[SHARED_STREAM]
+            times > host || continue
+            repeats, bytes = true, sizeof(T)
+            # Whole columns, which are sent only where they are kept, are hardly any runs, and the
+            # rows of tiles that they replace count in lines of a cache.
+            less, run = kept_whole(link, map(last, parts), T, elements, times) === nothing ? (times - host, KEPT_RUN_BYTES) : (times, LINE_SIZE)
+            saved += less * sum(((_, p),) -> part_runs(p.dims, run ÷ bytes), parts) * KEPT_RUN_TIME
             elements <= kept_half(link) || (saved -= elements * bytes / KEPT_BAND_RATE)
         end
     end

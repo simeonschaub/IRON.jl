@@ -838,6 +838,22 @@ end
             @test memory(true).kept && !memory(false).kept
         end
     end
+    # The same for weights that are stored turned, of which the host sends the columns whole if they are kept.
+    for (M, K, N, form, kept) in (
+            (512, 4096, 512, (64, 64, 128, 512), true), (1024, 2048, 512, (64, 64, 128, 512), true), (2048, 1024, 512, (64, 64, 128, 512), true),
+            (1024, 1024, 512, (64, 64, 128, 512), true), (512, 512, 1024, (64, 64, 128, 512), false),
+            (512, 4096, 512, (64, 128, 64, 512), false), (1024, 1024, 1024, (64, 32, 128, 1024), true),
+        )
+        tm, tn, Kp, hold = form
+        wanted = IRON.DenseForm(tm, tn, Kp, :groups, Kp, hold)
+        left, right, sums = host(Int8, K, M), host(Int8, K, N), host(Int32, M, N)
+        plain, _, none = IRON.fuse(Broadcast.instantiate(lazy(identity, IRON.MatMul(transpose(left), right))))
+        launch = only(launches([IRON.Statement(plain, sums, IRON.MatMul(transpose(left), right), none)]; form = wanted))
+        stage = only(launch.tiles.stages)
+        arrays = [(sums, left, right)[findfirst(==(b), stage.arrays)] for b in 1:3]
+        memory = IRON.stages_memory(IRON.TileKernel[stage.kernel], [stage], arrays, IRON.TileOptions())
+        @test memory.kept == IRON.int8_kept(IRON.Planning(), wanted, M, K, N, true, 4; turned = true) == kept
+    end
     # The results of a round tell that the memory tile has sent what it keeps for it. A launch whose
     # kernel stores nothing in its rounds has none, so its weights are not kept.
     for stored in ([1], [0], [1, 0], [1, 1])
@@ -892,13 +908,10 @@ end
     @test IRON.page_time(64, 1024, 256, 4) == 2 * IRON.page_time(128, 1024, 256, 4)
     @test IRON.page_time(64, 2048, 128, 2) == IRON.page_time(64, 2048, 128, 4)
     @test IRON.page_time(64, 1024, 512, 4) < IRON.page_time(64, 1024, 511, 4) / 100
-    # Weights that are stored turned are read in the rows of a tile: those of 64 rows and 128
-    # columns in half as many runs of bytes.
+    # Weights that are stored turned are read in the rows of a tile, or in whole columns where they are kept.
     let dims = (4096, 1024, 512), wide = IRON.DenseForm(64, 32, 128, :groups, 128, 1024), square = IRON.DenseForm(64, 128, 64, :groups, 64, 512)
         seconds(form, turned; planning = IRON.Planning()) = IRON.dense_time(planning, form, dims..., Int8, Int8; turned)
-        @test seconds(wide, true) < seconds(wide, false) && seconds(square, true) == seconds(square, false)
-        sent(turned) = IRON.groups_time(IRON.Planning(), wide, dims..., 4; kept = false, turned)
-        @test sent(true) < 0.9 * sent(false)
+        @test seconds(wide, true) < seconds(wide, false) && seconds(square, true) > seconds(square, false)
     end
     # A transfer goes at most 4 MB from one column to the next.
     function tall(M)
