@@ -172,19 +172,21 @@ function pass_tiles!(known, from, to)
 end
 
 """
-    read_fills!(ir) -> Int
+    read_fills!(ir)
 
 Have the kernel `ir` read the `Bool` itself where it reads a tile filled with one that is
-only read, as `fill(true, M, N)` in `mask .& (a .< b)`, and return how many tiles that
-removed.
+only read, as `fill(true, M, N)` in `mask .& (a .< b)`.
 """
 function read_fills!(ir::RegionIR.IR)
+    # Of `Bool` only, as each load of a mask takes a comparison. For other types it would work
+    # too, but change the code of the kernels that have such fills, with no gain measured.
     fills = RegionIR.Op[]
     RegionIR.walk(ir) do op
         RegionIR.kind(ir, op) == k"nputile.tile" && eltype(RegionIR.type(ir, RegionIR.result(ir, op))) === Bool &&
             !isempty(RegionIR.operands(ir, op, :fill)) && push!(fills, op)
     end
-    return count(op -> read_number!(ir, op), fills)
+    foreach(op -> read_number!(ir, op), fills)
+    return ir
 end
 
 function read_number!(ir::RegionIR.IR, fill::RegionIR.Op)

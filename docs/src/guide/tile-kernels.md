@@ -196,6 +196,9 @@ IRON: the tile kernel `squared_index!` cannot be compiled:
     product of two values that both vary, (nt.bid(1)) * (nt.bid(1)).
 ```
 
+A `for j in a:b` with loads or stores may start and end at values that are known when
+the launch starts. Only an end of `typemax(Int)` is an error.
+
 `nt.eachtile(A, shape; step)` gives tiles whose origins are `step` apart
 instead of `shape`, for tiles that overlap or that start at any column:
 
@@ -294,6 +297,12 @@ both = nt.insert(nt.insert(zeros(Float32, 2R, C), (1, 1), a .+ b), (2, 1), (a .-
 is one loop that stores every vector where it belongs in `both`. An operand
 that a broadcast repeats, a column or a row, has to be a tile of its own for
 that: a loaded one or the result of a broadcast, not a part of another tile.
+
+**Masks are tiles of `Bool`.** A comparison of tiles gives one, `.&`, `.|`, `.!`, `xor.`,
+`.==`, `.!=` and `ifelse.` combine them, and `ifelse.(mask, a, b)` selects by one. A kernel
+can start from `fill(true, dims...)`, and load and store arrays of `Bool` like any others.
+What a core has to keep or move of a mask takes a byte for each element. A mask that only the
+next broadcasts read is not kept.
 
 **A short loop computes four vectors at a time.** A core waits several cycles
 for a vector it loads, so a loop that loads, adds and stores one vector in an

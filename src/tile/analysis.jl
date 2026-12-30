@@ -650,8 +650,8 @@ end
 """
     exclude_ends!(ir)
 
-Have the loops over `a:b` with loads or stores end before `b + 1`, where neither `a` nor `b` is
-a constant. `RegionIR.exclusive_loops!` makes two loops of such a one, as `b` may be
+Have the loops over `a:b` with loads or stores end before `b + 1`, where `b` is no constant, and
+`a` is none either or the step is not 1. `RegionIR.exclusive_loops!` makes two loops of such a one, as `b` may be
 `typemax(Int)`, and the plan of a launch has no bounds for them. A launch refuses that `b`
 (see `loop_trips`).
 """
@@ -667,6 +667,8 @@ function exclude_ends!(ir::RegionIR.IR)
         past = call!(b, Core.Intrinsics.add_int, Int, RegionIR.operand(ir, op, :upper), literal(1))
         RegionIR.setoperand!(ir, RegionIR.Use(ir, op, :upper), past)
         RegionIR.setattributes!(ir, op; inclusive = false)
+        # Internal to RegionIR, whose own rewrites of such loops end with it: the loop now returns its
+        # carries, for which their types and facts have to hold after the last iteration too.
         RegionIR.complete_with_carries!(ir, op)
     end
     return ir
@@ -1065,6 +1067,7 @@ function loop_trips(env::LaunchValues, loop::KernelLoop)
     lower = launch_value(env, RegionIR.operand(ir, loop.op, :lower))
     upper = launch_value(env, RegionIR.operand(ir, loop.op, :upper))
     step = launch_value(env, RegionIR.operand(ir, loop.op, :step))
+    # `b + 1` of `exclude_ends!`, where `b` is `typemax(Int)`.
     upper == typemin(Int) && throw(KernelError("the loop at $(loop.line) counts to `typemax(Int)`, for which a core has no next number"))
     return max(0, cld(upper - lower, step))
 end
