@@ -1501,6 +1501,14 @@ module TileKernels
 
     # A broadcast after another that repeats a column of an operand of the
     # first, which shares its memory.
+    # The point of the grid is read before the broadcasts, or between them.
+    function chained_bid!(y, a, before)
+        j = nt.bid(1)
+        t = nt.load(a, (1, j), (32, 16)) .* 2
+        nt.store(y, (1, j), t .+ (before[] ? j : nt.bid(1)))
+        return nothing
+    end
+
     function chained_column!(y, a, tiles)
         j = nt.bid(1)
         x = nt.load(a, (1, j), tiles)
@@ -2689,6 +2697,10 @@ end
         # The result may be kept in the memory of an operand of any of them.
         move = only(op for op in IRON.RegionIR.ops(chained.ir, IRON.RegionIR.ROOT) if string(IRON.RegionIR.kind(chained.ir, op)) == "nputile.move")
         @test length(IRON.RegionIR.operands(chained.ir, move)) == 3
+        # The point of the grid is no reason for a second loop, wherever it is read.
+        spelled(before) = IRON.tile_kernel(TileKernels.chained_bid!, Tuple{F2, F2, typeof(nt.Constant(before))})
+        design(before) = string(IRON.generate_mlir(IRON.canonical_program(IRON.kernels_design([spelled(before)]))))
+        @test count_of(spelled(false), "scf.for") == 2 && design(true) == design(false)
         # A column that is a part of an operand is read in every iteration:
         # the loops stay two.
         column = IRON.tile_kernel(TileKernels.chained_column!, Tuple{F2, F2, C})

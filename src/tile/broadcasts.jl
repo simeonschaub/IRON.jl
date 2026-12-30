@@ -281,7 +281,7 @@ function fusion_plan(ir::RegionIR.IR, head::LaneLoop, second::LaneLoop, between:
         pure = if k == k"nputile.tile"
             # A new tile, filled or not.
             !any(x -> is_tile_value(ir, x), operands)
-        elseif f === tile_view || k == k"nputile.extract"
+        elseif f === tile_view || k == k"nputile.extract" || k == k"nputile.bid"
             true
         elseif f !== nothing && f !== vload && f !== vstore!
             results = RegionIR.results(ir, o)
