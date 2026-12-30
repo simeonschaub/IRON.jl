@@ -286,7 +286,7 @@ end
 function launch_values(ir::RegionIR.IR, dead::Set{RegionIR.Op})
     reader = KernelReader(
         ir, KernelLoop[], Dict{RegionIR.Value, Int}(), Dict{Int, Tuple{Affine, Int}}(),
-        Dict{RegionIR.Value, Any}(), Dict{RegionIR.Value, Bool}(), TileAccess[], String[], 0,
+        Dict{RegionIR.Value, Any}(), Dict{RegionIR.Value, Union{Nothing, Vector{Int}}}(), TileAccess[], String[], 0,
     )
     known(v) = launch_known(reader, v) && constant_operand(ir, v) === nothing
     host = Set{RegionIR.Op}()

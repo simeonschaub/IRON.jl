@@ -203,7 +203,8 @@ from 1.
 In a grid of several axes, the first is the four cores of a column. The points of
 the others, as many as a kernel wants, are dealt out to the columns like those of one
 axis, with the earlier axes counting fastest: in a grid `(4, y, z)`, `nt.bid(2)` is
-`mod1(n, y)` and `nt.bid(3)` is `cld(n, y)` of point `n` of a grid `(4, y * z)`.
+`mod1(n, y)` and `nt.bid(3)` is `cld(n, y)` of point `n` of a grid `(4, y * z)`. An index
+may have these of `nt.bid(2)` too, for a `y` that is known when a launch starts.
 """
 bid(axis::Integer) = throw(HostCall("nt.bid"))
 Base.Experimental.@overlay IRONMethodTable @inline bid(axis::Integer) = block_id(Int(axis))

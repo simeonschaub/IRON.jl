@@ -81,7 +81,12 @@ that a launch fits raises instead of splitting.
 of constant multiples of a `GridAxis`, of the `LoopCounter`s of the `scf.for`
 loops around the access, and of `LaunchValue`s. A launch value is one that the
 host can compute when a launch starts: constants, integer arguments, sizes,
-grid extents, and arithmetic and conditions on those. Anything else is
+grid extents, and arithmetic and conditions on those. What is computed from one
+`nt.bid` past the first and launch values in another way, such as
+`cld(nt.bid(2), H)`, is a `PointValue`. A launch computes it for every point of the
+axis, splits the axis where the values of an index stop growing evenly, and
+continues with the grid that has the parts as axes, and with the indices as sums
+over those (`split_points`). Anything else is
 collected as a problem with its source line, and all problems are thrown
 together.
 

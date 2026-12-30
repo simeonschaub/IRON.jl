@@ -143,11 +143,12 @@ every step of the compiler.
   `examples/tile_attention.jl` computes a head in each core.
 - **More axes** are dealt to the columns together with the second, the earlier
   ones counting fastest: a grid `(4, y, z)` is `(4, y * z)` with two indices for its
-  points. An index that counts both in a row is
-  `(nt.bid(3) - 1) * Y + nt.bid(2)`, where the constant `Y` is the extent `y` of the
-  second axis: with a smaller one, several points have the same tile.
-  `examples/tile_fmha.jl` has the heads of queries that share their keys along the
-  second axis, the heads of keys along the third, and the batches along the fourth.
+  points, which are `mod1(n, y)` and `cld(n, y)` of a point `n` of the latter.
+  An index that counts both in a row is `(nt.bid(3) - 1) * Y + nt.bid(2)`, where the
+  constant `Y` is the extent `y` of the second axis: with a smaller one, several
+  points have the same tile. A kernel may also compute its indices from `nt.bid(2)`
+  alone, as `examples/tile_fmha.jl` does with the heads and the batches: the
+  transfers are the same.
 - **Tiles must fit.** A core holds two buffers for each of its streams, each
   as large as the largest tile on the stream, and the tiles the kernel keeps.
   The report shows the total, and a launch that needs more than 64 KiB is an
@@ -187,7 +188,12 @@ nt.candidates(dense!, y, W, x, b;
 the launch starts. The index of a load or a store must therefore be a sum of
 constant multiples of `nt.bid`s, loop counters and values that are known when
 the launch starts: integer arguments, `size(A, d)`, `nt.num_blocks(axis)`,
-and arithmetic on those. Anything else is an error that names the line:
+and arithmetic on those. An `nt.bid` past the first may also be divided by such a value,
+as with `cld(nt.bid(2), H)` and `mod1(nt.bid(2), H)`, or `fld(nt.bid(2) - 1, H)` and
+`mod(nt.bid(2) - 1, H)`: the launch then sees the points of that axis as those of
+several, so the extent has to be a multiple of `H`, and of two divisors one a multiple
+of the other. A core that also computes with such a number divides `Int32`s, as in
+`cld(nt.bid(2) % Int32, H % Int32)`: it cannot divide 64-bit integers. Anything else is an error that names the line:
 
 ```text
 IRON: the tile kernel `squared_index!` cannot be compiled:
@@ -675,7 +681,7 @@ the NPU unchanged, though, because the cores have no access to the arrays.
 | the launch | `@cuda backend=cuTile blocks=grid f(...)` | `@npu grid = grid f(...)`; also programs of several stages |
 | the grid | up to three axes | any number of axes: the cores of a column, and those that are dealt to 8 columns |
 | what blocks share | nothing: every block reads the arrays | what a load does not take from `nt.bid(1)` is sent once to a column of cores |
-| indices | any value | sums of constant multiples of `nt.bid`s, loop counters and values known at launch; no `gather`, `scatter` or atomic operations |
+| indices | any value | sums of constant multiples of `nt.bid`s, of `cld`, `mod1`, `fld` and `mod` of one past the first, of loop counters and of values known at launch; no `gather`, `scatter` or atomic operations |
 | stores of two blocks into one element | undefined | an error when the launch starts, which names the element and both grid points; allowed with `overlap = true` or `edge = :overlap`, where both have to store the same value |
 | `muladd(a, b, c)`, `a * b` | any element type | `BFloat16` with a `Float32` sum, in multiples of 16 rows; `Int8` with an `Int32` sum |
 | `order` | of loads, stores and `eachtile`; changes how an array is read | of a load of an array only, for a tile with at most two dimensions of more than one element, as `permutedims`, which the core does after the tile arrives |

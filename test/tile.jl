@@ -467,7 +467,7 @@ module TileKernels
         return nothing
     end
 
-    # Remainders and choices that are not of the points of the grid.
+    # Remainders and choices that are not of the points of the grid alone.
     function other_index!(y, x, n::Int)
         for j in 1:8
             nt.store(y; index = (nt.bid(1), j), tile = nt.load(x; index = (nt.bid(1), mod1(j, 3)), shape = (16, 1)))
@@ -481,10 +481,48 @@ module TileKernels
         return nothing
     end
 
-    function group_index!(y, x, G::Int)
-        head = nt.bid(2)
-        t = nt.load(x; index = (nt.bid(1), cld(head, G)), shape = (16, 1)) .+ nt.load(x; index = (nt.bid(1), mod1(head, G)), shape = (16, 1))
-        nt.store(y; index = (nt.bid(1), head), tile = t)
+    # A tile by `f`, one of `DIVIDED`, of the point, and one that the four cores share.
+    function divided!(y, x, w, f, H::Int, G::Int)
+        n = nt.bid(2)
+        t = nt.load(x; index = (nt.bid(1), f(n, H, G)), shape = (16, 1)) .+ nt.load(w; index = (1, cld(n, H)), shape = (16, 1))
+        nt.store(y; index = (nt.bid(1), n), tile = t)
+        return nothing
+    end
+    const DIVIDED = (
+        (n, H, G) -> cld(n, H), (n, H, G) -> mod1(n, H), (n, H, G) -> fld(n - 1, H) + 1, (n, H, G) -> mod(n - 1, H) + 1, (n, H, G) -> fld1(n, G),
+        (n, H, G) -> (n - 1) ÷ G + 1, (n, H, G) -> (n - 1) % H + 1, (n, H, G) -> cld(mod1(n, H), G), (n, H, G) -> mod1(mod1(n, H), G),
+        (n, H, G) -> 3 * cld(n, H) + n - mod1(n, G), (n, H, G) -> (cld(n, H) - 1) * G + mod1(n, G),
+    )
+
+    const SHIFTED = (n, H, G) -> fld(n, H) + 1
+    const UNEVEN = (n, H, G) -> n < 3 ? 1 : 2n
+
+    # The same number as an index and as a value of the core.
+    function counted_heads!(y, x, H::Int)
+        n, h = nt.bid(2) % Int32, H % Int32
+        head = mod1(n, h)
+        t = nt.load(x; index = (nt.bid(1), head), shape = (16, 1)) .+ (100 * cld(n, h) + head)
+        nt.store(y; index = (nt.bid(1), nt.bid(2)), tile = t)
+        return nothing
+    end
+
+    # What `by_axes!` stores with `a = (0, 1, 0)`, for the points of the grid `(4, G, H ÷ G, B)` in a row.
+    function by_divisions!(y, x, w, H, G, b)
+        head, batch = mod1(nt.bid(2), H), cld(nt.bid(2), H)
+        points = (mod1(head, G), cld(head, G), batch)
+        t = nt.load(x; index = (nt.bid(1), points[2]), shape = (16, 1))
+        t = t .+ nt.load(w; index = (1, 1 + sum(b .* (points .- 1))), shape = (16, 1))
+        nt.store(y; index = (nt.bid(1), points...), tile = reshape(t .+ 1, (16, 1, 1, 1)))
+        return nothing
+    end
+
+    function divided_store!(y, x, H::Int)
+        nt.store(y; index = (nt.bid(1), cld(nt.bid(2), H)), tile = nt.load(x; index = (nt.bid(1), nt.bid(2)), shape = (16, 1)))
+        return nothing
+    end
+
+    function core_index!(y, x)
+        nt.store(y; index = (nt.bid(1), nt.bid(2)), tile = nt.load(x; index = (cld(nt.bid(1), 2), nt.bid(2)), shape = (16, 1)))
         return nothing
     end
 
@@ -2361,10 +2399,10 @@ end
         I(n) = nt.TileArray{Int32, n}
         elements(p) = vec([p.offset + sum((i .- 1) .* reverse(last.(p.dims))) for i in Iterators.product(map(n -> 1:n, reverse(first.(p.dims)))...)])
         # What the transfers of all columns move, and their number, against the same loops in Julia.
-        function moved(kernel, sizes, grid, tiles; cols = 8, in_turn = false)
+        function moved(kernel, sizes, grid, tiles; cols = 8, in_turn = false, integers = ())
             dealt = CartesianIndices(Base.tail(grid))
             design, n = IRON.kernels_design([kernel]), length(sizes)
-            plan = IRON.plan_launch(kernel; sizes, grid, reach = IRON.grid_reach(grid))
+            plan = IRON.plan_launch(kernel; sizes, grid, integers, reach = IRON.grid_reach(grid))
             stage = IRON.StageLaunch(1, plan, Dict(a => a for a in 1:n), Dict(a => 0 for a in 1:n))
             lengths, counts = [map(prod, sizes); 0], Int[]
             for share in IRON.launch_shares(grid; most = cols, in_turn), slot in (IRON.OWN_STREAM, IRON.SHARED_STREAM, IRON.OUT_STREAM)
@@ -2421,10 +2459,49 @@ end
         @test occursin("does not depend on `nt.bid(3)`", kernel_error(() -> planned((4, 4, 2))))
         @test occursin("uses axis 3 of the grid", kernel_error(() -> planned((4, 8))))
         @test occursin("has 4 points", kernel_error(() -> IRON.launch_shares((3, 5, 2); most = 8)))
-        message = kernel_error(() -> IRON.tile_kernel(TileKernels.group_index!, Tuple{I(2), I(2), Int}))
-        @test count("of the grid `(4, y, z)`", message) == 2
         message = kernel_error(() -> IRON.tile_kernel(TileKernels.other_index!, Tuple{I(2), I(2), Int}))
-        @test occursin("not a sum of constant multiples", message) && !occursin("(4, y, z)", message)
+        @test occursin("not a sum of constant multiples", message) && occursin("by a value known when the launch starts", message)
+        @test occursin("cld", kernel_error(() -> IRON.tile_kernel(TileKernels.core_index!, Tuple{I(2), I(2)})))
+
+        # Indices that divide the points of an axis, against the same functions in Julia.
+        for f in TileKernels.DIVIDED, fixed in (true, false)
+            integer(n) = fixed ? typeof(nt.Constant(n)) : Int
+            kernel(H, G) = IRON.tile_kernel(TileKernels.divided!, Tuple{I(2), I(2), I(2), typeof(f), integer(H), integer(G)})
+            for _ in 1:4
+                # With one batch, a column is sent its tile of `w` once.
+                G, k, B = rand(rng, 1:4), rand(rng, 1:4), rand(rng, 2:5)
+                H = G * k
+                sizes = [(64, H * B), (64, maximum(n -> f(n, H, G), 1:(H * B))), (16, B)]
+                out, whole, some = (LinearIndices(s) .- 1 for s in sizes)
+                tiles(slot, n) = slot == IRON.OUT_STREAM ? out[:, n] : slot == IRON.OWN_STREAM ? whole[:, f(n, H, G)] : some[:, cld(n, H)]
+                moved(kernel(H, G), sizes, (4, H * B), tiles; cols = rand(rng, 1:8), in_turn = rand(rng, Bool), integers = fixed ? () : (H, G))
+            end
+        end
+        for _ in 1:20
+            G, k, B = rand(rng, 1:4), rand(rng, 2:4), rand(rng, 2:5)
+            b, dims = rand(rng, ((0, 1, k), (1, G, 0), (0, 0, 1), (2, 3, 1))), (G, k, B)
+            kernel = IRON.tile_kernel(TileKernels.by_divisions!, Tuple{I(4), I(2), I(2), map(x -> typeof(nt.Constant(x)), (G * k, G, b))...})
+            sizes = [(64, dims...), (64, k), (16, 1 + sum(b .* (dims .- 1)))]
+            out, whole, some = (LinearIndices(s) .- 1 for s in sizes)
+            point(n) = (mod1(mod1(n, G * k), G), cld(mod1(n, G * k), G), cld(n, G * k))
+            tiles(slot, n) = slot == IRON.OUT_STREAM ? out[:, point(n)...] : slot == IRON.OWN_STREAM ? whole[:, point(n)[2]] : some[:, 1 + sum(b .* (point(n) .- 1))]
+            moved(kernel, sizes, (4, prod(dims)), tiles; cols = rand(rng, 1:8), in_turn = rand(rng, Bool))
+        end
+        # What no axes have.
+        function divided(f, points, H, G)
+            kernel = IRON.tile_kernel(TileKernels.divided!, Tuple{I(2), I(2), I(2), typeof(f), Int, Int})
+            return kernel_error(() -> IRON.plan_launch(kernel; sizes = [(64, 99), (64, 99), (16, 99)], grid = (4, points), integers = (H, G)))
+        end
+        # Stores of several points into one tile.
+        kernel = IRON.tile_kernel(TileKernels.divided_store!, Tuple{I(2), I(2), Int})
+        message = kernel_error(() -> IRON.plan_launch(kernel; sizes = [(64, 3), (64, 12)], grid = (4, 12), integers = (4,)))
+        @test occursin("does not depend on `nt.bid(2)`, along which the grid (4, 12) has 12 points, for all of them", message)
+        message = divided(TileKernels.DIVIDED[1], 10, 4, 1)
+        @test occursin("runs of 4 points", message) && occursin(r"in an index at \S+\.jl:\d+(, \S+\.jl:\d+)?: ", message)
+        @test occursin("runs of 4, 6 points", divided(TileKernels.DIVIDED[7 - 2], 24, 6, 4))
+        @test occursin("runs of 3, 4, 6 points", divided(TileKernels.SHIFTED, 12, 4, 1))
+        @test occursin("a divisor is 0", divided(TileKernels.DIVIDED[1], 12, 0, 1))
+        @test occursin("is no sum of multiples", divided(TileKernels.UNEVEN, 4, 4, 1))
     end
 
     @testset "whole launches with a third axis" begin
@@ -4738,6 +4815,12 @@ if npu_present()
                     X[i, 1 + sum(a .* (p .- 1))] + W[mod1(i, 16), 1 + sum(b .* (p .- 1))] + sum((10000, 100, 1) .* p)
                         for i in 1:64, p in map(Tuple, CartesianIndices(dims))
                 ]
+            end
+            X = rand(rng, Int32.(-100:100), 64, 12)
+            for grid in ((4, 12), (4, 36)), H in (3, 12)
+                out, x = NPUArray{Int32}(undef, 64, grid[2]), NPUArray(X)
+                quiet(() -> @npu grid = grid TileKernels.counted_heads!(out, x, H))
+                @test Array(out) == [X[i, mod1(n, H)] + 100 * cld(n, H) + mod1(n, H) for i in 1:64, n in 1:grid[2]]
             end
             # Long columns: the columns of the array take the points in turn.
             X, W = rand(rng, Int32.(-100:100), 64, 15), rand(rng, Int32.(-100:100), 1024 * 15, 64)

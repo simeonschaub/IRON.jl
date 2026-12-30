@@ -415,7 +415,7 @@ function row_kernel(kernel::TileKernel)
     kernel.axes >= 2 || return false
     return all(kernel.accesses) do a
         access_slot(a) == OWN_STREAM || return true
-        return !any(axis -> depends_on(a, GridAxis(axis)), 2:kernel.axes)
+        return !any(v -> (v isa GridAxis || v isa PointValue) && v.axis >= 2, Iterators.flatten(keys(i.terms) for i in a.index))
     end
 end
 
