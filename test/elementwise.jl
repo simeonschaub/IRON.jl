@@ -278,6 +278,10 @@ end
         @test_throws "`vle` does not compile for Vec{64, Int8}" lanewise(x -> ifelse(x <= Int8(1), x, -x), Int8, 64)
         # Numbers promote as on the host: an `Int` makes the lanes 64 bits wide.
         @test_throws "Vec{16, Int64}" lanewise(x -> ifelse(x <= 3, x, x), Int32, 16)
+        # The vector unit has no product of those.
+        for (f, T) in ((x -> x * 2, Int32), (x -> x * x, UInt64), (x -> muladd(x, x, x), Int64))
+            @test_throws "`*` and `muladd` do not compile for Vec{16, $(T === UInt64 ? T : Int64)}" lanewise(f, T, 16)
+        end
         # A signed and an unsigned integer have an unsigned common type, which does
         # not order them as the host does.
         signs = "a signed and an unsigned integer are compared as numbers on the host"
