@@ -104,11 +104,11 @@ end
     @testset "attention as cuTile.jl's example has it" begin
         # What `fmha!` launches for these shapes: whole tiles of keys, a causal one, and shared keys.
         for (queries, keys, group, causal) in ((128, 128, 1, false), (256, 128, 1, true), (128, 100, 2, false))
-            q, k = host_array(zeros(BFloat16, 64, queries, 8)), host_array(zeros(BFloat16, 64, keys, 8 ÷ group))
+            q, k = host_array(zeros(BFloat16, 64, queries, 4, 2)), host_array(zeros(BFloat16, 64, keys, 4 ÷ group, 2))
             args = (q, k, k, q, 0.125f0, 0, 1, causal ? 1 : queries ÷ 128, cld(keys, 32), map(nt.Constant, (64, 32, 32, group, causal, keys % 32 == 0))...)
-            report = sprint(io -> nt.report(io, TileExamples.fmha_kernel, args...; grid = (4, group, 8 ÷ group)))
+            report = sprint(io -> nt.report(io, TileExamples.fmha_kernel, args...; grid = (4, group, 4 ÷ group, 2)))
             # The keys arrive as they are stored, and the core turns them.
-            @test occursin("64x32x1", report)
+            @test occursin("64x32x1x1", report)
         end
     end
 

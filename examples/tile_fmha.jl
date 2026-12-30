@@ -4,9 +4,8 @@
 #
 # | cuTile.jl's kernel | this one | because |
 # |:--|:--|:--|
-# | the grid is (tiles of queries, heads * batches) | (4, heads of `Q` for a head of `K`, heads of `K` * batches), and a loop over rounds of 4 tiles | the four cores of a column share the keys of a head |
-# | arrays `D x length x heads x batches` | `D x length x (heads * batches)`, reshaped by `fmha!` | an index is a sum of multiples of `nt.bid`s, without `cld` and `mod1` |
-# | `off_kv_h = cld(head_idx, QUERY_GROUP_SIZE)` | `off_kv_h = nt.bid(3)`, and `head_idx` is computed from it | the same |
+# | the grid is (tiles of queries, heads * batches) | (4, heads of `Q` for a head of `K`, heads of `K`, batches), and a loop over rounds of 4 tiles | the four cores of a column share the keys of a head |
+# | `batch_idx = cld(bid_y, H)`, `head_idx = mod1(bid_y, H)`, `off_kv_h = cld(head_idx, QUERY_GROUP_SIZE)` | an axis each: `nt.bid(4)`, `nt.bid(3)`, and `head_idx` is computed | an index is a sum of multiples of `nt.bid`s, without `cld` and `mod1` |
 # | a causal kernel stops at the last block of keys that its tile of queries sees | at the last that one of the 4 tiles sees, `k_blocks`, with a launch of the kernel for every round (`fmha_rounds!`) | the four cores are sent the same blocks |
 # | scores are masked, then scaled | the queries are scaled | once for all keys, and a product of `Float32` with `-Inf` is a NaN on a core |
 # | exponentials in `Float32` | in `BFloat16`, with sums in `Float32` | a core computes them in a third of the time; the relative error of the results is 0.2% to 0.6% for 128 to 4096 keys, the most where few keys have most of the weight, and 0.2% in `Float32` |
@@ -28,7 +27,7 @@ function fmha_kernel(
         TILE_D::Int, TILE_M::Int, TILE_N::Int, QUERY_GROUP_SIZE::Int, CAUSAL::Bool, EVEN_K::Bool,
     )
     T = eltype(Q)
-    off_kv_h = nt.bid(3)
+    off_kv_h, batch_idx = nt.bid(3), nt.bid(4)
     head_idx = (off_kv_h - 1) * QUERY_GROUP_SIZE + nt.bid(2)
     qk_scale = qk_scale * INV_LOG_2                       # for `exp2`
     offs_m_tile = reshape(nt.arange(TILE_M; start = 0), (1, TILE_M))
@@ -43,7 +42,7 @@ function fmha_kernel(
         m_i = fill(Float32(-Inf), (1, TILE_M))
         l_i = zeros(Float32, (1, TILE_M))
         acc = zeros(Float32, (TILE_D, TILE_M))
-        q = reshape(nt.load(Q; index = (1, idx_x, head_idx), shape = (TILE_D, TILE_M, 1)), (TILE_D, TILE_M))
+        q = reshape(nt.load(Q; index = (1, idx_x, head_idx, batch_idx), shape = (TILE_D, TILE_M, 1, 1)), (TILE_D, TILE_M))
         q = convert(nt.Tile{T}, q .* qk_scale)
 
         # The first block of keys that some query does not see whole.
@@ -51,7 +50,7 @@ function fmha_kernel(
         CAUSAL && (mask_start = min(mask_start, fld(input_pos + (idx_x - 1) * TILE_M, TILE_N)))
 
         for j in 0:(k_blocks - 1)
-            k = reshape(nt.load(K; index = (j + 1, 1, off_kv_h), shape = (TILE_N, TILE_D, 1), order = (2, 1, 3)), (TILE_N, TILE_D))
+            k = reshape(nt.load(K; index = (j + 1, 1, off_kv_h, batch_idx), shape = (TILE_N, TILE_D, 1, 1), order = (2, 1, 3, 4)), (TILE_N, TILE_D))
             qk = muladd(k, q, zeros(Float32, (TILE_N, TILE_M)))
 
             if (CAUSAL | !EVEN_K) & (j >= mask_start)
@@ -74,13 +73,13 @@ function fmha_kernel(
             l_i = l_i .* alpha .+ l_ij
             acc = acc .* alpha
 
-            v = reshape(nt.load(V; index = (1, j + 1, off_kv_h), shape = (TILE_D, TILE_N, 1)), (TILE_D, TILE_N))
+            v = reshape(nt.load(V; index = (1, j + 1, off_kv_h, batch_idx), shape = (TILE_D, TILE_N, 1, 1)), (TILE_D, TILE_N))
             acc = muladd(v, p, acc)
             m_i = m_ij
         end
 
         acc = acc ./ l_i
-        nt.store(Out; index = (1, idx_x, head_idx), tile = reshape(convert(nt.Tile{T}, acc), (TILE_D, TILE_M, 1)))
+        nt.store(Out; index = (1, idx_x, head_idx, batch_idx), tile = reshape(convert(nt.Tile{T}, acc), (TILE_D, TILE_M, 1, 1)))
     end
     return nothing
 end
@@ -102,10 +101,9 @@ end
 function fmha!(Out, Q, K, V; qk_scale = 1 / sqrt(Float32(size(Q, 1))), input_pos = 0, causal = false, tile_m = 32, tile_n = 32)
     D_k, SeqLen_Q, Heads, Batch = size(Q)
     SeqLen_KV, KV_Heads = size(K, 2), size(K, 3)
-    heads_in_a_row(A) = reshape(A, size(A, 1), size(A, 2), :)
-    grid = (CORES, Heads ÷ KV_Heads, KV_Heads * Batch)
+    grid = (CORES, Heads ÷ KV_Heads, KV_Heads, Batch)
     constants = map(nt.Constant, (D_k, tile_m, tile_n, Heads ÷ KV_Heads, causal, SeqLen_KV % tile_n == 0))
-    @npu fmha_rounds!(map(heads_in_a_row, (Q, K, V, Out))..., qk_scale, input_pos, grid, tile_m, tile_n, causal, constants)
+    @npu fmha_rounds!(Q, K, V, Out, qk_scale, input_pos, grid, tile_m, tile_n, causal, constants)
     return Out
 end
 
