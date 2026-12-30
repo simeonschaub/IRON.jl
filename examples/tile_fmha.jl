@@ -4,8 +4,7 @@
 #
 # | cuTile.jl's kernel | this one | because |
 # |:--|:--|:--|
-# | the grid is (tiles of queries, heads * batches) | (4, heads of `Q` for a head of `K`, heads of `K`, batches), and a loop over rounds of 4 tiles | the four cores of a column share the keys of a head |
-# | `batch_idx = cld(bid_y, H)`, `head_idx = mod1(bid_y, H)`, `off_kv_h = cld(head_idx, QUERY_GROUP_SIZE)` | an axis each: `nt.bid(4)`, `nt.bid(3)`, and `head_idx` is computed | an index is a sum of multiples of `nt.bid`s, without `cld` and `mod1` |
+# | the grid is (tiles of queries, heads * batches) | (4, heads * batches), and a loop over rounds of 4 tiles of queries | the four cores of a column share the keys of a head |
 # | a causal kernel stops at the last block of keys that its tile of queries sees | at the last that one of the 4 tiles sees, `k_blocks`, with a launch of the kernel for every round (`fmha_rounds!`) | the four cores are sent the same blocks |
 # | scores are masked, then scaled | the queries are scaled | once for all keys, and a product of `Float32` with `-Inf` is a NaN on a core |
 # | exponentials in `Float32` | in `BFloat16`, with sums in `Float32` | a core computes them in a third of the time; the relative error of the results is 0.2% to 0.6% for 128 to 4096 keys, the most where few keys have most of the weight, and 0.2% in `Float32` |
@@ -24,11 +23,13 @@ const CORES = 4    # of a column, which share the keys of a head
 
 function fmha_kernel(
         Q, K, V, Out, qk_scale::Float32, input_pos::Int, first_round::Int, last_round::Int, k_blocks::Int,
-        TILE_D::Int, TILE_M::Int, TILE_N::Int, QUERY_GROUP_SIZE::Int, CAUSAL::Bool, EVEN_K::Bool,
+        TILE_D::Int, H::Int, TILE_M::Int, TILE_N::Int, QUERY_GROUP_SIZE::Int, CAUSAL::Bool, EVEN_K::Bool,
     )
     T = eltype(Q)
-    off_kv_h, batch_idx = nt.bid(3), nt.bid(4)
-    head_idx = (off_kv_h - 1) * QUERY_GROUP_SIZE + nt.bid(2)
+    bid_y = nt.bid(2)
+    batch_idx = cld(bid_y, H)
+    head_idx = mod1(bid_y, H)
+    off_kv_h = cld(head_idx, QUERY_GROUP_SIZE)
     qk_scale = qk_scale * INV_LOG_2                       # for `exp2`
     offs_m_tile = reshape(nt.arange(TILE_M; start = 0), (1, TILE_M))
     offs_n_tile = reshape(nt.arange(TILE_N; start = 0), (TILE_N, 1))
@@ -101,8 +102,8 @@ end
 function fmha!(Out, Q, K, V; qk_scale = 1 / sqrt(Float32(size(Q, 1))), input_pos = 0, causal = false, tile_m = 32, tile_n = 32)
     D_k, SeqLen_Q, Heads, Batch = size(Q)
     SeqLen_KV, KV_Heads = size(K, 2), size(K, 3)
-    grid = (CORES, Heads ÷ KV_Heads, KV_Heads, Batch)
-    constants = map(nt.Constant, (D_k, tile_m, tile_n, Heads ÷ KV_Heads, causal, SeqLen_KV % tile_n == 0))
+    grid = (CORES, Batch * Heads)
+    constants = map(nt.Constant, (D_k, Heads, tile_m, tile_n, Heads ÷ KV_Heads, causal, SeqLen_KV % tile_n == 0))
     @npu fmha_rounds!(Q, K, V, Out, qk_scale, input_pos, grid, tile_m, tile_n, causal, constants)
     return Out
 end
