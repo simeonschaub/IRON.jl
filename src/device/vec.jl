@@ -672,7 +672,8 @@ Newton's iteration on an estimate taken from the bits of `a`. A product is withi
 a relative $(FLOAT_PRODUCT_ERROR) of the exact one, a reciprocal within $(FLOAT_INVERSE_ERROR) and a quotient,
 which is `a * inv(b)`, within their sum. This holds while operands and results
 are between 1e-30 and 1e30 in magnitude. A product with an infinity or a NaN
-is that of Julia if it takes three multiply-accumulates or one, and a NaN if it takes eight.
+is that of Julia if one factor is a number that a `BFloat16` holds or both were widened,
+and can be a NaN if not.
 The reciprocal of a zero is an infinity
 of its sign; that of a number below `floatmin` is one, too, or a NaN if the number is
 negative. The reciprocal of a magnitude from 2^126 on, about 8.5e37, and of an

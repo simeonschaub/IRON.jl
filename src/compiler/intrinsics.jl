@@ -685,8 +685,10 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vfma), 
             i <= length(x) && j <= length(y) && (sum = fma(x[i], y[j], sum))
         end
         # The second limb of an infinity is a NaN. If the other factor has one limb, the first sum is the product there.
+        # It is taken for a number only: for a widened factor the selection costs more than it is worth.
         one_split = (length(x) == 1) != (length(y) == 1)
-        return one_split ? unless_finite!(kc, block, T, first_sum, sum) : sum
+        keeps_infinity = one_split && any(o -> is_short_constant(kc.ir, o), ops[1:2])
+        return keeps_infinity ? unless_finite!(kc, block, T, first_sum, sum) : sum
     end
     has_short_fma(T) && return short_fma!(kc, block, T, a, b, c)
     eltype(T) <: AbstractFloat && return fma(a, b, c)

@@ -277,9 +277,9 @@ Four things differ from the host:
   lanes it may count in part, so that the sum is off by up to `floatmin`.
   `tanh` of `BFloat16` lanes gives a zero of either sign for subnormal numbers,
   for `floatmin` and for `-0.0`.
-- A product of `Float32` lanes with an infinity is a NaN, as its factors are split into
+- A product of `Float32` lanes with an infinity can be a NaN, as its factors are split into
   `BFloat16` parts, unless one factor is a number that a `BFloat16` holds, such as `0.5f0`,
-  or was widened from `BFloat16`. Sums, `max`, `min`, `ifelse` and products of `BFloat16` lanes take
+  or both were widened from `BFloat16`. Sums, `max`, `min`, `ifelse` and products of `BFloat16` lanes take
   infinities as the host does, and `exp2` gives zero and infinity for them. `exp` gives
   the value at the end of its range. So scale the scores of a softmax before a mask
   makes some of them `-Inf`, not after.

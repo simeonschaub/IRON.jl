@@ -486,6 +486,9 @@ if npu_present()
             x = [special; spread(48)]
             got = on_lanes(fs, 16, x, x)
             @test agrees(got, fs, x, x)
+            # An infinity times a widened factor is a NaN.
+            product = only(on_lanes(((x, y) -> x * Vec{16, Float32}(Vec{16, BFloat16}(y)),), 16, x, small))
+            @test all(isnan, product[isinf.(x)]) && isapprox(product[17:64], (x .* Float32.(BFloat16.(small)))[17:64]; rtol = 5.0e-6)
         end
 
         @testset "roots and exponentials of Float32 lanes" begin
