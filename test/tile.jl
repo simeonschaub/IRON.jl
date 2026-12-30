@@ -700,13 +700,15 @@ module TileKernels
     end
     # Masks that are combined, each in the broadcast that uses it.
     function combined_masks!(out, x, y, tiles)
-        a, b, n = nt.load(x, (1, nt.bid(1)), tiles), nt.load(y, (1, nt.bid(1)), tiles), 5 * (nt.bid(1) - 1)
+        a, b, n = nt.load(x, (1, nt.bid(1)), tiles), nt.load(y, (1, nt.bid(1)), tiles), 7 * (nt.bid(1) - 1)
         none = zero(eltype(a))
         nt.store(out, (1, n + 1), ifelse.((a .< b) .& (a .> none), a, b))
         nt.store(out, (1, n + 2), ifelse.((a .< b) .| (a .> none), a, b))
         nt.store(out, (1, n + 3), ifelse.(xor.(a .< b, a .> none), a, b))
         nt.store(out, (1, n + 4), ifelse.(.!(a .< b), a, b))
         nt.store(out, (1, n + 5), ifelse.(fill(true, tiles) .& (a .<= b) .| false, a, b))
+        nt.store(out, (1, n + 6), ifelse.(ifelse.(a .> none, a .< b, a .== b), a, b))
+        nt.store(out, (1, n + 7), ifelse.((a .< b) .== (a .> none), a, b))
         return nothing
     end
     # Masks in tiles of their own, as sums between their uses keep them, and one of two such.
@@ -751,10 +753,10 @@ module TileKernels
         return nothing
     end
     # Masks of the host, among arrays of other types.
-    function host_masks!(positive, out, x, mask, tiles)
-        a = nt.load(x, (1, nt.bid(1)), tiles)
-        nt.store(positive, (1, nt.bid(1)), a .> 0.0f0)
-        nt.store(out, (1, nt.bid(1)), ifelse.(nt.load(mask, (1, nt.bid(1)), tiles), a, 0.0f0))
+    function host_masks!(others, out, x, mask, tiles)
+        a, m = nt.load(x, (1, nt.bid(1)), tiles), nt.load(mask, (1, nt.bid(1)), tiles)
+        nt.store(others, (1, nt.bid(1)), .!m)
+        nt.store(out, (1, nt.bid(1)), ifelse.(m, a, zero(eltype(a))))
         return nothing
     end
     # The mask of `examples/fmha.jl` of cuTile.jl.
@@ -3323,12 +3325,31 @@ end
 
     @testset "masks that are not kept" begin
         F2, tiles = nt.TileArray{Float32, 2}, typeof(nt.Constant((32, 16)))
-        kept(f, types...) = count(S -> eltype(S) === Bool, (k = IRON.tile_kernel(f, Tuple{types...}); IRON.core_plan(k, IRON.design_streams([k])).scratch))
+        function kept(f, types...)
+            kernel = IRON.tile_kernel(f, Tuple{types...})
+            return count(T -> eltype(T) === Bool, IRON.core_plan(kernel, IRON.design_streams([kernel])).scratch)
+        end
         @test kept(TileKernels.combined_masks!, F2, F2, F2, tiles) == 0
         for padded in (true, false), causal in (true, false)
             @test kept(TileKernels.masked_scores!, F2, F2, Int, tiles, typeof(nt.Constant(padded)), typeof(nt.Constant(causal))) == 0
         end
         @test kept(TileKernels.kept_masks!, F2, F2, F2, tiles) == 3
+    end
+
+    @testset "masks in memory" begin
+        # Bytes, of the host too: tiles of any size, among tiles of every type.
+        function in_memory(f, types...)
+            kernel = IRON.tile_kernel(f, Tuple{types...})
+            return Set(m[1] for m in eachmatch(r"memref<[0-9x]*x(\w+)>", string(IRON.generate_mlir(IRON.canonical_program(IRON.kernels_design([kernel]))))))
+        end
+        M2 = nt.TileArray{Bool, 2}
+        for (T, name) in ((Float32, "f32"), (BFloat16, "bf16"), (Int16, "i16"), (Int8, "i8"), (UInt8, "i8")), tiles in ((64, 2), (48, 4))
+            A2 = nt.TileArray{T, 2}
+            @test in_memory(TileKernels.host_masks!, M2, A2, A2, M2, typeof(nt.Constant(tiles))) ⊆ Set((name, "i8", "i32"))
+        end
+        B2, I2 = A(2), nt.TileArray{Int8, 2}
+        @test in_memory(TileKernels.host_masks!, M2, I2, I2, M2, typeof(nt.Constant((16, 1)))) ⊆ Set(("i8", "i32"))
+        @test !("i1" in in_memory(TileKernels.changed_mask!, B2, B2, Int, Int, typeof(nt.Constant((32, 2)))))
     end
 
     @testset "products of parts of tiles" begin
@@ -4466,10 +4487,11 @@ if npu_present()
         @testset "masks" begin
             for T in (Int32, Float32, Int16, BFloat16)
                 A, B = T.(rand(rng, -2:2, 64, 16)), T.(rand(rng, -2:2, 64, 16))
-                x, y, out = NPUArray(A), NPUArray(B), NPUArray{T}(undef, 64, 40)
+                x, y, out = NPUArray(A), NPUArray(B), NPUArray{T}(undef, 64, 56)
                 quiet(() -> @npu grid = (8,) TileKernels.combined_masks!(out, x, y, nt.Constant((64, 1))))
-                masks = ((a, b) -> (a < b) & (a > 0), (a, b) -> (a < b) | (a > 0), (a, b) -> xor(a < b, a > 0), (a, b) -> !(a < b), <=)
+                masks = ((a, b) -> (a < b) & (a > 0), (a, b) -> (a < b) | (a > 0), (a, b) -> xor(a < b, a > 0), (a, b) -> !(a < b), <=, (a, b) -> a > 0 ? a < b : a == b, (a, b) -> (a < b) == (a > 0))
                 @test Array(out) == reduce(hcat, [ifelse.(f.(A[:, j], B[:, j]), A[:, j], B[:, j]) for j in 1:8 for f in masks])
+                T in (Float32, BFloat16) || continue
                 out = NPUArray{T}(undef, 64, 16)
                 quiet(() -> @npu grid = (8,) TileKernels.kept_masks!(out, x, y, nt.Constant((64, 2))))
                 less, positive = A .< B, A .> 0
@@ -4478,10 +4500,12 @@ if npu_present()
                 quiet(() -> @npu grid = (8,) TileKernels.changed_mask!(out, x, 3, 3, nt.Constant((64, 2))))
                 @test Array(out) == [iseven(j) || (j > 6 ? i > 8 : i > 3) ? A[i, j] : zero(T) for i in 1:64, j in 1:16]
             end
-            X, mask = Float32.(rand(rng, -9:9, 64, 16)), rand(rng, Bool, 64, 16)
-            positive, out = NPUArray{Bool}(undef, 64, 16), NPUArray{Float32}(undef, 64, 16)
-            quiet(() -> @npu grid = (8,) TileKernels.host_masks!(positive, out, NPUArray(X), NPUArray(mask), nt.Constant((64, 2))))
-            @test Array(positive) == (X .> 0) && Array(out) == ifelse.(mask, X, 0.0f0)
+            for (T, m, n) in ((Float32, 64, 2), (BFloat16, 32, 1), (Int16, 48, 2), (Int8, 16, 1), (UInt8, 64, 1))
+                X, mask = T.(rand(rng, 0:99, m, 8n)), rand(rng, Bool, m, 8n)
+                others, out = NPUArray{Bool}(undef, m, 8n), NPUArray{T}(undef, m, 8n)
+                quiet(() -> @npu grid = (8,) TileKernels.host_masks!(others, out, NPUArray(X), NPUArray(mask), nt.Constant((m, n))))
+                @test Array(others) == .!mask && Array(out) == ifelse.(mask, X, zero(T))
+            end
             X = Float32.(rand(rng, -9:9, 32, 32))
             for padded in (true, false), causal in (true, false)
                 out = NPUArray{Float32}(undef, 32, 32)

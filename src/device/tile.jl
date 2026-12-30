@@ -91,6 +91,11 @@ narrower than a byte is stored one per byte and counts as 8 bits.
 """
 bitwidth(::Type{T}) where {T} = 8 * sizeof(T)
 
+# What the memory of a core and its streams hold for a `T`: a byte for a `Bool`, 0 for `false`
+# (see `mask_bytes`).
+stored_type(@nospecialize(T)) = T === Bool ? Int8 : T
+stored_tile(::Type{Tile{T, Dims}}) where {T, Dims} = Tile{stored_type(T), Dims}
+
 """
     memref_type(ctx, ::Type{Tile{T,Dims}}) -> IR.Type
 
@@ -109,8 +114,7 @@ function memref_type(ctx::IR.Context, @nospecialize(tile::Type{<:Tile}))
     # every size of tile.
     T, Dims = tile.parameters[1]::Type, tile.parameters[2]::Type
     dims = reverse(Int[Dims.parameters...])
-    # Memory has no bits: a `Bool` is a byte of it (see `stored_mask`).
-    element = mlir_eltype(ctx, T === Bool ? Int8 : T)
+    element = mlir_eltype(ctx, stored_type(T))
     return IR.Type(API.mlirMemRefTypeContiguousGet(element, length(dims), dims, IR.Attribute()))
 end
 

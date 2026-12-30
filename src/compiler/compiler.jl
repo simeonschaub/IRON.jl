@@ -501,7 +501,7 @@ function emit_call!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
         indices = subscripts!(kc, block, tile, @view ops[2:end])
         mop = memref.load(
             tile, indices;
-            result = mlir_type(kc.ctx, T === Bool ? Int8 : T), location = loc(kc.ctx),
+            result = mlir_type(kc.ctx, stored_type(T)), location = loc(kc.ctx),
         )
         value = push_result!(block, mop)
         kc.values[ssa] = T === Bool ? emit_helper!(kc, block, loaded_mask, Int8 => value) : value
@@ -511,7 +511,7 @@ function emit_call!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
     if fn === Base.setindex!
         tile = lookup!(kc, block, ops[1])
         value = lookup!(kc, block, ops[2])
-        value_type(kc, ops[2]) === Bool && (value = emit_helper!(kc, block, stored_mask, Bool => value))
+        value_type(kc, ops[2]) === Bool && (value = emit_helper!(kc, block, mask_bytes, Bool => value))
         indices = subscripts!(kc, block, tile, @view ops[3:end])
         push!(block, memref.store(value, tile, indices; location = loc(kc.ctx)))
         return nothing

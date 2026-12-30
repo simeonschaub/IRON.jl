@@ -723,9 +723,9 @@ function stream_problem(kernel::TileKernel, streams::CoreStreams)
         T = streams.eltypes[slot]
         bytes, object = tile_bytes(a), streams.chunks[slot] * sizeof(T)
         # A tile of another element type moves as its bits, in whole vectors.
-        cast = a.eltype !== T && sizeof(a.eltype) % sizeof(T) == 0 && bytes % 64 == 0 &&
+        cast = stored_type(a.eltype) !== T && sizeof(a.eltype) % sizeof(T) == 0 && bytes % 64 == 0 &&
             (bytes <= object || (a.kind === :load && object % 64 == 0))
-        (a.eltype === T || cast) ||
+        (stored_type(a.eltype) === T || cast) ||
             return "the $(a.kind) at $(a.line) moves tiles of $(a.eltype) of $bytes bytes on the stream \
             $(STREAM_NAMES[slot]) of a core, which carries $T in objects of $object bytes in this design: \
             a tile of another element type moves as its bits, in whole vectors of 64 bytes, and one \
@@ -939,7 +939,7 @@ function core_plan(kernel::TileKernel, streams::CoreStreams)
         escapes = any(isnothing, tops)
         after = (isempty(tops) || escapes) ? op : argmax(t -> layout.last[t], tops)
         until = max(layout.last[after], layout.position[op])
-        in_place = chunks == 1 && a.eltype === streams.eltypes[slot] && length(roots[c]) == 1 && !escapes &&
+        in_place = chunks == 1 && stored_type(a.eltype) === streams.eltypes[slot] && length(roots[c]) == 1 && !escapes &&
             !any(loop -> inside(layout, op, loop), get(carriers, c, RegionIR.Op[])) &&
             !RegionIR.isterminator(RegionIR.kind(ir, after)) &&
             !any(other -> layout.position[op] < layout.position[other] <= until, stream_ops(:load, slot))
@@ -984,7 +984,7 @@ function core_plan(kernel::TileKernel, streams::CoreStreams)
             S = RegionIR.type(ir, RegionIR.operand(ir, s, :tile))
             position = layout.position
             direct = layout.region[s] == region && length(T) == length(S) <= streams.chunks[OUT_STREAM] &&
-                eltype(T) === streams.eltypes[OUT_STREAM] &&
+                stored_type(eltype(T)) === streams.eltypes[OUT_STREAM] &&
                 !any(other -> other != s && position[op] < position[other] < position[s], out_stores) &&
                 all(users[c]) do u
                 top = top_in(layout, u, region)
@@ -1575,7 +1575,7 @@ function emit_tile_op!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
             if in_strips(plan.streams, how.slot) && !(op in plan.strips)
                 emit_helper!(kc, block, receive_strips!, T => buffer, em.handles[how.slot], Val(plan.streams.strips[how.slot]))
             else
-                emit_helper!(kc, block, receive!, T => buffer, em.handles[how.slot], Val(how.chunks))
+                emit_helper!(kc, block, receive!, stored_tile(T) => buffer, em.handles[how.slot], Val(how.chunks))
             end
             kc.values[v] = buffer
         end
@@ -1680,7 +1680,7 @@ function emit_tile_op!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
             release(OUT_STREAM)
         else
             tile = RegionIR.operand(ir, op, :tile)
-            emit_helper!(kc, block, send!, em.handles[OUT_STREAM], value_type(kc, tile) => lookup!(kc, block, tile), Val(how.chunks))
+            emit_helper!(kc, block, send!, em.handles[OUT_STREAM], stored_tile(value_type(kc, tile)) => lookup!(kc, block, tile), Val(how.chunks))
         end
     else
         throw(KernelError("`$k` is known when a launch starts, and is a field of the header in the code of a core"))

@@ -170,6 +170,15 @@ function Base.ifelse(mask::Vec{N, Bool}, a::Vec{N, Float32}, b::Vec{N, Float32})
     I = Vec{N, Int32}
     return vreinterpret(Vec{N, Float32}, vselect(mask, vreinterpret(I, a), vreinterpret(I, b)))
 end
+# Lanes of 8 bits are selected as wider ones.
+function Base.ifelse(mask::Vec{N, Bool}, a::Vec{N, Int8}, b::Vec{N, Int8}) where {N}
+    V = Vec{N, mask_integer(Val(N))}
+    return Vec{N, Int8}(vselect(mask, V(a), V(b)))
+end
+function Base.ifelse(mask::Vec{N, Bool}, a::Vec{N, UInt8}, b::Vec{N, UInt8}) where {N}
+    V = Vec{N, Int8}
+    return vreinterpret(Vec{N, UInt8}, ifelse(mask, vreinterpret(V, a), vreinterpret(V, b)))
+end
 function Base.ifelse(mask::Vec{N, Bool}, a::Union{Vec{N}, Number}, b::Union{Vec{N}, Number}) where {N}
     V = Vec{N, promote_type(lane_type(a), lane_type(b))}
     return ifelse(mask, V(a), V(b))
@@ -224,19 +233,28 @@ for op in (:&, :|, :xor)
 end
 Base.:~(a::Vec{N, T}) where {N, T <: Integer} = xor(a, Vec{N, T}(~zero(T)))
 
-# Masks. The compiler of a core takes a mask from a comparison to a selection and has no code
-# for anything in between, as `arith.andi` or a `Bool` in all lanes. So masks are combined and
-# made as integers, 1 for `true`, of lanes that compare.
-mask_number(::Val{16}) = Int32
-mask_number(::Val) = Int16
-mask_numbers(a::Vec{N, Bool}) where {N} = (V = Vec{N, mask_number(Val(N))}; vselect(a, one(V), zero(V)))
-is_one(x::Vec) = vne(x, zero(x))
-mask_of(::Val{N}, b::Bool) where {N} = (I = mask_number(Val(N)); is_one(vbroadcast(Vec{N, I}, b % I)))
-Base.:&(a::Vec{N, Bool}, b::Vec{N, Bool}) where {N} = (y = mask_numbers(b); is_one(vselect(a, y, zero(y))))
-Base.:|(a::Vec{N, Bool}, b::Vec{N, Bool}) where {N} = (y = mask_numbers(b); is_one(vselect(a, one(y), y)))
-Base.xor(a::Vec{N, Bool}, b::Vec{N, Bool}) where {N} = vne(mask_numbers(a), mask_numbers(b))
-Base.:~(a::Vec{N, Bool}) where {N} = (x = mask_numbers(a); veq(x, zero(x)))
+# Masks. A core can only select by the result of a comparison: `aiecc` fails on `arith.andi` of
+# masks, on a selection of masks and on a `Bool` in all lanes. So these compute with integers, 1
+# for `true`, and compare the result: with those that fill a register or two, as 16 lanes of 16 bits
+# take up to 96 bytes more in a core of `examples/tile_fmha.jl`.
+mask_integer(::Val{N}) where {N} = N == 16 ? Int32 : Int16
+mask_integers(a::Vec{N, Bool}) where {N} = (V = Vec{N, mask_integer(Val(N))}; vselect(a, one(V), zero(V)))
+nonzero(x) = x != zero(x)
+Base.:&(a::Vec{N, Bool}, b::Vec{N, Bool}) where {N} = (y = mask_integers(b); nonzero(vselect(a, y, zero(y))))
+Base.:|(a::Vec{N, Bool}, b::Vec{N, Bool}) where {N} = (y = mask_integers(b); nonzero(vselect(a, one(y), y)))
+Base.:!=(a::Vec{N, Bool}, b::Vec{N, Bool}) where {N} = mask_integers(a) != mask_integers(b)
+Base.:(==)(a::Vec{N, Bool}, b::Vec{N, Bool}) where {N} = mask_integers(a) == mask_integers(b)
+Base.xor(a::Vec{N, Bool}, b::Vec{N, Bool}) where {N} = a != b
+Base.:~(a::Vec{N, Bool}) where {N} = (x = mask_integers(a); x == zero(x))
 Base.:!(a::Vec{N, Bool}) where {N} = ~a
+Base.ifelse(mask::Vec{N, Bool}, a::Vec{N, Bool}, b::Vec{N, Bool}) where {N} =
+    nonzero(vselect(mask, mask_integers(a), mask_integers(b)))
+filled_mask(::Val{N}, b::Bool) where {N} = nonzero(Vec{N, mask_integer(Val(N))}(b % mask_integer(Val(N))))
+# The bytes that a mask, or a `Bool`, is kept as, and what is loaded from them.
+mask_bytes(b::Bool) = b % Int8
+mask_bytes(mask::Vec{N, Bool}) where {N} = Vec{N, Int8}(mask_integers(mask))
+loaded_mask(b::Int8) = nonzero(b)
+loaded_mask(bytes::Vec{N, Int8}) where {N} = nonzero(Vec{N, mask_integer(Val(N))}(bytes))
 
 """
     rem(v::Vec{N,S}, T)

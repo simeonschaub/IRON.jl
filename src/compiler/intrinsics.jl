@@ -207,32 +207,26 @@ emit_intrinsic!(kc::KernelContext, block::IR.Block, C, ::typeof(stepped), ops) =
 
 # --- vector memory ------------------------------------------------------------
 
-# A tile of `Bool` is kept as bytes, 1 for `true`: what is stored for a `Bool` or a mask, and
-# what a load makes of it.
-stored_mask(b::Bool) = b % Int8
-stored_mask(mask::Vec{N, Bool}) where {N} = Vec{N, Int8}(mask_numbers(mask))
-loaded_mask(b::Int8) = b != zero(b)
-loaded_mask(bytes::Vec{N, Int8}) where {N} = is_one(Vec{N, mask_number(Val(N))}(bytes))
-mask_bits(::Val{Vec{N, Bool}}, v::Vec) where {N} = loaded_mask(vreinterpret(Vec{N, Int8}, v))
-mask_bits(::Val{V}, mask::Vec{N, Bool}) where {V, N} = vreinterpret(V, stored_mask(mask))
-
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, V, ::typeof(vload), ops)
-    if value_type(kc, ops[2]) <: Cursor
-        return push_result!(block, pointer_load(kc.ctx, lookup!(kc, block, ops[2]), mlir_type(kc.ctx, V), loc(kc.ctx)))
-    end
+    stored = eltype(V) === Bool ? Vec{lanes(V), Int8} : V
+    type = mlir_type(kc.ctx, stored)
     # The first operand is the vector type, known from the result.
-    tile = lookup!(kc, block, ops[2])
-    check_vector_alignment(value_type(kc, ops[2]), V, @view ops[3:end])
-    indices = subscripts!(kc, block, tile, @view ops[3:end])
-    M = eltype(V) === Bool ? Vec{lanes(V), Int8} : V
-    value = push_result!(block, vector.load(tile, indices; result = mlir_type(kc.ctx, M), location = loc(kc.ctx)))
-    return M === V ? value : emit_helper!(kc, block, loaded_mask, M => value)
+    source = lookup!(kc, block, ops[2])
+    value = if value_type(kc, ops[2]) <: Cursor
+        push_result!(block, pointer_load(kc.ctx, source, type, loc(kc.ctx)))
+    else
+        check_vector_alignment(value_type(kc, ops[2]), V, @view ops[3:end])
+        indices = subscripts!(kc, block, source, @view ops[3:end])
+        push_result!(block, vector.load(source, indices; result = type, location = loc(kc.ctx)))
+    end
+    return stored === V ? value : emit_helper!(kc, block, loaded_mask, stored => value)
 end
 
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vstore!), ops)
     value = lookup!(kc, block, ops[1])
     tile = lookup!(kc, block, ops[2])
     V, stored = value_type(kc, ops[1]), value_type(kc, ops[2])
+    eltype(V) === Bool && (value = emit_helper!(kc, block, mask_bytes, V => value))
     if stored <: Cursor
         push!(block, pointer_store(kc.ctx, value, tile, loc(kc.ctx)))
         return nothing
@@ -241,7 +235,6 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vstore!
         "`vstore!` of a $(latest_string(V)) into a tile of $(latest_string(eltype(stored))): convert the lanes first, as `Vec{$(lanes(V)), $(latest_string(eltype(stored)))}(v)` does"
     )
     check_vector_alignment(stored, V, @view ops[3:end])
-    eltype(V) === Bool && (value = emit_helper!(kc, block, stored_mask, V => value))
     indices = subscripts!(kc, block, tile, @view ops[3:end])
     push!(block, vector.store(value, tile, indices; location = loc(kc.ctx)))
     return nothing
@@ -249,7 +242,7 @@ end
 
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vbroadcast), ops)
     source = lookup!(kc, block, ops[2])
-    eltype(T) === Bool && return emit_helper!(kc, block, mask_of, Val(lanes(T)), Bool => source)
+    eltype(T) === Bool && return emit_helper!(kc, block, filled_mask, Val(lanes(T)), Bool => source)
     return push_result!(
         block,
         vector.broadcast(source; vector = mlir_type(kc.ctx, T), location = loc(kc.ctx)),
@@ -626,10 +619,6 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vreinte
     lanes(from) * bitwidth(eltype(from)) == lanes(to) * bitwidth(eltype(to)) ||
         kernel_error("vreinterpret needs vectors of equal size in bits, got $(latest_string(from)) and $(latest_string(to))")
     source = lookup!(kc, block, ops[2])
-    if eltype(from) !== eltype(to) && Bool in (eltype(from), eltype(to))
-        # The bits of a mask are those of the bytes that it is kept as.
-        return emit_helper!(kc, block, mask_bits, Val(to), from => source)
-    end
     out = mlir_type(kc.ctx, to)
     IR.type(source) == out && return source
     # `arith.bitcast` is lane by lane; regrouping the bits into other lanes is
