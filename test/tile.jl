@@ -4501,7 +4501,7 @@ if npu_present()
                 @test Array(out) == [iseven(j) || (j > 6 ? i > 8 : i > 3) ? A[i, j] : zero(T) for i in 1:64, j in 1:16]
             end
             for (T, m, n) in ((Float32, 64, 2), (BFloat16, 32, 1), (Int16, 48, 2), (Int8, 16, 1), (UInt8, 64, 1))
-                X, mask = T.(rand(rng, 0:99, m, 8n)), rand(rng, Bool, m, 8n)
+                X, mask = T <: Integer ? rand(rng, T, m, 8n) : T.(rand(rng, -99:99, m, 8n)), rand(rng, Bool, m, 8n)
                 others, out = NPUArray{Bool}(undef, m, 8n), NPUArray{T}(undef, m, 8n)
                 quiet(() -> @npu grid = (8,) TileKernels.host_masks!(others, out, NPUArray(X), NPUArray(mask), nt.Constant((m, n))))
                 @test Array(others) == .!mask && Array(out) == ifelse.(mask, X, zero(T))
