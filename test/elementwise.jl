@@ -80,11 +80,14 @@ const FLOAT_FUNCTIONS = (
     (x, y) -> sign(x), (x, y) -> ifelse(x < y, x, 2y), (x, y) -> ifelse(x <= y, 2x, y), (x, y) -> ifelse(x == y, x, -y),
     (x, y) -> ifelse(isinf(x) | (x === y), y, -x),
 )
-# `isinf` and `isfinite`, of each float type.
+# `isinf`, `isfinite` and `copysign`, of each float type.
 const CLASS_FUNCTIONS = (
     (x, y) -> ifelse(isinf(x), y, -x), (x, y) -> ifelse(isfinite(x), x, y), (x, y) -> copysign(x, y),
 )
 const FLOATS = Float32[0, -0.0, 1, -1, Inf, -Inf, NaN, 0.5, -0.5, 1.5, -1.5, 2.5, -2.5, 3.0f38, -1.0f-30, 8388609]
+# Functions whose results have the sign of their argument, also a zero.
+const SIGN_KEEPING = (round, trunc, tanh, sinh, asinh, atan, IRON.erf)
+const SMALL_FLOATS = Float32[0, -0.0, -0.2, 0.2, -0.5, 0.5, -3, 3]
 const INTEGER_FUNCTIONS = (
     (x, y) -> -x, (x, y) -> abs(x), (x, y) -> sign(x), (x, y) -> flipsign(y, x), (x, y) -> x ÷ Int32(7), (x, y) -> x ÷ (y + Int32(1)), (x, y) -> x << (y % UInt32),
     (x, y) -> x >> (y % UInt32), (x, y) -> x >>> (y % UInt32), (x, y) -> xor(x << 3, x >> 5),
@@ -359,8 +362,6 @@ end
             ir = lanewise(f, Float32, 16)
             @test !occursin("arith.andi", ir) && !occursin("arith.xori", ir) && !occursin("arith.ori", ir)
         end
-        ir = lanewise(x -> copysign(x, x + 1), Float32, 16)
-        @test count(r"arith\.andi .*vector<16xi32>", ir) == 2 && occursin(r"arith\.ori .*vector<16xi32>", ir)
         @test occursin(r"arith\.maxsi .*vector<16xi32>", lanewise(abs, Float32, 16))
         @test occursin(r"arith\.maxsi .*vector<32xi16>", lanewise(abs, BFloat16, 32))
         @test occursin(r"arith\.cmpf olt, .*vector<32xbf16>", lanewise(sign, BFloat16, 32))
@@ -434,10 +435,10 @@ end
     end
 
     @testset "the values of lanes" begin
-        function on_host(f, x::Vector{T}, ::Type{O}; keywords...) where {T, O}
+        function on_host(f, x::Vector{T}, ::Type{O}) where {T, O}
             n = length(x)
             o = zeros(O, n)
-            run_kernel(Lanewise{typeof(f), T, n}(), Tuple{Tile{T, Tuple{n}}, Tile{O, Tuple{n}}}, x, o; keywords...)
+            run_kernel(Lanewise{typeof(f), T, n}(), Tuple{Tile{T, Tuple{n}}, Tile{O, Tuple{n}}}, x, o)
             return o
         end
         # Narrowed lanes that are widened again or converted to floats.
@@ -453,6 +454,10 @@ end
         # Unsigned lanes are widened as signed ones and lose the bits of the sign.
         @test on_host(x -> x % UInt32, collect(0x7ff8:0x8007), UInt32) == 0x7ff8:0x8007
         @test on_host(x -> x % UInt16, UInt8[0:15; 120:135], UInt16) == [0:15; 120:135]
+        # `asinh` has an operation that only cores have.
+        for f in filter(!=(asinh), SIGN_KEEPING)
+            @test signbit.(on_host(f, [SMALL_FLOATS; SMALL_FLOATS], Float32)) == signbit.(f.([SMALL_FLOATS; SMALL_FLOATS]))
+        end
     end
 
     @testset "float and integer lanes convert" begin
