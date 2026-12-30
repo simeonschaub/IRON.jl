@@ -79,7 +79,14 @@ function copies_two!(a::Tile{Int32, Tuple{M, N}}, b, c) where {M, N}
     end
     return nothing
 end
-# Eight addresses in an iteration, four columns of each tile.
+# Sixteen addresses in an iteration, eight vectors of each tile, and eight, four columns of each.
+function copies_eight!(a::Tile{Int32, Tuple{M, N}}, b, c) where {M, N}
+    for i in 1:128:M
+        vectors = ntuple(k -> vload(Vec{16, Int32}, a, i + 16 * (k - 1), 1), Val(8))
+        ntuple(k -> vstore!(vectors[k], c, i + 16 * (k - 1), 1), Val(8))
+    end
+    return nothing
+end
 function copies_four_columns!(a::Tile{Int32, Tuple{M, 4}}, b, c) where {M}
     for i in 1:16:M
         columns = ntuple(j -> vload(Vec{16, Int32}, a, i, j), Val(4))
@@ -485,9 +492,10 @@ end
     # Two addresses that are a constant apart have a pointer each.
     ir = core_code(copies_two!, Tile{Int32, Tuple{128, 4}})
     @test count("llvm.load", ir) == count("llvm.store", ir) == 2 && count(r"iter_args\(.*\) -> \(!llvm.ptr(, !llvm.ptr){3}\)", ir) == 1
-    # More addresses than pointers share one for each tile, if a load or a store reaches all of them.
-    ir = core_code(copies_four_columns!, Tile{Int32, Tuple{32, 4}})
-    @test count("llvm.load", ir) == count("llvm.store", ir) == 4 && count(r"iter_args\(.*\) -> \(!llvm.ptr, !llvm.ptr\)", ir) == 1
+    # More addresses than pointers share one for each tile, if a load or a store reaches all of them: up to
+    # seven vectors from the first, and not the eight from one of these columns to the next.
+    ir = core_code(copies_eight!, Tile{Int32, Tuple{256, 1}})
+    @test count("llvm.load", ir) == count("llvm.store", ir) == 8 && count(r"iter_args\(.*\) -> \(!llvm.ptr, !llvm.ptr\)", ir) == 1
     ir = core_code(copies_four_columns!, Tile{Int32, Tuple{128, 4}})
     @test count("vector.load", ir) == count("vector.store", ir) == 4 && !occursin("llvm.load", ir)
     # An address that is not known to be aligned, and one that is not linear.
@@ -499,6 +507,16 @@ end
     ir = core_code(sums_column!, T)
     @test occursin(r"iter_args\(.*\) -> \(vector<16xi32>, !llvm.ptr, !llvm.ptr, !llvm.ptr\)", ir)
     @test count("llvm.load", ir) == 3 && count("llvm.store", ir) == 1
+    # On the host, the loops compute the same with pointers and with subscripts.
+    for (kernel, size) in ((adds_columns!, (32, 4)), (copies_two!, (128, 4)), (copies_eight!, (256, 1)), (sums_column!, (32, 4)))
+        a, b, c = rand(Int32, size), fill(Int32(2), size), rand(Int32, size)
+        results = map((false, true)) do pointers
+            result = copy(c)
+            run_kernel(kernel, NTuple{3, Tile{Int32, Tuple{size...}}}, a, b, result; core = true, pointers)
+            return result
+        end
+        @test results[1] == results[2] != c
+    end
 end
 
 @testset "multi-tile designs" begin

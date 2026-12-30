@@ -48,33 +48,35 @@ function constant_loop(ir::RegionIR.IR, op::RegionIR.Op)
     return (bounds..., RegionIR.attributes(ir, op).inclusive)
 end
 
-# Have loops that count the vectors of a column count its rows: `for i in 1:n`, of whose counter only
-# `(i - 1) * L + 1` is used, with constants `n` and `L`, becomes `for row in 1:L:(n * L)`. The loops of broadcasts
-# are written so, and what reads loops knows them (see `is_straight`).
-function count_rows!(ir::RegionIR.IR)
+# Have loops count in steps where only `(i - 1) * L + 1` is used of their counter: `for i in 1:n` with that row
+# becomes `for row in 1:L:(n * L)`, with constants `n` and `L`. Broadcasts count so, and it is the form that
+# `is_straight` knows. The bounds of the loops are exclusive of the upper one.
+function count_in_steps!(ir::RegionIR.IR)
     loops = RegionIR.Op[]
     RegionIR.walk(op -> constant_loop(ir, op) === nothing || push!(loops, op), ir)
+    changed = false
     for loop in loops
-        lower, upper, step, inclusive = constant_loop(ir, loop)
+        lower, upper, step, _ = constant_loop(ir, loop)
         counter = only(RegionIR.arguments(ir, only(RegionIR.regions(ir, loop))))
-        before, vectors = only_used_in(ir, Core.Intrinsics.sub_int, [counter])
-        L, starts = only_used_in(ir, Core.Intrinsics.mul_int, vectors)
+        before, numbers = only_used_in(ir, Core.Intrinsics.sub_int, [counter])
+        L, starts = only_used_in(ir, Core.Intrinsics.mul_int, numbers)
         after, rows = only_used_in(ir, Core.Intrinsics.add_int, starts)
-        lower == step == before == after == 1 && L > 1 || continue
+        (lower == step == before == after == 1 && L > 1) || continue
         foreach(row -> RegionIR.replace_uses!(ir, row => counter), rows)
-        RegionIR.setoperand!(ir, RegionIR.Use(loop, 2), RegionIR.Literal((upper - !inclusive) * L + !inclusive))
-        RegionIR.setoperand!(ir, RegionIR.Use(loop, 3), RegionIR.Literal(L))
+        RegionIR.setoperand!(ir, RegionIR.Use(ir, loop, :upper), RegionIR.Literal((upper - 1) * L + 1))
+        RegionIR.setoperand!(ir, RegionIR.Use(ir, loop, :step), RegionIR.Literal(L))
         RegionIR.redefined!(ir, counter)
+        changed = true
     end
-    RegionIR.dce!(ir)
+    changed && RegionIR.dce!(ir)
     return ir
 end
 
-# The constant `c` and the results of all that `values` are used in, if that is only `f(value, c)`; otherwise 0 and none.
+# The constant `c` and the results of all that `values` are used in, if that is only `f(value, c)`, or `nothing` and none.
 function only_used_in(ir::RegionIR.IR, f, values::Vector{RegionIR.Value})
     ops = unique(use.op for v in values for use in RegionIR.uses(ir, v))
     constants = unique(called(ir, op) === f ? constant_operand(ir, RegionIR.operands(ir, op, :args)[2]) : nothing for op in ops)
-    length(constants) == 1 && only(constants) isa Int || return 0, RegionIR.Value[]
+    (length(constants) == 1 && only(constants) isa Int) || return nothing, RegionIR.Value[]
     return only(constants), RegionIR.Value[RegionIR.result(ir, op) for op in ops]
 end
 
@@ -758,41 +760,4 @@ function store_into_parts!(ir::RegionIR.IR, region::RegionIR.Region; joined::Boo
         changed += 1
     end
     return changed
-end
-
-"""
-    emit_in_one_loop!(kc, block, op) -> Bool
-
-Emit the loop `op` over the columns of whole tiles, with one over the vectors of a column in it, as one loop
-over all vectors of the tiles, if it is such a loop of a broadcast that computes lane by lane (see `is_straight`),
-and return whether it was emitted. A core starts a loop anew for every column otherwise, which for two tiles of
-64 x 16 `BFloat16` takes most of the time of their sum. The kernel IR keeps the two loops, which all that reads it knows.
-"""
-function emit_in_one_loop!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
-    em, ir = emitted_plan(kc), kc.ir
-    nest = em === nothing ? nothing : lane_loop(ir, op)
-    (nest !== nothing && length(nest.loops) == 2) || return false
-    accesses = [nest.loads; nest.stores]
-    # Tiles in strips that are not read straight through have no column after the other.
-    any(o -> o in em.plan.strips && !(o in em.plan.straight), accesses) && return false
-    is_straight(ir, nest, accesses, Returns(true)) || return false
-    columns, rows = (RegionIR.region(ir, loop, :body) for loop in nest.loops)
-    tile, (row, _) = accessed(ir, first(accesses))
-    row == only(RegionIR.arguments(ir, rows)) || return false
-    # The vectors of all columns are rows of the first one.
-    k = copy(kc)
-    k.values[only(RegionIR.arguments(ir, columns))] = read_operand!(kc, block, literal(1))
-    for o in RegionIR.ops(ir, columns)
-        o == RegionIR.terminator(ir, columns) || o in nest.loops || emit_op!(k, block, o)
-    end
-    body, inner = build_body!(k, rows)
-    emit_yield!(inner, body, rows, RegionIR.results(ir, last(nest.loops)))
-    bound(n) = read_operand!(kc, block, literal(n))
-    push!(
-        block, scf.for_(
-            bound(1), bound(length(RegionIR.type(ir, tile)) + 1), bound(last(nest.bounds)[3]), IR.Value[];
-            region = region(body), results = IR.Type[], location = loc(kc.ctx),
-        )
-    )
-    return true
 end

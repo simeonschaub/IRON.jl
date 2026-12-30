@@ -178,7 +178,7 @@ function looped_stage_column_code!(
             end
         end
     end
-    # The counter is the row itself, by which the loops over all columns are known as one over whole tiles.
+    # The counter is the row, as in a broadcast: `emit_in_one_loop!` then makes one loop of all columns.
     loop!(b, 1:16:R) do inner, row
         values = copy(shared)
         values[something(kept, product)] = load!(inner, V, acc, row, j)

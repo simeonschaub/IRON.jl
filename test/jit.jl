@@ -53,16 +53,17 @@ function widened_products(mod::IR.Module, ctx::IR.Context)
 end
 
 """
-    jit_kernel(f, argtypes; core = false, change! = Returns(nothing)) -> (engine, fptr)
+    jit_kernel(f, argtypes; core = false, pointers = false, change! = Returns(nothing)) -> (engine, fptr)
 
 Compile `f` for the host. The C wrapper takes one `MemRefDescriptor` pointer
 per argument. Keep `engine` alive while calling `fptr`.
 
 With `core`, the kernel has the operations that it has in a core of a design, and
 the routines that these call to round to narrow floats are those of Julia's runtime.
+With `pointers`, that code has loops that carry pointers, as on a core.
 `change!(ctx, block)` can change the kernel's operations before they are compiled.
 """
-function jit_kernel(@nospecialize(f), @nospecialize(argtypes); core::Bool = false, change! = Returns(nothing))
+function jit_kernel(@nospecialize(f), @nospecialize(argtypes); pointers::Bool = false, core::Bool = pointers, change! = Returns(nothing))
     API.mlirRegisterAllPasses()
     ctx = context()
     API.mlirRegisterAllLLVMTranslations(ctx)
@@ -72,7 +73,9 @@ function jit_kernel(@nospecialize(f), @nospecialize(argtypes); core::Bool = fals
     block = IR.Block(types, [loc for _ in types])
     args = IR.Value[IR.argument(block, i) for i in eachindex(types)]
     design = IRON.DesignContext()
-    compile_kernel!(ctx, block, f, argtypes, args; core = core ? IRON.CoreContext(design) : nothing)
+    context_of_core = core ? IRON.CoreContext(design) : nothing
+    compile_kernel!(ctx, block, f, argtypes, args; core = context_of_core)
+    pointers && IRON.carry_pointers!(ctx, context_of_core, block)
     change!(ctx, block)
     push!(block, func.return_(IR.Value[]; location = loc))
 

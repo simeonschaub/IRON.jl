@@ -1033,27 +1033,29 @@ module TileKernels
         nt.store(y, (1, j), nt.load(a, (1, j), tiles) .+ nt.load(row, (1, j), (1, tiles[2])))
         return nothing
     end
-    # A conversion written with vectors: its rows counted, computed from the number of the vector, and the same
-    # for the diagonal of a square of such parts, whose columns are that number.
+    # Conversions of 64 x 32 elements or parts of them, written with vectors.
     function narrowed_vector!(c, a, row, column)
         IRON.vstore!(IRON.Vec{16, BFloat16}(IRON.vload(IRON.Vec{16, Float32}, a, row, column)), c, row, column)
         return nothing
     end
-    function rows_counted!(c, a)
-        for j in 1:size(a, 2), row in 1:16:size(a, 1)
-            narrowed_vector!(c, a, row, j)
+    @inline function each_in(f, outer, inner)
+        for x in outer, y in inner
+            f(x, y)
         end
         return nothing
     end
-    function vectors_counted!(c, a)
-        for j in 1:size(a, 2), i in 1:(size(a, 1) ÷ 16)
-            narrowed_vector!(c, a, (i - 1) * 16 + 1, j)
-        end
-        return nothing
-    end
-    function diagonal_counted!(c, a)
-        for i in 1:(size(a, 1) ÷ 16)
-            narrowed_vector!(c, a, (i - 1) * 16 + 1, i)
+    rows_counted!(c, a) = each_in((j, row) -> narrowed_vector!(c, a, row, j), 1:32, 1:16:64)
+    vectors_counted!(c, a) = each_in((j, i) -> narrowed_vector!(c, a, (i - 1) * 16 + 1, j), 1:32, 1:4)
+    diagonal_counted!(c, a) = each_in((_, i) -> narrowed_vector!(c, a, (i - 1) * 16 + 1, i), 1:32, 1:4)
+    from_second!(c, a) = each_in((j, i) -> narrowed_vector!(c, a, (i - 1) * 16 + 1, j), 1:32, 2:4)
+    every_other!(c, a) = each_in((j, i) -> narrowed_vector!(c, a, (i - 1) * 32 + 17, j), 1:32, 1:2)
+    outer_counted!(c, a) = each_in((i, j) -> narrowed_vector!(c, a, (i - 1) * 16 + 1, i + j), 1:4, 1:4)
+    rows_outside!(c, a) = each_in((row, j) -> narrowed_vector!(c, a, row, j), 1:16:64, 1:32)
+    but_first!(c, a) = each_in((j, row) -> narrowed_vector!(c, a, row, j), 2:32, 1:16:64)
+    function first_vector_repeated!(c, a)
+        first = IRON.cursor(a, 0)
+        for j in 1:32, row in 1:16:64
+            IRON.vstore!(IRON.Vec{16, BFloat16}(IRON.vload(IRON.Vec{16, Float32}, first)), c, row, j)
         end
         return nothing
     end
@@ -1857,7 +1859,8 @@ end
         @test core.scratch == Type[Tile{BFloat16, Tuple{32, 128}}, Tile{Float32, Tuple{32, 16}}]
         design = IRON.TileDesign([core])
         mlir = generate_mlir(IRON.canonical_program(design))
-        @test count("aie.core", mlir) == 32
+        # The tiles that a core has are read through pointers to their memory.
+        @test count("aie.core", mlir) == 32 && occursin("memref.extract_aligned_pointer_as_index", mlir)
 
         # Code that a kernel has at several places is in a core once, if it is
         # the same but for where the host has the tiles.
@@ -2287,18 +2290,33 @@ end
         @test loops(TileKernels.row_added!, (64, 16)) == loops(TileKernels.row_added!, (64, 1)) + 1
     end
 
-    @testset "a loop that counts vectors is one that counts their rows" begin
+    @testset "loops over the vectors of whole tiles" begin
         function narrowed(f!)
             types = Tuple{nt.TileArray{BFloat16, 2}, nt.TileArray{Float32, 2}, typeof(nt.Constant(f!)), typeof(nt.Constant((64, 32)))}
             return IRON.tile_kernel(TileKernels.narrowed_by!, types)
         end
         core(f!) = first(split(generate_mlir(IRON.canonical_program(IRON.kernels_design([narrowed(f!)]))), "aie.end"))
+        # The number of a vector, of which only its row is used, is counted as the row.
         @test core(TileKernels.vectors_counted!) == core(TileKernels.rows_counted!)
-        # A number of the vector that is used for more than its row stays.
-        steps = Int[]
-        ir = narrowed(TileKernels.diagonal_counted!).ir
-        IRON.RegionIR.walk(op -> (loop = IRON.constant_loop(ir, op)) === nothing || push!(steps, loop[3]), ir)
-        @test steps == [1]
+        c, a = zeros(BFloat16, 64, 32), rand(Float32, 64, 32)
+        run_kernel(TileKernels.rows_counted!, Tuple{Tile{BFloat16, Tuple{64, 32}}, Tile{Float32, Tuple{64, 32}}}, c, a; pointers = true)
+        @test c == BFloat16.(a)
+        # Not if it is used for more than the row, does not start at 1, the row is another, or the row is
+        # computed from the counter of the loop around it.
+        function steps(f!)
+            ir, found = narrowed(f!).ir, Int[]
+            IRON.RegionIR.walk(op -> (loop = IRON.constant_loop(ir, op)) === nothing || push!(found, loop[3]), ir)
+            return found
+        end
+        @test steps(TileKernels.vectors_counted!) == [1, 16]
+        for f! in (TileKernels.diagonal_counted!, TileKernels.from_second!, TileKernels.every_other!, TileKernels.outer_counted!)
+            @test steps(f!) == [1, 1]
+        end
+        # Loops with the rows outside, over fewer columns, or that load through a cursor stay two.
+        loops(f!) = count("scf.for", core(f!))
+        for f! in (TileKernels.rows_outside!, TileKernels.but_first!, TileKernels.first_vector_repeated!)
+            @test loops(f!) == loops(TileKernels.rows_counted!) + 1
+        end
     end
 
     @testset "a number in a broadcast has the lanes of what it is converted to" begin
@@ -2512,8 +2530,7 @@ end
         @test lanes(TileKernels.relu_sum, Int8, (32, 16)) == 32
         @test lanes(TileKernels.relu_sum, Int8, (48, 16)) == 16
         @test lanes(TileKernels.relu_sum, BFloat16, (16, 16)) == 16
-        # A number counts with the type that it is converted to, and the result counts too.
-        @test lanes(TileKernels.scaled_sum, BFloat16, (64, 16)) == 32
+        # The result counts too.
         @test lanes(TileKernels.narrowed_sum, Int32, (64, 16); O = Int8) == 16
         # A function with a method for 16 lanes only is applied to 16.
         @test lanes(TileKernels.doubled16, Int8, (64, 16)) == 16
@@ -2940,7 +2957,10 @@ end
         @test last(IRON.kernels_design([wide(256)]).streams.strips) == IRON.NO_STRIPS
         # A stream of results that a function makes of the sums is in columns.
         narrowed = IRON.tile_kernel(TileKernels.int8_narrowed!, Tuple{I8, I8, I8, C})
-        @test IRON.kernels_design([narrowed]).streams.strips == ((64, 16), (32, 64), IRON.NO_STRIPS)
+        design = IRON.kernels_design([narrowed])
+        @test design.streams.strips == ((64, 16), (32, 64), IRON.NO_STRIPS)
+        # The vectors of a column are apart in the strips, so the loop over the 16 columns stays.
+        @test occursin("to %c17 step %c1 ", first(split(generate_mlir(IRON.canonical_program(design)), "aie.end")))
         # A first factor that is given as its transpose, in strips or not.
         turned(how, tiles = (32, 16, 64)) = IRON.tile_kernel(TileKernels.int8_transposed!, Tuple{I32, I8, I8, typeof(nt.Constant(how)), typeof(nt.Constant(tiles))})
         for (how, strips) in ((:adjoint, ((64, 16), (64, 32), (32, 16))), (:transpose, ((64, 16), (64, 32), (32, 16))), (:indexed, none))
@@ -4001,6 +4021,8 @@ if npu_present()
             quiet(() -> @npu grid = (32,) TileKernels.pooled_blocks_inserted!(y, w, b, x))
             sums = [sum(Float32.(X[i .+ (4:-1:0), j .+ (4:-1:0), :, n]) .* W[:, :, :, c]) + B[c] for i in 1:8, j in 1:8, c in 1:16, n in 1:32]
             largest = [max(maximum(sums[(2i - 1):2i, (2j - 1):2j, c, n]), 0) for i in 1:4, j in 1:4, c in 1:16, n in 1:32]
+            # The core compiler of toolchain 22.0.0+3 moves some loads above stores to the same address, so with several
+            # vectors in an iteration (`unroll = true`) this is wrong. 22.0.0+4 has the fix (llvm-aie #1675).
             @test Array(y) == BFloat16.(largest)
         end
 

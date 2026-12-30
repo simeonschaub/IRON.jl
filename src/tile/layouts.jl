@@ -451,15 +451,18 @@ function straight_accesses(ir::RegionIR.IR, ops::Vector{RegionIR.Op}, whole)
         nest = RegionIR.kind(ir, op) == k"scf.for" ? lane_loop(ir, op) : nothing
         nest === nothing && continue
         accesses = [nest.loads; nest.stores]
-        is_straight(ir, nest, accesses, whole) && union!(found, accesses)
+        is_straight(ir, nest) && all(o -> whole(first(accessed(ir, o))), accesses) && union!(found, accesses)
     end
     return found
 end
 
-function is_straight(ir::RegionIR.IR, nest::LaneLoop, accesses, whole)
-    all(op -> called(ir, op) !== Base.getindex && whole(first(accessed(ir, op))), accesses) || return false
+# Whether `nest` is a loop over whole matrices of one shape that computes every lane from the same lane of each.
+function is_straight(ir::RegionIR.IR, nest::LaneLoop)
+    accesses = [nest.loads; nest.stores]
+    # Not elements, nor what a `Cursor` is at, which has no rows and columns.
+    all(op -> called(ir, op) !== Base.getindex && length(last(accessed(ir, op))) == 2, accesses) || return false
     tiles = [RegionIR.type(ir, first(accessed(ir, op))) for op in accesses]
-    allequal(size, tiles) && length(size(first(tiles))) == 2 || return false
+    (allequal(size, tiles) && length(size(first(tiles))) == 2) || return false
     M, N = size(first(tiles))
     counters = RegionIR.Value[only(RegionIR.arguments(ir, only(RegionIR.regions(ir, loop)))) for loop in nest.loops]
     vector(op) = RegionIR.type(ir, called(ir, op) === vload ? RegionIR.result(ir, op) : first(RegionIR.operands(ir, op, :args)))
@@ -473,7 +476,6 @@ function is_straight(ir::RegionIR.IR, nest::LaneLoop, accesses, whole)
         lower, upper, by, inclusive = nest.bounds[i]
         return lower == 1 && by == step && upper + inclusive - 1 in (n - step + 1):n
     end
-    all(op -> length(last(accessed(ir, op))) == 2, accesses) || return false
     row, column = last(accessed(ir, first(accesses)))
     (counts(row, M, L) && counts(column, N, 1) && all(in((row, column)), counters)) || return false
     all(op -> all(splat(same_operand), zip(last(accessed(ir, op)), (row, column))), accesses) || return false

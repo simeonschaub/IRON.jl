@@ -1,4 +1,7 @@
-# Several vectors in each iteration of the loop of a broadcast.
+# How the loops of a broadcast are emitted: with several vectors in each iteration, or as one loop over all
+# columns (`emit_in_one_loop!`, at the end).
+#
+# Several vectors in an iteration:
 #
 # This is done where `unroll` of `TileOptions` asks for it. The core's compiler overlaps the iterations of a
 # loop that carries its pointers (see `pointers.jl`) by itself, and most loops are faster with one vector in an
@@ -29,6 +32,15 @@
 # chains of accumulators fill the registers of the vector unit, and the rest
 # is stored and loaded again. An addition and `max` of `Float32` are 25.
 const UNROLLED_OPERATIONS = Ref((32, 32))
+
+# Add to `block` the loop over `bounds`, the operands from which, up to which and by which it counts, with the
+# code `body`, which it ends. The loop has no results.
+function push_loop!(kc::KernelContext, block::IR.Block, bounds, body::IR.Block)
+    push!(body, scf.yield(IR.Value[]; location = loc(kc.ctx)))
+    lower, upper, step = map(o -> read_operand!(kc, block, o), bounds)
+    push!(block, scf.for_(lower, upper, step, IR.Value[]; region = region(body), results = IR.Type[], location = loc(kc.ctx)))
+    return nothing
+end
 
 # The iterations of a loop over the constants `bounds`, exclusive of the upper one.
 nest_trips((lower, upper, step, inclusive)) = max(0, cld(upper - lower + (inclusive ? 1 : 0), step))
@@ -105,15 +117,7 @@ function emit_copies!(copies::Vector{KernelContext}, block::IR.Block, nest::Lane
         k2
     end
     emit_copies!(inners, body, nest, level + 1)
-    push!(body, scf.yield(IR.Value[]; location = loc(kc.ctx)))
-    bound(role) = read_operand!(kc, block, RegionIR.operand(ir, inner, role))
-    push!(
-        block, scf.for_(
-            bound(:lower), bound(:upper), bound(:step), IR.Value[];
-            region = region(body), results = IR.Type[], location = loc(kc.ctx),
-        )
-    )
-    return nothing
+    return push_loop!(kc, block, map(role -> RegionIR.operand(ir, inner, role), (:lower, :upper, :step)), body)
 end
 
 # Emit the nest with `copies` bodies of its outermost loop in an iteration,
@@ -132,15 +136,7 @@ function emit_nest!(kc::KernelContext, block::IR.Block, nest::LaneLoop, copies::
         k
     end
     emit_copies!(contexts, body, nest, 1)
-    push!(body, scf.yield(IR.Value[]; location = loc(kc.ctx)))
-    bound(n) = read_operand!(kc, block, literal(n))
-    push!(
-        block, scf.for_(
-            bound(lower), bound(upper), bound(copies * step), IR.Value[];
-            region = region(body), results = IR.Type[], location = loc(kc.ctx),
-        )
-    )
-    return nothing
+    return push_loop!(kc, block, map(literal, (lower, upper, copies * step)), body)
 end
 
 """
@@ -161,5 +157,35 @@ function emit_unrolled!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
     whole = lower + (nest_trips(nest.bounds[1]) ÷ copies) * copies * step
     emit_nest!(kc, block, nest, copies, lower, whole)
     whole < upper && emit_nest!(kc, block, nest, 1, whole, upper)
+    return true
+end
+
+"""
+    emit_in_one_loop!(kc, block, op) -> Bool
+
+Emit the loop `op` over the columns of whole tiles, with one over the vectors of a column in it, as one loop
+over all vectors of the tiles, if it is such a loop of a broadcast that computes lane by lane (see `is_straight`),
+and return whether it was emitted. A core starts a loop anew for every column otherwise, which for two tiles of
+64 x 16 `BFloat16` takes most of the time of their sum. The kernel IR keeps the two loops, which all that reads it knows.
+"""
+function emit_in_one_loop!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
+    em, ir = emitted_plan(kc), kc.ir
+    nest = em === nothing ? nothing : lane_loop(ir, op)
+    (nest !== nothing && length(nest.loops) == 2) || return false
+    accesses = [nest.loads; nest.stores]
+    # Tiles in strips that are not read straight through have no column after the other.
+    any(o -> o in em.plan.strips && !(o in em.plan.straight), accesses) && return false
+    is_straight(ir, nest) || return false
+    columns, rows = (RegionIR.region(ir, loop, :body) for loop in nest.loops)
+    tile, (row, _) = accessed(ir, first(accesses))
+    row == only(RegionIR.arguments(ir, rows)) || return false
+    # The vectors of all columns are rows of the first one.
+    k = copy(kc)
+    k.values[only(RegionIR.arguments(ir, columns))] = read_operand!(kc, block, literal(1))
+    for o in RegionIR.ops(ir, columns)
+        o == RegionIR.terminator(ir, columns) || o in nest.loops || emit_op!(k, block, o)
+    end
+    body, _ = build_body!(k, rows)
+    push_loop!(kc, block, map(literal, (1, length(RegionIR.type(ir, tile)) + 1, last(nest.bounds)[3])), body)
     return true
 end

@@ -15,7 +15,7 @@
 # Accesses that are a constant apart, such as to two columns of one tile, have a pointer each: with one for
 # both, a loop of 160 cycles was measured to take 5% more. They share a pointer that is moved by the constant
 # where a loop has more addresses than `CARRIED_POINTERS`, as that of a copy of four vectors in an iteration,
-# if loads and stores reach all of them (see `in_reach`), and where the addresses come from a mask (see `is_masked`).
+# if loads and stores reach all of them (see `in_reach`). Those at addresses from a mask always share (see `is_masked`).
 
 """
     LinearForm(constant, terms)
@@ -175,22 +175,15 @@ function is_masked(value::IR.Value)
     return IR.name(op) in ("arith.addi", "arith.subi", "arith.muli") && any(is_masked, IR.operands(op))
 end
 
-# The accesses that share a pointer, by the buffer, all of the offset but its constant, and that constant if
-# accesses that are a constant apart have pointers `apart`; and the keys in the order of the code.
-function pointer_groups(accesses::Vector{LaneAccess}, apart::Bool)
-    groups = Dict{Tuple{IR.Value, Dict{IR.Value, Int}, Int}, Vector{LaneAccess}}()
-    order = keytype(groups)[]
-    for access in accesses
-        terms = Dict(access.offset.terms)
-        key = (access.base, terms, apart && !any(is_masked, keys(terms)) ? access.offset.constant : 0)
-        haskey(groups, key) || push!(order, key)
-        push!(get!(Vector{LaneAccess}, groups, key), access)
-    end
-    return groups, order
+# What the accesses that share a pointer have in common: the buffer and all of the offset but its constant,
+# and that constant too if accesses that are a constant apart have pointers `apart`.
+function pointer_key(access::LaneAccess, apart::Bool)
+    terms = Dict(access.offset.terms)
+    return access.base, terms, apart && !any(is_masked, keys(terms)) ? access.offset.constant : 0
 end
 
-# Whether loads and stores through a pointer to the first of `accesses` reach all of them: one has a constant of
-# up to seven vectors in it. For any that is further, the core computes an address in a register of its own.
+# Whether a pointer to the first of `accesses` reaches all of them: a load or a store takes a constant of up to
+# seven vectors with its pointer. For any that is further, the core computes an address in a register of its own.
 function in_reach(accesses::Vector{LaneAccess})
     first_offset = minimum(access.offset.constant for access in accesses)
     return all(access -> access.offset.constant - first_offset <= 7 * lane_alignment(accessed_type(access.op)), accesses)
@@ -208,24 +201,22 @@ function carry_pointers!(ctx::IR.Context, core::CoreContext, loop::IR.Operation)
         # An offset from another value that the loop carries is not known before it.
         counter in terms && !any(v -> v != counter && is_defined_in(v, body), terms) && push!(accesses, access)
     end
-    groups, order = pointer_groups(accesses, true)
-    if length(order) > CARRIED_POINTERS
-        groups, order = pointer_groups(accesses, false)
-        all(in_reach, values(groups)) || return nothing
-    end
-    1 <= length(order) <= CARRIED_POINTERS || return nothing
+    apart = length(unique(access -> pointer_key(access, true), accesses)) <= CARRIED_POINTERS
+    keys = [pointer_key(access, apart) for access in accesses]
+    groups = [accesses[findall(==(key), keys)] for key in unique(keys)]
+    1 <= length(groups) <= CARRIED_POINTERS && (apart || all(in_reach, groups)) || return nothing
 
     starts, nexts = IR.Value[], IR.Value[]
     yield = IR.terminator(body)
-    for key in order
-        base, terms, _ = key
-        nearest = minimum(access.offset.constant for access in groups[key])
-        push!(starts, start_pointer!(ctx, loop, base, LinearForm(nearest, first(groups[key]).offset.terms), counter))
+    for group in groups
+        base, terms = first(group).base, first(group).offset.terms
+        nearest = minimum(access.offset.constant for access in group)
+        push!(starts, start_pointer!(ctx, loop, base, LinearForm(nearest, terms), counter))
         pointer = IR.push_argument!(body, pointer_type(ctx); location = IR.location(loop))
-        for access in groups[key]
+        for access in group
             through_pointer!(ctx, access.op, moved_pointer!(ctx, access.op, pointer, access.offset.constant - nearest))
         end
-        push!(nexts, moved_pointer!(ctx, yield, pointer, step * terms[counter]))
+        push!(nexts, moved_pointer!(ctx, yield, pointer, step * Dict(terms)[counter]))
     end
 
     IR.insert_before!(body, yield, scf.yield([IR.operands(yield); nexts]; location = IR.location(yield)))
