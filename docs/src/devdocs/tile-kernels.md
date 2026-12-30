@@ -354,7 +354,10 @@ weights arrives in one while the band before it is sent from the other. How
 long a band is and how often it is sent is not part of the design, since the
 sequence of a launch programs the memory tiles. `launch_kept` compares what that
 costs with the time that the host takes to send the weights again, which is
-that of the runs of a column of a tile in host memory. `@fuse` has the same
+that of the runs of a column of a tile in host memory. Weights that are stored
+turned are read in the rows of a tile. If the memory tile keeps them, the host
+sends their columns whole instead, and the memory tile takes them apart into
+tiles as it receives them (`kept_whole`). `@fuse` has the same
 comparison in its estimate (`int8_kept`, `groups_time`). `keep` of the `TileOptions` turns it off or
 on for a measurement.
 

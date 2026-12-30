@@ -938,6 +938,15 @@ end
         # As much as there is room for where nothing else is as few tasks.
         @test IRON.ring_chunk(link, 2 * 55 * object) == IRON.ring_chunk(link, 383 * object) == 55 * object
     end
+    # Tiles that are parts of the same columns, one after the other, are sent in those columns, here all
+    # of the buffer, and the memory tile puts them in the order that the cores take.
+    tiles = IRON.AccessPattern(0, [(32, 16), (32, 512), (16, 1)])
+    let sequence = IRON.generate_sequence(kept(1024, 5; sent = tiles))
+        @test count("sizes = [32, 64, 8] strides = [8, 256, 1]", sequence) == 1 && count(r"_kept : [^\n]* sizes", sequence) == 1
+        @test count("static_sizes = array<i64: 1, 1, 1, 16384>", sequence) == 2
+        # What is sent once is sent as it is.
+        @test !occursin("strides = [8, 256, 1]", IRON.generate_sequence(kept(1024, 1; sent = tiles)))
+    end
     # It would send the first run again in place of the next.
     @test_throws "its memory tile keeps what it is sent" IRON.generate_sequence(kept(1024, 2; sent = IRON.AccessPattern(0, [(8192, 1)]), steps = [8192]))
     # More than the channel takes at once: one transfer, or several without a result between them.

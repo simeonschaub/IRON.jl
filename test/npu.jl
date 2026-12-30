@@ -2746,6 +2746,12 @@ if npu_present()
                 end
                 @test all(key -> key[end - 4], keys(IRON.TILE_DESIGNS)) && length(IRON.TILE_DESIGNS) == 1
                 IRON.empty_plans!()
+                # The first factor given as its transpose, whose weights the host sends in whole columns, but for
+                # 8192 rows, which are too many.
+                turned!(y, at, b) = (@fuse y .= at' * b; nothing)
+                foreach(((y, a, b, want),) -> (fill!(y, 0); quiet(() -> turned!(y, NPUArray(permutedims(Array(a))), b)); @test Array(y) == want), launches)
+                @test all(key -> key[end - 4], keys(IRON.TILE_DESIGNS)) && length(IRON.TILE_DESIGNS) == 1
+                IRON.empty_plans!()
                 # With a bias, which goes to the cores once for each round, before the weights.
                 for (M, K, N) in ((512, 256, 384), (300, 256, 250))
                     A, B, c = rand(rng, Int8(-9):Int8(9), M, K), rand(rng, Int8(-9):Int8(9), K, N), rand(rng, Int32(-999):Int32(999), M)

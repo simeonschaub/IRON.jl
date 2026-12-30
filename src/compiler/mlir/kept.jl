@@ -15,6 +15,8 @@
 # - A piece is sent at most `KEPT_REPEATS` times. What the cores take more often is two pieces.
 # - A transfer that does not fit, or that is taken more often than two pieces are sent, goes
 #   through the two halves in chunks, and is repeated by the host.
+# - Tiles whose columns are parts of longer ones, sent one after the other, arrive in those longer
+#   columns instead, which the host reads faster (see `kept_whole`).
 #
 # The context that the IR is built in does not have the dialects of the memory tiles'
 # programs, so these are text, which stands in an operation of its own until the module
@@ -128,6 +130,21 @@ function kept_design(l::Link, workers::Vector{Int})
     return join(lines, '\n')
 end
 
+# The one pattern of `patterns`, of `elements` of `T` that the cores take `repeat` times and the memory tile of
+# `l` keeps, in the columns that its tiles are parts of, or `nothing` if they are to be sent as they are. The
+# host takes longer to read runs of 64 or 128 bytes: 2048x2048x512 of `Int8` with the first factor turned took 262 us on NPU2
+# (Strix) with weights in runs of 128.
+function kept_whole(l::Link, patterns, ::Type{T}, elements::Int, repeat::Int) where {T}
+    order = kept_order(l)
+    (order !== nothing && repeat > 1 && length(patterns) == 1 && kept_again(l, elements, repeat)) || return nothing
+    (; offset, dims), (strip, rows, columns) = only(patterns), order
+    length(dims) == 3 || return nothing
+    (tiles, down), (many, apart), (run, one) = dims
+    (down, many, run, one) == (rows, columns, rows, 1) && tiles * rows ÷ strip <= KEPT_COUNT || return nothing
+    whole = AccessPattern(offset, merged_dims([(many, apart), (tiles * rows, 1)]))
+    return shim_walks(whole, T) ? whole : nothing
+end
+
 # What a sequence has started on the memory tile of a link: the half that the next piece
 # starts at, and its tasks, which are configured once and started as often as they recur.
 mutable struct KeptProgram
@@ -230,8 +247,8 @@ end
 
 # The text that starts the transfers of a memory tile for one of the host's of `elements`,
 # which the cores take `repeat` times. `next` are those after it on the same link, each
-# `(elements, repeat)`.
-function kept_transfer!(p::KeptProgram, elements::Int, repeat::Int, next = Tuple{Int, Int}[])
+# `(elements, repeat)`. `whole` says that it arrives in the columns of all its tiles (see `kept_whole`).
+function kept_transfer!(p::KeptProgram, elements::Int, repeat::Int, next = Tuple{Int, Int}[]; whole::Bool = false)
     l = p.link
     half, chunk, object = kept_half(l), kept_room(l, 1), length(tiletype(only(l.outputs)))
     out = String[]
@@ -243,18 +260,18 @@ function kept_transfer!(p::KeptProgram, elements::Int, repeat::Int, next = Tuple
             slot = halves == 2 ? 0 : p.half
             times = kept_times(repeat, piece)
             count_full!(p, times)
-            start_receive!(out, p, slot * half, elements, times, halves)
+            start_receive!(out, p, slot * half, elements, times, halves; whole)
             p.half = halves == 2 ? 0 : 1 - slot
             if p.chained > 0
                 p.chained -= 1
                 continue
             end
-            times > 1 && start_send!(out, p, :again, [(slot * half, elements, halves)], times - 1)
-            pieces = [(slot * half, elements, halves)]
+            times > 1 && start_send!(out, p, :again, [(slot * half, elements, halves, whole)], times - 1)
+            pieces = [(slot * half, elements, halves, whole)]
             if piece == host
                 for (i, (n, times)) in enumerate(Iterators.take(next, KEPT_CHAIN))
                     kept_once(l, n, times) || break
-                    push!(pieces, ((isodd(i) ? p.half : 1 - p.half) * half, n, 1))
+                    push!(pieces, ((isodd(i) ? p.half : 1 - p.half) * half, n, 1, false))
                 end
                 p.chained = length(pieces) - 1
             end
@@ -305,10 +322,10 @@ note_result!(p::KeptProgram) = (p.queued = min(p.chained, 1); nothing)
 
 # Start receiving `elements` at `offset` of the buffer, in `halves` halves of it, to be sent
 # `times` times.
-function start_receive!(out, p::KeptProgram, offset::Int, elements::Int, times::Int, halves::Int)
+function start_receive!(out, p::KeptProgram, offset::Int, elements::Int, times::Int, halves::Int; whole::Bool = false)
     return start!(
-        out, p, (:recv, offset, elements, times, halves), function (task)
-            bds = kept_descriptors(p.link, :recv, offset, elements)
+        out, p, (:recv, offset, elements, times, halves, whole), function (task)
+            bds = kept_descriptors(p.link, :recv, offset, elements; whole)
             return kept_task(
                 task, "$(only(p.link.inputs).name)_recv", 1, [
                     (bd, i == 1 ? ("space", halves) : i == length(bds) ? ("zero", 0) : nothing, i == length(bds) ? ("full", times) : i == 1 ? ("zero", 0) : nothing)
@@ -319,13 +336,13 @@ function start_receive!(out, p::KeptProgram, offset::Int, elements::Int, times::
     )
 end
 
-# Start sending `pieces`, each `(offset, elements, halves)`, `times` times: the last time (`:last`,
+# Start sending `pieces`, each `(offset, elements, halves, whole)`, `times` times: the last time (`:last`,
 # not `:again`) frees the halves of the buffer that they take.
-function start_send!(out, p::KeptProgram, way::Symbol, pieces::Vector{NTuple{3, Int}}, times::Int)
+function start_send!(out, p::KeptProgram, way::Symbol, pieces::Vector{Tuple{Int, Int, Int, Bool}}, times::Int)
     return start!(
         out, p, (way, pieces, times), function (task)
-            bds = map(pieces) do (offset, elements, halves)
-                (only(kept_descriptors(p.link, :send, offset, elements)), ("full", 1), way === :last ? ("space", halves) : ("zero", 0))
+            bds = map(pieces) do (offset, elements, halves, whole)
+                (only(kept_descriptors(p.link, :send, offset, elements; whole)), ("full", 1), way === :last ? ("space", halves) : ("zero", 0))
             end
             return kept_task(task, "$(only(p.link.inputs).name)_send", times, bds, p)
         end, true
@@ -354,10 +371,12 @@ end
 # `elements` at `offset`. A matrix that is sent in strips arrives in columns of its rows, and is
 # kept in strips through all of its columns, of which an object is a part of each: a DMA that
 # a sequence programs has three dimensions, too few for the whole of the order at one end.
-function kept_descriptors(l::Link, way::Symbol, offset::Int, elements::Int)
+# What arrives in the columns of all its tiles (`whole`) is kept as it is sent.
+function kept_descriptors(l::Link, way::Symbol, offset::Int, elements::Int; whole::Bool = false)
     order = kept_order(l)
     order === nothing && return [(offset, elements, Tuple{Int, Int}[])]
     strip, rows, columns = order
+    whole && return [(offset, elements, way === :recv ? [(columns, strip), (elements ÷ columns ÷ strip, strip * columns), (strip, 1)] : Tuple{Int, Int}[])]
     all_columns = elements ÷ rows
     if way === :recv
         most = KEPT_COUNT - KEPT_COUNT % strip

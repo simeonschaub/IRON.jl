@@ -877,7 +877,7 @@ function emit_runtime_sequence!(ctx::IR.Context, p::Program)
             bytes = sum(part_bytes, step.parts)
             moved[step.endpoint] = get(moved, step.endpoint, 0) + bytes * step.repeat
             repeat = step.repeat
-            program = get(programs, step.endpoint.fifo.name, nothing)
+            program, whole = get(programs, step.endpoint.fifo.name, nothing), nothing
             if program !== nothing
                 all(iszero, step.steps) || error(
                     "IRON: the parts of a transfer on \"$(step.endpoint.fifo.name)\" step, but its memory tile keeps \
@@ -886,9 +886,11 @@ function emit_runtime_sequence!(ctx::IR.Context, p::Program)
                 next = coming[step.endpoint.fifo.name]
                 elements, _ = popfirst!(next)
                 repeat = kept_host_repeat(program.link, elements, repeat)
-                push!(body, text_op(ctx, join(kept_transfer!(program, elements, step.repeat, next), '\n')))
+                patterns = [access_pattern(pattern, size(p.argtypes[arg])) for (arg, pattern) in step.parts]
+                whole = kept_whole(program.link, patterns, eltype(p.argtypes[first(first(step.parts))]), elements, step.repeat)
+                push!(body, text_op(ctx, join(kept_transfer!(program, elements, step.repeat, next; whole = whole !== nothing), '\n')))
             end
-            for (i, part) in enumerate(step.parts)
+            for (i, part) in enumerate(whole === nothing ? step.parts : [first(only(step.parts)) => whole])
                 offset, len, dims = transfer_bd(p, step, part, step.steps[i])
                 push!(blocks[i], dma_bd_op(ctx, IR.argument(body, part.first), dims, len; offset))
                 push!(blocks[i], i < length(blocks) ? next_bd_op(ctx, blocks[i + 1]) : end_op(ctx))
