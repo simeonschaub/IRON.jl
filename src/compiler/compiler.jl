@@ -666,20 +666,7 @@ function emit_scalar!(kc::KernelContext, block::IR.Block, T, fn, ops)
         end
         return op(arith.addf, op(arith.mulf, x, y), z)
     elseif fn === Base.copysign_float
-        # A selection between the two signs of `x`, by the sign bit of `y`: the core
-        # compiler has no code for the two bits put together.
-        I = signed_bits(T)
-        integer(o) = push_result!(block, arith.bitcast(lookup!(kc, block, o); out = mlir_type(kc.ctx, I), location = loc(kc.ctx)))
-        x, y = integer(ops[1]), integer(ops[2])
-        negative = compare!(kc, block, arith.cmpi, 2, y, lookup!(kc, block, zero(I)))
-        signed = push_result!(
-            block,
-            arith.select(
-                negative, op(arith.ori, x, lookup!(kc, block, typemin(I))), op(arith.andi, x, lookup!(kc, block, typemax(I)));
-                result = IR.type(x), location = loc(kc.ctx),
-            ),
-        )
-        return push_result!(block, arith.bitcast(signed; out = type(), location = loc(kc.ctx)))
+        return op(math.copysign, lookup!(kc, block, ops[1]), lookup!(kc, block, ops[2]))
     elseif fn === Base.neg_float || fn === Base.abs_float
         builder = fn === Base.neg_float ? arith.negf : math.absf
         return push_result!(block, builder(lookup!(kc, block, ops[1]); result = type(), location = loc(kc.ctx)))
@@ -702,10 +689,6 @@ function emit_float_order!(kc::KernelContext, block::IR.Block, T, builder, ops)
     z = push_result!(block, builder(x, y; result = mlir_type(kc.ctx, S), location = loc(kc.ctx)))
     return convert_core_float!(kc, block, z, S, T)
 end
-
-# The signed integer with the bits of the float `T`.
-signed_bits(@nospecialize(T)) = bitwidth(T) == 16 ? Int16 : bitwidth(T) == 32 ? Int32 :
-    throw(KernelError("cannot compile a change of the sign of a $(latest_string(T))"))
 
 # `x << n` and the like. MLIR leaves a shift by the width of `x` or more
 # undefined, where Julia gives zero or, for `>>` of a signed integer, the sign.

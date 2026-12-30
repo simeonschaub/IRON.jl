@@ -81,7 +81,9 @@ const FLOAT_FUNCTIONS = (
     (x, y) -> ifelse(isinf(x) | (x === y), y, -x),
 )
 # `isinf` and `isfinite`, of each float type.
-const CLASS_FUNCTIONS = ((x, y) -> ifelse(isinf(x), y, -x), (x, y) -> ifelse(isfinite(x), x, y))
+const CLASS_FUNCTIONS = (
+    (x, y) -> ifelse(isinf(x), y, -x), (x, y) -> ifelse(isfinite(x), x, y), (x, y) -> copysign(x, y),
+)
 const FLOATS = Float32[0, -0.0, 1, -1, Inf, -Inf, NaN, 0.5, -0.5, 1.5, -1.5, 2.5, -2.5, 3.0f38, -1.0f-30, 8388609]
 const INTEGER_FUNCTIONS = (
     (x, y) -> -x, (x, y) -> abs(x), (x, y) -> sign(x), (x, y) -> flipsign(y, x), (x, y) -> x ÷ Int32(7), (x, y) -> x ÷ (y + Int32(1)), (x, y) -> x << (y % UInt32),
@@ -171,10 +173,7 @@ end
 @testset "functions of single numbers" begin
     @test occursin(r"arith\.negf .*: f32", elementwise(-, Float32)) && occursin(r"arith\.negf .*: bf16", elementwise(-, BFloat16))
     @test occursin(r"math\.absf .*: f32", elementwise(abs, Float32))
-    # The sign of a float is its highest bit.
-    ir = elementwise(x -> copysign(x, x - 1), Float32)
-    @test occursin("arith.andi", ir) && occursin("arith.ori", ir)
-    @test_throws "change of the sign of a Float64" elementwise(x -> copysign(x, -x), Float64)
+    @test occursin(r"math\.copysign .*: f32", elementwise(x -> copysign(x, x - 1), Float32))
     @test occursin("arith.cmpf olt", elementwise(x -> ifelse(x < 1.0f0, x, 2x), Float32))
     @test occursin("arith.cmpf ole", elementwise(x -> ifelse(x <= 1.0f0, x, 2x), Float32))
     @test occursin(r"arith\.cmpf (oeq|une)", elementwise(x -> ifelse(x != 1.0f0, x, 2x), Float32))
@@ -354,12 +353,14 @@ end
         for (T, N) in ((Float32, 16), (BFloat16, 16), (BFloat16, 32))
             @test occursin(Regex("arith\\.negf .*vector<$(N)x"), lanewise(-, T, N))
         end
-        # A magnitude orders the bits of a lane and of its negation; nothing here
-        # is an operation on the sign bit, which the core compiler cannot compile.
-        for f in (abs, x -> copysign(x, x + 1), sign)
+        # A magnitude orders the bits of a lane and of its negation; neither of these is
+        # an operation on the sign bit, which the core compiler does not make a vector's.
+        for f in (abs, sign)
             ir = lanewise(f, Float32, 16)
             @test !occursin("arith.andi", ir) && !occursin("arith.xori", ir) && !occursin("arith.ori", ir)
         end
+        ir = lanewise(x -> copysign(x, x + 1), Float32, 16)
+        @test count(r"arith\.andi .*vector<16xi32>", ir) == 2 && occursin(r"arith\.ori .*vector<16xi32>", ir)
         @test occursin(r"arith\.maxsi .*vector<16xi32>", lanewise(abs, Float32, 16))
         @test occursin(r"arith\.maxsi .*vector<32xi16>", lanewise(abs, BFloat16, 32))
         @test occursin(r"arith\.cmpf olt, .*vector<32xbf16>", lanewise(sign, BFloat16, 32))
