@@ -449,11 +449,6 @@ function convert_number!(kc::KernelContext, block::IR.Block, fn, x::IR.Value, T)
         (out == index || IR.type(x) == index) || return cast(builder, x, out)
         return cast(fn === Base.zext_int ? arith.index_castui : arith.index_cast, x, out)
     end
-    # Peano's compiler-rt has no routine for this one.
-    in_core(kc) && fn in (Base.fptosi, Base.fptoui) && bitwidth(T) == 64 && kernel_error(
-        "a core cannot convert a float to a $T, which has 64 bits: convert it to an \
-        integer of 32 bits first, as `unsafe_trunc(Int32, x)` does"
-    )
     IR.type(x) == index && (x = cast(arith.index_cast, x, wide))
     out == index && return cast(arith.index_cast, cast(builder, x, wide), out)
     return cast(builder, x, out)

@@ -224,10 +224,9 @@ end
         @test occursin("@__addsf3", ir) && !occursin("arith.addf", ir)
         ir = core(((x, y) -> muladd(x, y, x),), BFloat16)
         @test occursin("@__addsf3", ir) && occursin("@__truncsfbf2", ir) && !occursin(r"arith\.(add|mul)f .* : bf16", ir)
-        # Peano has no routine that converts a float to 64 bits.
         for T in (Float32, BFloat16)
-            @test_throws "unsafe_trunc(Int32, x)" core(((x, y) -> y + (unsafe_trunc(Int, x) == 3),), T)
             @test occursin(r"arith\.fptosi .* : f32 to i32", core(((x, y) -> y + (unsafe_trunc(Int32, x) == 3),), T))
+            @test occursin(r"arith\.fptosi .* : f32 to i64", core(((x, y) -> y + (unsafe_trunc(Int64, x) == 3),), T))
         end
     end
 
