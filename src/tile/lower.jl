@@ -1161,9 +1161,9 @@ planned_core(key::UInt) = CORE_PLANS[key]
 # --- the program of a core ---------------------------------------------------------------
 
 # The words of a header that every stage has, ahead of its fields: the position
-# of its kernel among those of the design, the rounds of the core, and for each
-# of the two axes of a grid the index of the core's grid point in its first
-# round and what it grows by in a round.
+# of its kernel among those of the design, the rounds of the core, and for the
+# first axis of a grid, and for the others together, the index of the core's grid
+# point in its first round and what it grows by in a round.
 const HEADER_FIXED = 6
 
 """
@@ -1550,6 +1550,13 @@ function fill_tile!(kc::KernelContext, block::IR.Block, op::RegionIR.Op, tile::P
     return nothing
 end
 
+# The index along `axis`, the second or third, of the point with number `n` of both, where the second
+# has `points`.
+@inline function dealt_point(::Val{axis}, n::Int, points::Int) where {axis}
+    z = Core.Intrinsics.udiv_int((n - 1) % UInt32, points % UInt32) % Int
+    return axis == 3 ? z + 1 : n - z * points
+end
+
 function emit_tile_op!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
     em = emitted_plan(kc)
     em === nothing && throw(KernelError("an operation of a tile kernel outside the program of a core of a tile design"))
@@ -1559,8 +1566,10 @@ function emit_tile_op!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
     release(slot) = emit_intrinsic!(kc, block, Nothing, release!, Any[em.handles[slot]])
     if k == k"nputile.bid"
         axis = constant_operand(ir, RegionIR.operand(ir, op, :axis))
-        axis in (1, 2) || throw(KernelError("`nt.bid($axis)` at $(kernel_line(ir, op)): a grid has one or two axes"))
-        kc.values[RegionIR.result(ir, op)] = em.bids[axis]
+        axis in 1:3 || throw(KernelError("`nt.bid($axis)` at $(kernel_line(ir, op)): a grid has at most three axes"))
+        points = RegionIR.operands(ir, op, :points)
+        kc.values[RegionIR.result(ir, op)] = isempty(points) ? em.bids[axis] :
+            emit_helper!(kc, block, dealt_point, Val(axis), Int => em.bids[2], Int => lookup!(kc, block, only(points)))
     elseif k == k"nputile.load"
         how = plan.loads[op]
         v = RegionIR.result(ir, op)

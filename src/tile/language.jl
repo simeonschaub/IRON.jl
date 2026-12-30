@@ -199,6 +199,11 @@ Base.showerror(io::IO, e::HostCall) = print(
 
 The index of the grid point a tile kernel computes along `axis` of the grid,
 from 1.
+
+In a grid `(4, y, z)`, the first axis is the four cores of a column. The points of
+the other two are dealt out to the columns like those of a grid `(4, y * z)`, with
+the second axis counting fastest: of point `n` of these, `nt.bid(2)` is `mod1(n, y)`
+and `nt.bid(3)` is `cld(n, y)`.
 """
 bid(axis::Integer) = throw(HostCall("nt.bid"))
 Base.Experimental.@overlay IRONMethodTable @inline bid(axis::Integer) = block_id(Int(axis))

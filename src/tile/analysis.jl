@@ -391,6 +391,11 @@ function padding_value(::Type{BFloat16}, mode::Symbol)
     return reinterpret(BFloat16, mode === :NegZero ? 0x8000 : mode === :Nan ? 0x7fc0 : mode === :PosInf ? 0x7f80 : 0xff80)
 end
 
+# What an index is that `cld`, `mod1` or their like computed, and what stands for it.
+const DIVISIONS = r"div|rem|ifelse"
+const THIRD_AXIS = ". For `mod1(n, y)` and `cld(n, y)` of the points `n` of a grid `(4, y * z)`, take `nt.bid(2)` and \
+`nt.bid(3)` of the grid `(4, y, z)`"
+
 function read_access!(r::KernelReader, op::RegionIR.Op, kind::Symbol, nest::Vector{Int})
     ir = r.ir
     line = kernel_line(ir, op)
@@ -409,7 +414,7 @@ function read_access!(r::KernelReader, op::RegionIR.Op, kind::Symbol, nest::Vect
                 r.problems,
                 "the $kind at $line has an index along dimension $d that is not a sum of constant \
                 multiples of `nt.bid`s, loop counters and values known when the launch starts: it is $a. \
-                A core cannot ask for data, so the transfers of a launch are fixed before it starts",
+                A core cannot ask for data, so the transfers of a launch are fixed before it starts$(occursin(DIVISIONS, a) ? THIRD_AXIS : "")",
             )
             a = Affine(1)
         end
@@ -663,6 +668,7 @@ function tile_kernel_ir(@nospecialize(f), @nospecialize(argtypes); splice = noth
     RegionIR.batch!(ir) do
         convert_calls!(ir)
         count_in_steps!(ir)
+        name_second_axis!(ir)
         drop_fills!(ir)
         insert_in_place!(ir; computed = true)
         fuse_broadcasts!(ir)

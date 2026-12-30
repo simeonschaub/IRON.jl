@@ -427,6 +427,37 @@ module TileKernels
         return nothing
     end
 
+    # Heads `h` of keys, each for a group of heads `g`: the tiles of `w` are those of one of the two.
+    function grouped!(y, x, w, by_head)
+        g, h = nt.bid(2), nt.bid(3)
+        t = reshape(nt.load(x; index = (nt.bid(1), g, h), shape = (16, 1, 1)), (16, 1))
+        for j in 1:(size(w, 1) ÷ 16)
+            t = t .+ nt.load(w; index = (j, by_head ? h : g), shape = (16, 1))
+        end
+        nt.store(y; index = (nt.bid(1), g, h), tile = reshape(t .+ (100h + g), (16, 1, 1)))
+        return nothing
+    end
+
+    # The same heads one after the other in `y` and `x`, and no number of the grid in the core.
+    function grouped_in_a_row!(y, x, w, ::Val{G}) where {G}
+        head = (nt.bid(3) - 1) * G + nt.bid(2)
+        t = nt.load(x; index = (nt.bid(1), head), shape = (16, 1)) .+ nt.load(w; index = (1, nt.bid(3)), shape = (16, 1))
+        nt.store(y; index = (nt.bid(1), head), tile = t)
+        return nothing
+    end
+
+    function group_store!(y, x)
+        nt.store(y; index = (nt.bid(1), nt.bid(2)), tile = nt.load(x; index = (nt.bid(1), nt.bid(3)), shape = (16, 1)))
+        return nothing
+    end
+
+    function group_index!(y, x, G::Int)
+        head = nt.bid(2)
+        t = nt.load(x; index = (nt.bid(1), cld(head, G)), shape = (16, 1)) .+ nt.load(x; index = (nt.bid(1), mod1(head, G)), shape = (16, 1))
+        nt.store(y; index = (nt.bid(1), head), tile = t)
+        return nothing
+    end
+
     function squared_index!(y, x, tiles)
         M, tn = tiles
         j = nt.bid(1)
@@ -2202,6 +2233,59 @@ end
                 @test moved == wanted
             end
         end
+    end
+
+    @testset "a third axis of the grid" begin
+        I(n) = nt.TileArray{Int32, n}
+        elements(p) = vec([p.offset + sum((i .- 1) .* reverse(last.(p.dims))) for i in Iterators.product(map(n -> 1:n, reverse(first.(p.dims)))...)])
+        # What the transfers of all columns move, and their number, against the same loops in Julia.
+        function moved(kernel, sizes, grid, tiles; cols = 8, in_turn = false)
+            design, n = IRON.kernels_design([kernel]), length(sizes)
+            plan = IRON.plan_launch(kernel; sizes, grid, reach = IRON.grid_reach(grid))
+            stage = IRON.StageLaunch(1, plan, Dict(a => a for a in 1:n), Dict(a => 0 for a in 1:n))
+            lengths, counts = [map(prod, sizes); 0], Int[]
+            for share in IRON.launch_shares(grid; most = cols, in_turn), slot in (IRON.OWN_STREAM, IRON.SHARED_STREAM, IRON.OUT_STREAM)
+                parts = IRON.stream_parts(IRON.StreamContext(design, stage, slot, share, lengths, 0))
+                IRON.within_buffers(parts, lengths)
+                push!(counts, length(parts))
+                points = [share.base + 1 + share.step * t for t in 0:(share.rounds - 1)]
+                @test reduce(vcat, [elements(p) for (_, p) in parts]) == reduce(vcat, [vec(tiles(slot, mod1(p, grid[2]), cld(p, grid[2]))) for p in points])
+            end
+            return counts
+        end
+        rng = Xoshiro(3)
+        kernels = [IRON.tile_kernel(TileKernels.grouped!, Tuple{I(3), I(3), I(2), typeof(nt.Constant(by))}) for by in (false, true)]
+        for _ in 1:40
+            y, z, blocks, by_head = rand(rng, 1:9), rand(rng, 1:9), rand(rng, 1:3), rand(rng, Bool)
+            sizes = [(64, y, z), (64, y, z), (16 * blocks, by_head ? z : y)]
+            whole, some = LinearIndices(sizes[1]) .- 1, LinearIndices(sizes[3]) .- 1
+            tiles(slot, g, h) = slot == IRON.SHARED_STREAM ? some[:, by_head ? h : g] : whole[:, g, h]
+            moved(kernels[1 + by_head], sizes, (4, y, z), tiles; cols = rand(rng, 1:8), in_turn = rand(rng, Bool))
+        end
+        # Heads in a row are one part of the transfer of a column over all its rounds, and the keys one for each
+        # round, but for the last of a group and the first of the next, which are one.
+        for G in (2, 4)
+            kernel = IRON.tile_kernel(TileKernels.grouped_in_a_row!, Tuple{I(2), I(2), I(2), Val{G}})
+            whole, some = LinearIndices((64, 16G)) .- 1, LinearIndices((16, 16)) .- 1
+            tiles(slot, g, h) = slot == IRON.SHARED_STREAM ? some[:, h] : whole[:, (h - 1) * G + g]
+            counts = moved(kernel, [(64, 16G), (64, 16G), (16, 16)], (4, G, 16), tiles)
+            @test counts == repeat([1, 2G - 1, 1], 8)
+            # A core is sent the extent of the second axis only if it computes with the points.
+            sent(kernel) = count(IRON.core_plan(kernel, IRON.design_streams([kernel])).fields) do v
+                op = IRON.RegionIR.defining_op(kernel.ir, v)
+                op !== nothing && IRON.RegionIR.kind(kernel.ir, op) == IRON.k"nputile.num_blocks"
+            end
+            @test sent(kernel) == 0 && sent(kernels[1]) == 1
+        end
+        stored = IRON.tile_kernel(TileKernels.group_store!, Tuple{I(2), I(2)})
+        planned(grid) = IRON.plan_launch(stored; sizes = [(64, 8), (64, 8)], grid)
+        @test planned((4, 8, 1)) isa IRON.LaunchPlan
+        @test occursin("does not depend on `nt.bid(3)`", kernel_error(() -> planned((4, 4, 2))))
+        @test occursin("uses axis 3 of the grid", kernel_error(() -> planned((4, 8))))
+        @test occursin("one to three axes", kernel_error(() -> IRON.launch_shares((4, 2, 2, 2); most = 8)))
+        @test occursin("has 4 points", kernel_error(() -> IRON.launch_shares((3, 5, 2); most = 8)))
+        message = kernel_error(() -> IRON.tile_kernel(TileKernels.group_index!, Tuple{I(2), I(2), Int}))
+        @test count("of the grid `(4, y, z)`", message) == 2
     end
 
     @testset "tiles that a memory tile holds" begin
@@ -4354,6 +4438,16 @@ if npu_present()
             y, x = NPUArray{Int32}(undef, 16, 32), NPUArray(X)
             quiet(() -> @npu grid = (8,) TileKernels.typed!(y, x, Int32(2), Int8(-3), true))
             @test Array(y) == X[:, 9:40] .- 6
+        end
+
+        @testset "a third axis of the grid" begin
+            for (y, z, by_head) in [(3, 5, true), (3, 5, false), (9, 4, true), (1, 6, false), (4, 16, true)]
+                X, W = rand(rng, Int32.(-100:100), 64, y, z), rand(rng, Int32.(-100:100), 32, by_head ? z : y)
+                out, x, w = NPUArray{Int32}(undef, 64, y, z), NPUArray(X), NPUArray(W)
+                quiet(() -> @npu grid = (4, y, z) TileKernels.grouped!(out, x, w, nt.Constant(by_head)))
+                sums = W[1:16, :] .+ W[17:32, :]
+                @test Array(out) == [X[i, g, h] + sums[mod1(i, 16), by_head ? h : g] + 100h + g for i in 1:64, g in 1:y, h in 1:z]
+            end
         end
 
         @testset "loads in another order" begin
