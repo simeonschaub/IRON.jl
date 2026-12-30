@@ -119,16 +119,17 @@ struct LayoutWalk
     placed::Vector{Tuple{RegionIR.Op, RegionIR.Value, Symbol}}
 end
 
-# For every class of tiles, the regions that all code which has a tile of it is in.
+# For every class of tiles, the regions that all code which has a tile of it is in. `check_layouts`
+# takes them from here too, and does not check them.
 function tile_scopes(ir::RegionIR.IR, class)
     scopes = Dict{Any, Vector{RegionIR.Region}}()
     function walk!(region, path)
         for op in RegionIR.ops(ir, region)
-            for v in Any[last.(tile_operands(ir, op)); collect(Any, RegionIR.results(ir, op))]
+            for v in Iterators.flatten((last.(tile_operands(ir, op)), RegionIR.results(ir, op)))
                 is_tile_type(RegionIR.type(ir, v)) || continue
                 old = get(scopes, class(v), path)
-                same = something(findfirst(i -> i > length(path) || old[i] != path[i], eachindex(old)), length(old) + 1) - 1
-                scopes[class(v)] = old[1:same]
+                # A region is in one other, so paths that part do not meet again.
+                scopes[class(v)] = old[1:count(splat(==), zip(old, path))]
             end
             foreach(inner -> walk!(inner, [path; inner]), RegionIR.regions(ir, op))
         end
@@ -137,7 +138,7 @@ function tile_scopes(ir::RegionIR.IR, class)
     walk!(RegionIR.ROOT, RegionIR.Region[])
     return scopes
 end
-# Whether the tiles of class `c` are gone after an operation with these regions, which made them for itself.
+# Whether the tiles of class `c` are gone after a loop with these regions, which made them for itself.
 is_gone(scopes, c, regions) = any(in(regions), get(scopes, c, ()))
 
 """
@@ -259,7 +260,6 @@ end
 function layout_branches!(w::LayoutWalk, op, regions, s::LayoutState)
     outs = [walk_layouts!(w, region, copy(s)) for region in regions]
     for c in union((keys(out.layout) for out in outs)...)
-        is_gone(w.scopes, c, regions) && continue
         have = [layout_of(out, c) for out in outs]
         # Columns where the arms differ: what most uses need.
         want = IN_COLUMNS in have ? IN_COLUMNS : IN_BLOCKS in have ? IN_BLOCKS : IN_EITHER
@@ -319,7 +319,6 @@ function check_layouts(ir::RegionIR.IR, class, skipped, aliases, conversions)
             elseif RegionIR.kind(ir, op) == k"core.if"
                 outs = [walk!(region, copy(state)) for region in regions]
                 for c in union(keys.(outs)...)
-                    is_gone(scopes, c, regions) && continue
                     have = unique!(filter(!=(IN_EITHER), [get(out, c, IN_COLUMNS) for out in outs]))
                     length(have) <= 1 || fail(op, "its arms leave a tile in different layouts")
                     state[c] = isempty(have) ? IN_EITHER : only(have)
