@@ -18,6 +18,7 @@
     include("sequences.jl")
     include("fuse.jl")
     include("fuse_pass.jl")
+    include("outside.jl")
     include("latency.jl")
     include("linalg.jl")
     include("conv.jl")
