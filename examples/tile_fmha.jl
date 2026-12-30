@@ -4,9 +4,9 @@
 #
 # | cuTile.jl's kernel | this one | because |
 # |:--|:--|:--|
-# | the grid is (tiles of queries, heads * batches) | (4, heads of `K` * batches), and a loop over rounds of 4 tiles | the four cores of a column share the keys of a head |
+# | the grid is (tiles of queries, heads * batches) | (4, heads of `Q` for a head of `K`, heads of `K` * batches), and a loop over rounds of 4 tiles | the four cores of a column share the keys of a head |
 # | arrays `D x length x heads x batches` | `D x length x (heads * batches)`, reshaped by `fmha!` | an index is a sum of multiples of `nt.bid`s, without `cld` and `mod1` |
-# | `off_kv_h = cld(head_idx, QUERY_GROUP_SIZE)` | a loop over the heads of a group | the same |
+# | `off_kv_h = cld(head_idx, QUERY_GROUP_SIZE)` | `off_kv_h = nt.bid(3)`, and `head_idx` is computed from it | the same |
 # | a causal kernel stops at the last block of keys it sees | it goes over all blocks | the blocks are sent to four cores that stop at different ones |
 # | one mask, a tile of `Bool` | two sums with `ifelse` | a core cannot store a tile of `Bool` |
 # | scores are masked, then scaled | the queries are scaled | once for all keys, and a product of `Float32` with `-Inf` is a NaN on a core |
@@ -29,14 +29,14 @@ function fmha_kernel(
         TILE_D::Int, TILE_M::Int, TILE_N::Int, QUERY_GROUP_SIZE::Int, CAUSAL::Bool, EVEN_K::Bool,
     )
     T = eltype(Q)
-    off_kv_h = nt.bid(2)
+    off_kv_h = nt.bid(3)
+    head_idx = (off_kv_h - 1) * QUERY_GROUP_SIZE + nt.bid(2)
     qk_scale = qk_scale * INV_LOG_2                       # for `exp2`
     offs_n_tile = reshape(nt.arange(TILE_N; start = 0), TILE_N, 1)
     offs_m_tile = reshape(nt.arange(TILE_M; start = 0), 1, TILE_M)
     k_seqlen = size(K, 2)
 
-    for group in 1:QUERY_GROUP_SIZE, round in 1:rounds
-        head_idx = (off_kv_h - 1) * QUERY_GROUP_SIZE + group
+    for round in 1:rounds
         idx_x = CORES * (round - 1) + nt.bid(1)           # the tile of queries
         offs_m = (idx_x - 1) * TILE_M + input_pos .+ offs_m_tile
 
@@ -85,7 +85,7 @@ function fmha!(Out, Q, K, V; qk_scale = 1 / sqrt(Float32(size(Q, 1))), input_pos
     D_k, SeqLen_Q, Heads, Batch = size(Q)
     SeqLen_KV, KV_Heads = size(K, 2), size(K, 3)
     heads_in_a_row(A) = reshape(A, size(A, 1), size(A, 2), :)
-    @npu grid = (CORES, KV_Heads * Batch) fmha_kernel(
+    @npu grid = (CORES, Heads ÷ KV_Heads, KV_Heads * Batch) fmha_kernel(
         map(heads_in_a_row, (Q, K, V, Out))..., qk_scale, input_pos, cld(SeqLen_Q, CORES * tile_m),
         nt.Constant(D_k), nt.Constant(tile_m), nt.Constant(tile_n), nt.Constant(Heads ÷ KV_Heads),
         nt.Constant(causal), nt.Constant(SeqLen_KV % tile_n == 0),
