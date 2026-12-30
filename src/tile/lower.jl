@@ -1543,12 +1543,13 @@ function fill_tile!(kc::KernelContext, block::IR.Block, op::RegionIR.Op, tile::P
     return nothing
 end
 
-# The index along `axis`, the second or third, of the point with number `n` of both, where the second
-# has `points`. A core divides by a function, which is shorter for 32 bits without signs than for an `Int`.
-@inline function dealt_point(::Val{axis}, n::Int, points::Int) where {axis}
-    z = Core.Intrinsics.udiv_int((n - 1) % UInt32, points % UInt32) % Int
-    return axis == 3 ? z + 1 : n - z * points
+# The index along an axis of the point with number `n` of all axes past the first (see
+# `split_dealt_axes!`). A core divides by a function, which is shorter for 32 bits without signs than for an `Int`.
+@inline function dealt_point(n::Int, before::Int, points::Int)
+    along = before == 1 ? n - 1 : whole_times(n - 1, before)
+    return points == 0 ? along + 1 : along - whole_times(along, points) * points + 1
 end
+@inline whole_times(n::Int, d::Int) = Core.Intrinsics.udiv_int(n % UInt32, d % UInt32) % Int
 
 function emit_tile_op!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
     em = emitted_plan(kc)
@@ -1559,11 +1560,10 @@ function emit_tile_op!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
     release(slot) = emit_intrinsic!(kc, block, Nothing, release!, Any[em.handles[slot]])
     if k == k"nputile.bid"
         axis = constant_operand(ir, RegionIR.operand(ir, op, :axis))
-        axis in 1:3 || throw(KernelError("`nt.bid($axis)` at $(kernel_line(ir, op)): a grid has at most three axes"))
-        points = RegionIR.operands(ir, op, :points)
-        # Without `points`, a kernel has no third axis (see `split_dealt_axes!`): `axis` is the first or second.
-        kc.values[RegionIR.result(ir, op)] = isempty(points) ? em.bids[axis == 1 ? 1 : 2] :
-            emit_helper!(kc, block, dealt_point, Val(axis), Int => em.bids[2], Int => lookup!(kc, block, only(points)))
+        # Without `before` and `points`, a kernel has two axes at most (see `split_dealt_axes!`).
+        parts = Any[(c = constant_operand(ir, o); c === nothing ? Int => lookup!(kc, block, o) : c) for o in RegionIR.operands(ir, op, :points)]
+        kc.values[RegionIR.result(ir, op)] = isempty(parts) ? em.bids[axis == 1 ? 1 : 2] :
+            emit_helper!(kc, block, dealt_point, Int => em.bids[2], parts...)
     elseif k == k"nputile.load"
         how = plan.loads[op]
         v = RegionIR.result(ir, op)

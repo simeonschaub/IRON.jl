@@ -24,7 +24,7 @@ when it is loaded.
 
 | Kind | Operands | Attributes | Result |
 |---|---|---|---|
-| `nputile.bid` | `axis`, `points...` | | the grid point's index along `axis`, from 1; in a kernel with a third axis, the second and third have the extent of the second as `points` (see `split_dealt_axes!`) |
+| `nputile.bid` | `axis`, `points...` | | the grid point's index along `axis`, from 1; in a kernel with more than two axes, those past the first have what it is computed from as `points` (see `split_dealt_axes!`) |
 | `nputile.num_blocks` | `axis` | | the extent of the grid along `axis` |
 | `nputile.size` | `array`, `axis` | | the size of a host array along `axis` |
 | `nputile.overlap` | `array`, `axis`, `length` | | the elements that the last tile of `length` along `axis` of a host array shares with the one before, 0 where a launch pads it |
@@ -301,23 +301,35 @@ function convert_calls!(ir::RegionIR.IR)
     return ir
 end
 
-# A column has the points of the second and third axis of a grid one after another, the second counting
-# fastest. In a kernel with a third axis, give `nt.bid(2)` and `nt.bid(3)` the extent of the second, from
-# which a core computes them and the number of the point (see `dealt_point`). It is sent that extent only if
-# it does. The code of other kernels stays as it is.
+# A column has the points of the axes past the first one after another, the earlier axes counting fastest.
+# In a kernel with more than two axes, give each `nt.bid` of those what a core computes it from and the
+# number of the point (see `dealt_point`): the points `before` it, those of the axes between the first and
+# its own, and the `points` of its own, or 0 for the last. A core is sent them only if it does. The code of
+# other kernels stays as it is.
 function split_dealt_axes!(ir::RegionIR.IR)
-    bids, third = RegionIR.Op[], false
+    bids, axes = RegionIR.Op[], 0
     RegionIR.walk(ir) do op
         k = RegionIR.kind(ir, op)
         k == k"nputile.bid" || k == k"nputile.num_blocks" || return
-        axis = constant_operand(ir, RegionIR.operand(ir, op, :axis))
-        third |= axis === 3
-        k == k"nputile.bid" && axis in (2, 3) && push!(bids, op)
+        axis = something(constant_operand(ir, RegionIR.operand(ir, op, :axis)), 0)
+        axes = max(axes, axis)
+        k == k"nputile.bid" && axis >= 2 && push!(bids, op)
     end
-    third || return ir
+    axes > 2 || return ir
     start = first(RegionIR.ops(ir, RegionIR.ROOT))
-    points = RegionIR.insert!(ir, RegionIR.before(start), k"nputile.num_blocks", RegionIR.Literal(2); types = (Int,), loc = RegionIR.location(ir, start))
-    foreach(op -> RegionIR.replace!(ir, op, k"nputile.bid", RegionIR.operand(ir, op, :axis), RegionIR.result(ir, points)), bids)
+    at, loc = RegionIR.before(start), RegionIR.location(ir, start)
+    points = Any[RegionIR.result(ir, RegionIR.insert!(ir, at, k"nputile.num_blocks", RegionIR.Literal(axis); types = (Int,), loc)) for axis in 2:(axes - 1)]
+    before = Any[RegionIR.Literal(1)]
+    b = RegionIR.Builder(ir, at; loc)
+    for n in points
+        push!(before, length(before) == 1 ? n : call!(b, Core.Intrinsics.mul_int, Int, before[end], n))
+    end
+    push!(points, RegionIR.Literal(0))
+    for op in bids
+        axis = RegionIR.operand(ir, op, :axis)
+        n = constant_operand(ir, axis) - 1
+        RegionIR.replace!(ir, op, k"nputile.bid", axis, before[n], points[n])
+    end
     return ir
 end
 

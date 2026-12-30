@@ -141,13 +141,13 @@ every step of the compiler.
   the points of the second are dealt to the columns:
   `@npu grid = (4, cld(n, 16)) attend_heads!(...)` of
   `examples/tile_attention.jl` computes a head in each core.
-- **A third axis** is dealt to the columns together with the second, which
-  counts fastest: a grid `(4, y, z)` is `(4, y * z)` with two indices for its
+- **More axes** are dealt to the columns together with the second, the earlier
+  ones counting fastest: a grid `(4, y, z)` is `(4, y * z)` with two indices for its
   points. An index that counts both in a row is `(nt.bid(3) - 1) * Y + nt.bid(2)`,
   where the constant `Y` is the extent `y` of the second axis: with a smaller one,
   several points have the same tile. `examples/tile_fmha.jl` has the heads of queries that share their
-  keys along the second axis, and the heads of keys along the third. More
-  independent dimensions become one by a `reshape` of the arrays.
+  keys along the second axis, the heads of keys along the third, and the batches
+  along the fourth.
 - **Tiles must fit.** A core holds two buffers for each of its streams, each
   as large as the largest tile on the stream, and the tiles the kernel keeps.
   The report shows the total, and a launch that needs more than 64 KiB is an
@@ -673,7 +673,7 @@ the NPU unchanged, though, because the cores have no access to the arrays.
 | | cuTile.jl | IRON |
 |:--|:--|:--|
 | the launch | `@cuda backend=cuTile blocks=grid f(...)` | `@npu grid = grid f(...)`; also programs of several stages |
-| the grid | up to three axes | up to three axes: the cores of a column, and two that are dealt to 8 columns |
+| the grid | up to three axes | any number of axes: the cores of a column, and those that are dealt to 8 columns |
 | what blocks share | nothing: every block reads the arrays | what a load does not take from `nt.bid(1)` is sent once to a column of cores |
 | indices | any value | sums of constant multiples of `nt.bid`s, loop counters and values known at launch; no `gather`, `scatter` or atomic operations |
 | stores of two blocks into one element | undefined | an error when the launch starts, which names the element and both grid points; allowed with `overlap = true` or `edge = :overlap`, where both have to store the same value |

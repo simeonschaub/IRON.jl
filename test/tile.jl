@@ -446,6 +446,15 @@ module TileKernels
         return nothing
     end
 
+    # Tiles by the indices of three dealt axes, the sums of those with the numbers `a` and `b`.
+    function by_axes!(y, x, w, a, b)
+        points = (nt.bid(2), nt.bid(3), nt.bid(4))
+        t = nt.load(x; index = (nt.bid(1), 1 + sum(a .* (points .- 1))), shape = (16, 1))
+        t = t .+ nt.load(w; index = (1, 1 + sum(b .* (points .- 1))), shape = (16, 1))
+        nt.store(y; index = (nt.bid(1), points...), tile = reshape(t .+ sum((10000, 100, 1) .* points), (16, 1, 1, 1)))
+        return nothing
+    end
+
     # Tiles by the indices of both dealt axes, those of `w` down its columns, `R` rows apart: long columns deal the points in turn.
     function dealt!(y, x, w, numbers)
         (a2, a3, a0), (b2, b3), J, R = numbers
@@ -2339,11 +2348,12 @@ end
         end
     end
 
-    @testset "a third axis of the grid" begin
+    @testset "several axes past the first" begin
         I(n) = nt.TileArray{Int32, n}
         elements(p) = vec([p.offset + sum((i .- 1) .* reverse(last.(p.dims))) for i in Iterators.product(map(n -> 1:n, reverse(first.(p.dims)))...)])
         # What the transfers of all columns move, and their number, against the same loops in Julia.
         function moved(kernel, sizes, grid, tiles; cols = 8, in_turn = false)
+            dealt = CartesianIndices(Base.tail(grid))
             design, n = IRON.kernels_design([kernel]), length(sizes)
             plan = IRON.plan_launch(kernel; sizes, grid, reach = IRON.grid_reach(grid))
             stage = IRON.StageLaunch(1, plan, Dict(a => a for a in 1:n), Dict(a => 0 for a in 1:n))
@@ -2353,7 +2363,7 @@ end
                 IRON.within_buffers(parts, lengths)
                 push!(counts, length(parts))
                 points = [share.base + 1 + share.step * t for t in 0:(share.rounds - 1)]
-                @test reduce(vcat, [elements(p) for (_, p) in parts]) == reduce(vcat, [vec(tiles(slot, mod1(p, grid[2]), cld(p, grid[2]))) for p in points])
+                @test reduce(vcat, [elements(p) for (_, p) in parts]) == reduce(vcat, [vec(tiles(slot, Tuple(dealt[p])...)) for p in points])
             end
             return counts
         end
@@ -2365,6 +2375,16 @@ end
             whole, some = LinearIndices(sizes[1]) .- 1, LinearIndices(sizes[3]) .- 1
             tiles(slot, g, h) = slot == IRON.SHARED_STREAM ? some[:, by_head ? h : g] : whole[:, g, h]
             moved(kernels[1 + by_head], sizes, (4, y, z), tiles; cols = rand(rng, 1:8), in_turn = rand(rng, Bool))
+        end
+        # Three dealt axes, also with some whose points an index counts in a row.
+        for _ in 1:60
+            y, z, v = dims = ntuple(_ -> rand(rng, 1:5), 3)
+            a, b = rand(rng, ((1, y, y * z), (1, y, 0), (0, 1, z), (0, 0, 1), (1, 0, y), (0, 1, 0), (2, 3, 1)), 2)
+            kernel = IRON.tile_kernel(TileKernels.by_axes!, Tuple{I(4), I(2), I(2), typeof(nt.Constant(a)), typeof(nt.Constant(b))})
+            sizes = [(64, dims...), (64, 1 + sum(a .* (dims .- 1))), (16, 1 + sum(b .* (dims .- 1)))]
+            out, whole, some = (LinearIndices(s) .- 1 for s in sizes)
+            tiles(slot, p...) = slot == IRON.OUT_STREAM ? out[:, p...] : slot == IRON.OWN_STREAM ? whole[:, 1 + sum(a .* (p .- 1))] : some[:, 1 + sum(b .* (p .- 1))]
+            moved(kernel, sizes, (4, dims...), tiles; cols = rand(rng, 1:8), in_turn = rand(rng, Bool))
         end
         # Heads in a row are one part of the transfer of a column over all its rounds, and the keys one for each
         # round, but for the last of a group and the first of the next, which are one.
@@ -2386,7 +2406,6 @@ end
         @test planned((4, 8, 1)) isa IRON.LaunchPlan
         @test occursin("does not depend on `nt.bid(3)`", kernel_error(() -> planned((4, 4, 2))))
         @test occursin("uses axis 3 of the grid", kernel_error(() -> planned((4, 8))))
-        @test occursin("one to three axes", kernel_error(() -> IRON.launch_shares((4, 2, 2, 2); most = 8)))
         @test occursin("has 4 points", kernel_error(() -> IRON.launch_shares((3, 5, 2); most = 8)))
         message = kernel_error(() -> IRON.tile_kernel(TileKernels.group_index!, Tuple{I(2), I(2), Int}))
         @test count("of the grid `(4, y, z)`", message) == 2
@@ -4676,13 +4695,22 @@ if npu_present()
             @test Array(y) == X[:, 9:40] .- 6
         end
 
-        @testset "a third axis of the grid" begin
+        @testset "several axes past the first" begin
             for (y, z, by_head) in [(3, 5, true), (3, 5, false), (9, 4, true), (1, 6, false), (4, 16, true)]
                 X, W = rand(rng, Int32.(-100:100), 64, y, z), rand(rng, Int32.(-100:100), 32, by_head ? z : y)
                 out, x, w = NPUArray{Int32}(undef, 64, y, z), NPUArray(X), NPUArray(W)
                 quiet(() -> @npu grid = (4, y, z) TileKernels.grouped!(out, x, w, nt.Constant(by_head)))
                 sums = W[1:16, :] .+ W[17:32, :]
                 @test Array(out) == [X[i, g, h] + sums[mod1(i, 16), by_head ? h : g] + 100h + g for i in 1:64, g in 1:y, h in 1:z]
+            end
+            for (dims, a, b) in [((2, 3, 4), (1, 2, 6), (0, 1, 0)), ((3, 1, 5), (0, 0, 1), (2, 3, 1)), ((4, 2, 1), (0, 1, 2), (0, 0, 1))]
+                X, W = rand(rng, Int32.(-100:100), 64, 1 + sum(a .* (dims .- 1))), rand(rng, Int32.(-100:100), 16, 1 + sum(b .* (dims .- 1)))
+                out, x, w = NPUArray{Int32}(undef, 64, dims...), NPUArray(X), NPUArray(W)
+                quiet(() -> @npu grid = (4, dims...) TileKernels.by_axes!(out, x, w, nt.Constant(a), nt.Constant(b)))
+                @test Array(out) == [
+                    X[i, 1 + sum(a .* (p .- 1))] + W[mod1(i, 16), 1 + sum(b .* (p .- 1))] + sum((10000, 100, 1) .* p)
+                        for i in 1:64, p in map(Tuple, CartesianIndices(dims))
+                ]
             end
             # Long columns: the columns of the array take the points in turn.
             X, W = rand(rng, Int32.(-100:100), 64, 15), rand(rng, Int32.(-100:100), 1024 * 15, 64)

@@ -415,7 +415,7 @@ function row_kernel(kernel::TileKernel)
     kernel.axes >= 2 || return false
     return all(kernel.accesses) do a
         access_slot(a) == OWN_STREAM || return true
-        return !depends_on(a, GridAxis(2)) && !depends_on(a, GridAxis(3))
+        return !any(axis -> depends_on(a, GridAxis(axis)), 2:kernel.axes)
     end
 end
 
@@ -593,7 +593,7 @@ How the points of `grid` are dealt out to the columns of a tile design, `most` a
 [`tile_shares`](@ref) gives it. The four cores of a column have points that
 differ along the first axis. With one axis, those are four neighboring points
 of a round. With more, the first axis has four points, one for each core, and a
-round is a point of the others, which are counted with the second axis fastest:
+round is a point of the others, which are counted with the earlier axes fastest:
 core `r` of a column computes point `(r, base + 1 + step t)` in round `t`. The rounds of a column are neighbors,
 or, `in_turn`, the columns take the points one after the other, so that those
 that they compute at the same time are neighbors. For a launch, see
@@ -643,18 +643,16 @@ function deals_in_turn(plan::LaunchPlan, cols::Int)
         any(>=(2), m.axes) || continue
         bytes = tile_bytes(a) * prod(m.trips; init = 1) * (1 in m.axes ? CORE_ROWS : 1)
         all += bytes
-        down = any(axis -> coefficient(a.index[1], GridAxis(axis)) != 0, 2:3)
+        down = any(axis -> coefficient(a.index[1], GridAxis(axis)) != 0, 2:length(plan.reach))
         down && m.padded[1] * sizeof(a.eltype) >= LONG_COLUMN_BYTES && (long += bytes)
     end
     return LONG_COLUMN_SHARE * long >= all > 0
 end
 
 function check_grid(grid::Dims)
-    length(grid) <= 3 ||
-        throw(KernelError("a grid has one to three axes; $grid has $(length(grid))"))
     (length(grid) == 1 || grid[1] == CORE_ROWS) || throw(
         KernelError(
-            "the first axis of a grid of two or three axes has $CORE_ROWS points, one for each core of a column; \
+            "the first axis of a grid of several axes has $CORE_ROWS points, one for each core of a column; \
             the grid $grid has $(grid[1])"
         )
     )
@@ -665,34 +663,52 @@ end
 # of the grid axes.
 function share_point(grid::Dims, share, r::Int, t::Int)
     length(grid) == 1 && return Dict{IndexVariable, Int}(GridAxis(1) => share.base + r + CORE_ROWS * share.step * t)
-    length(grid) == 2 && return Dict{IndexVariable, Int}(GridAxis(1) => r, GridAxis(2) => share.base + 1 + share.step * t)
-    z, y = divrem(share.base + share.step * t, grid[2])
-    return Dict{IndexVariable, Int}(GridAxis(1) => r, GridAxis(2) => y + 1, GridAxis(3) => z + 1)
+    values = Dict{IndexVariable, Int}(GridAxis(1) => r)
+    n = share.base + share.step * t
+    for axis in 2:(length(grid) - 1)
+        n, index = divrem(n, grid[axis])
+        values[GridAxis(axis)] = index + 1
+    end
+    values[GridAxis(length(grid))] = n + 1
+    return values
 end
 
 # The points of `grid` that are dealt out to the columns: those after the first axis.
 column_points(grid::Dims) = prod(Base.tail(grid))
 
-# Whether the rounds of a column with `share` are whole points of the third axis apart: all are at one point
-# of the second.
-steps_third_axis(grid::Dims, share) = length(grid) == 3 && share.step % grid[2] == 0
+# The axis of `grid` that a column with `share` goes along from one round to the next, and by how many
+# points: the last one that it takes whole points of, so that it stays where it is along those before.
+function round_axis(grid::Dims, share)
+    axis, step = 2, share.step
+    while axis < length(grid) && step % grid[axis] == 0
+        step ÷= grid[axis]
+        axis += 1
+    end
+    return axis, step
+end
 
 # How much something grows by from one round of a column with `share` to the next, while it grows evenly
 # (see `even_rounds`), if it grows by `along(axis)` from one point along an axis of the grid to the next.
 function round_step(along, grid::Dims, share)
     length(grid) == 1 && return CORE_ROWS * share.step * along(GridAxis(1))
-    steps_third_axis(grid, share) && return share.step ÷ grid[2] * along(GridAxis(3))
-    return share.step * along(GridAxis(2))
+    axis, step = round_axis(grid, share)
+    return step * along(GridAxis(axis))
 end
 
-# For how many rounds of a column with `share`, from its first, the index of `a` grows by `round_step`: all
-# of them if the column stays at one point of the second axis, or if the index counts the points of both axes
-# in a row (its multiple of `nt.bid(3)` is `grid[2]` times that of `nt.bid(2)`). Otherwise, it is the rounds
-# before the next point of the third axis.
+# For how many rounds of a column with `share`, from its first, the index of `a` grows by `round_step`: the
+# rounds before the next point of the axis after the one that they go along. Where the index counts the
+# points of both in a row, as `(nt.bid(3) - 1) * grid[2] + nt.bid(2)` does, they are one axis for it.
 function even_rounds(grid::Dims, share, a::TileAccess)
-    even = length(grid) < 3 || steps_third_axis(grid, share) ||
-        all(i -> coefficient(i, GridAxis(3)) == grid[2] * coefficient(i, GridAxis(2)), a.index)
-    return even ? share.rounds : (grid[2] - 1 - share.base % grid[2]) ÷ share.step + 1
+    length(grid) == 1 && return share.rounds
+    axis, step = round_axis(grid, share)
+    points, next = grid[axis], axis + 1
+    while next <= length(grid) && all(i -> coefficient(i, GridAxis(next)) == points * coefficient(i, GridAxis(axis)), a.index)
+        points *= grid[next]
+        next += 1
+    end
+    next > length(grid) && return share.rounds
+    here = share.base ÷ prod(grid[2:(axis - 1)]) % points
+    return (points - 1 - here) ÷ step + 1
 end
 
 """
@@ -849,7 +865,7 @@ end
 # Whether the tiles of `m` step evenly along the loops `free`, `extents` times
 # each, with the other variables of its index at `values`: a tile that is
 # moved back to end with its array (`edge = :overlap`) does not, nor do rounds
-# at more than one place along the third axis (see `even_rounds`).
+# that take the index from one run of tiles to another (see `even_rounds`).
 function steps_evenly(ctx::StreamContext, m::TileMapping, values::Dict{IndexVariable, Int}, free::Vector{Int}, extents::Vector{Int})
     a, values = m.access, merge(m.values, values)
     all(((l, n),) -> l != ROUND || n <= even_rounds(ctx.stage.plan.reach, ctx.share, a), zip(free, extents)) || return false
@@ -1453,8 +1469,8 @@ function header_words(design::TileDesign, stages::Vector{StageLaunch})
             end
             continue
         end
-        # A core counts the points of the second and third axis as those of one (see `dealt_point`).
-        dealt = length(grid) == 3 ? (first(grid), column_points(grid)) : grid
+        # A core counts the points of all axes past the first as those of one (see `dealt_point`).
+        dealt = length(grid) > 2 ? (first(grid), column_points(grid)) : grid
         for share in launch_shares(stage.plan; most = design.cols), r in 1:CORE_ROWS
             here, next = share_point(dealt, share, r, 0), share_point(dealt, share, r, 1)
             point(axis) = get(here, GridAxis(axis), 1)
