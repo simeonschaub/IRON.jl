@@ -433,7 +433,7 @@ const EXP2_RANGE = (-127.0f0, 128.0f0)
     exp2(x::Vec{N,Float32}) -> Vec{N,Float32}
 
 Two to the power of each lane, as [`exp`](@ref Base.exp(::Vec{N, Float32}) where {N})
-computes it and as accurate: within a relative 1.2e-5 for `x` from -126 to 128.
+computes it and as accurate: within a relative 1.2e-5 for `x` from -126 to below 128.
 It is infinite from $(Int(EXP2_RANGE[2])) on and zero up to $(Int(EXP2_RANGE[1])), and between that and -126,
 where Julia's result is subnormal, a number below `floatmin(Float32)`.
 """
