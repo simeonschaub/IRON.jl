@@ -4,7 +4,7 @@ import IRON
 import NNlib
 
 using BFloat16s: BFloat16
-using IRON: MatMul, Unevaluated, NPUArray, Vec, Conv, Pooled
+using IRON: MatMul, Unevaluated, NPUArray, Vec, Conv, Pooled, vreinterpret
 
 # The softmax of a matrix product, or of an expression over one, that is not
 # computed yet: of its columns in the cores that compute the product (see
@@ -115,6 +115,8 @@ IRON.fuses(::typeof(NNlib.maxpool)) = true
 # the lanes of a vector it is the larger of each and zero, which the vector unit
 # takes for all its element types.
 NNlib.relu(x::Vec) = max(x, zero(x))
+# `max` of `Float32` lanes computes this part of both operands, and more.
+NNlib.relu(x::Vec{N, Float32}) where {N} = vreinterpret(Vec{N, Float32}, first(IRON.float_parts(x)))
 
 # NNlib's `sigmoid` takes the exponential of a magnitude it selects with a
 # comparison, and its `tanh_fast` is a rational function with a division of
@@ -128,11 +130,11 @@ NNlib.tanh_fast(x::Vec) = IRON.fast_tanh(x)
 # Of `BFloat16` lanes these round once, not after each of their operations.
 NNlib.swish(x::IRON.ShortLanes) = IRON.swish(x)
 NNlib.gelu_tanh(x::IRON.ShortLanes) = IRON.gelu_tanh(x)
-NNlib.relu6(x::Vec) = min(max(x, zero(x)), typeof(x)(6))
+NNlib.relu6(x::Vec) = min(NNlib.relu(x), typeof(x)(6))
 
 # NNlib's `softplus` branches on the sign of a number. Of lanes it is the same
 # sum without the branch, and `logσ` and `logcosh`, which call it, follow.
-NNlib.softplus(x::Vec) = max(x, zero(x)) + log1p(exp(-abs(x)))
+NNlib.softplus(x::Vec) = NNlib.relu(x) + log1p(exp(-abs(x)))
 
 # `tanh(softplus(x))` is `n / (n + 2)` with `n = w * (w + 2)` and `w = exp(x)`:
 # one exponential and one reciprocal, where the two functions take three. From

@@ -437,12 +437,16 @@ if npu_present()
             got = on_lanes(fs, 16, a, b)
             @test agrees(got, fs, a, b)
             fs = (
-                (x, y) -> max(x, y), (x, y) -> min(x, y),
+                (x, y) -> max(x, y), (x, y) -> min(x, y), (x, y) -> NNlib.relu(x),
                 (x, y) -> sign(x), (x, y) -> clamp(x, -1, 1.5f0), (x, y) -> ifelse(x < y, x, y),
                 (x, y) -> ifelse(x <= y, y, x), (x, y) -> ifelse(x == y, x, -y), (x, y) -> ifelse(x != y, 2.0f0, y),
             )
             got = on_lanes(fs, 16, c, d)
             @test agrees(got, fs, c, d)
+            # A NaN stays one if it has no sign bit, as that of `Inf - Inf` on a core.
+            x = repeat(Float32[NaN, -NaN, Inf, -Inf], 4)
+            got = on_lanes(((x, y) -> NNlib.relu(x), (x, y) -> NNlib.relu(x - x)), 16, x, x)
+            @test isequal(got[1], repeat(Float32[NaN, 0, Inf, 0], 4)) && all(isnan, got[2])
         end
 
         @testset "rounding of Float32 lanes" begin
