@@ -63,14 +63,15 @@ function part_columns(tm::Int, K::Int)
 end
 
 """
-    dense_forms(planning, M, K, N, f, limit, common = nothing; alone = true) -> Vector{DenseForm}
+    dense_forms(planning, M, K, N, f, limit, common = nothing; alone = true, out = 4) -> Vector{DenseForm}
 
 The forms the product of `M x K` and `K x N` with the function `f` can take as
 a tile kernel, the one to prefer first: the first whose kernel compiles and
 fits a core is taken (see [`fused_stages`](@ref)). A tile of `x` has at most
 `limit` bytes. Tiles in groups of columns are only for a stage that is `alone`
 in its launch: next to larger tiles of other stages each would be sent with
-padding, of which a launch then has several times as many parts.
+padding, of which a launch then has several times as many parts. An element of
+the result takes `out` bytes.
 
 With `common`, a tuple `(Kp, tn, tm, low, bands)`, the forms are those whose
 tiles of `x` are `Kp x tn` and whose tiles of weights are `tm x Kp`, or of
@@ -84,7 +85,7 @@ a result of them of another element type may need to be as many bytes as the
 other results. A function of columns of more rows keeps the height its
 columns need.
 """
-function dense_forms(planning, M::Int, K::Int, N::Int, f, limit::Int, common = nothing; alone::Bool = true)
+function dense_forms(planning, M::Int, K::Int, N::Int, f, limit::Int, common = nothing; alone::Bool = true, out::Int = 4)
     override = planning.options.form
     override === nothing || return DenseForm[override]
     shared = planning.shared
@@ -109,7 +110,7 @@ function dense_forms(planning, M::Int, K::Int, N::Int, f, limit::Int, common = n
             bands && kind === :columns && continue
             tm * min(K, Kp) <= WEIGHT_TILE_ELEMENTS && push!(forms, DenseForm(tm, tn, min(K, Kp), kind, step))
         end
-        return sort!(forms; by = form -> dense_time(planning, form, M, K, N), alg = MergeSort)
+        return sort_forms!(forms, form -> dense_time(planning, form, M, K, N; out))
     end
     # Weights of a number of columns that has no such divisor for a height
     # are padded in tiles of that height.
@@ -131,7 +132,7 @@ function dense_forms(planning, M::Int, K::Int, N::Int, f, limit::Int, common = n
     end
     has_reductions(f) || append!(forms, band_forms(planning, M, K, N, limit), alone ? group_forms(planning, M, K, N, limit) : DenseForm[])
     # The one that is done first, and of those the first listed.
-    return sort!(forms; by = form -> dense_time(planning, form, M, K, N), alg = MergeSort)
+    return sort_forms!(forms, form -> dense_time(planning, form, M, K, N; out))
 end
 
 # The forms of the kernels of `shared` that the product of `M x K` and `K x N`

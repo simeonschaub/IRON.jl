@@ -316,7 +316,7 @@ function stage_forms(planning, info::StageInfo, limit::Int, common)
     TA, TB = info.operands
     M, K, N = info.size
     f = product_function(info)
-    TA === TB === BFloat16 && return dense_forms(planning, M, K + isodd(K), N, f, limit, common; alone = false)
+    TA === TB === BFloat16 && return dense_forms(planning, M, K + isodd(K), N, f, limit, common; alone = false, out = sizeof(info.out))
     return typed_forms(planning, TA, TB, M, K, N, f, limit, common; out = sizeof(info.out), info.turned)
 end
 

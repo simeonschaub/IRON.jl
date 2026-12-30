@@ -246,7 +246,7 @@ The forms of tile kernels for `product`, in the order in which they are tried
 """
 function product_forms(planning, product::ProductStage, limit::Int, common = nothing; alone::Bool = true)
     (TA, TB), (M, K, N), f = product.operands, product.size, product.f
-    forms = TA === TB === BFloat16 ? dense_forms(planning, M, K, N, f, limit, common; alone) :
+    forms = TA === TB === BFloat16 ? dense_forms(planning, M, K, N, f, limit, common; alone, out = sizeof(product.out)) :
         typed_forms(planning, TA, TB, M, K, N, f, limit, common; out = sizeof(product.out), product.beside, product.turned)
     # The results of a shared design's kernels are whole objects of their
     # stream (see `out_object_bytes`): a tile of results of `Float32` has no
@@ -282,8 +282,6 @@ end
 function choice_time(planning, product::ProductStage, form, pass)
     (TA, TB), (M, K, N) = product.operands, product.size
     pass === nothing || return padded_time(planning, product, pass, form)
-    # As `dense_forms` orders them, whatever the results are.
-    TA === TB === BFloat16 && return dense_time(planning, form, M, K, N)
     return dense_time(planning, form, M, K, N, TA, TB; out = sizeof(product.out), sums = product.f === nothing, product.beside, product.turned)
 end
 
