@@ -1667,7 +1667,7 @@ end
                 lengths = fill(IRON.header_layout(tiles, 1).length, IRON.TILE_BUFFERS)
                 foreach(((b, size),) -> lengths[b] = prod(size), enumerate(sizes))
                 shims = Dict(string(name, c) => c - 1 for name in ("own_in", "shared_in", "out_out") for c in 1:8)
-                sequence = IRON.launch_program(tiles, [launch], lengths, Type[fill(T, IRON.TILE_BUFFERS)...]; shims).runtime.sequence
+                sequence = IRON.launch_program(tiles, [launch], lengths, Type[fill(T, IRON.TILE_BUFFERS)...]; stack = IRON.bank_stack(tiles), shims).runtime.sequence
                 @test waits_in_order(sequence)
                 return stage, filter(op -> op isa IRON.Transfer && endswith(op.endpoint.fifo.name, "1"), sequence)
             end

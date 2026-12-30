@@ -26,7 +26,7 @@ const TILE_CORE_DATA = 256
 # The stack that the cores of `design` are built with first: one of the four banks of a core's memory. Two
 # loads, or a load and a store, take one cycle only from different banks, and `aiecc` deals the buffers of a core
 # to the banks that its stack leaves: with a larger stack, more of them share a bank.
-bank_stack(design) = min(design.stack, CORE_MEMORY ÷ 4)
+bank_stack(design) = min(design.most_stack, CORE_MEMORY ÷ 4)
 
 """
     TileDesign
@@ -48,7 +48,7 @@ struct TileDesign
     rows::Bool                  # whether a core's own stream is that of its row (see `row_kernel`)
     words::Int
     pool::Vector{Type}
-    stack::Int
+    most_stack::Int             # what the buffers of a core leave for its stack (see `bank_stack`)
     results::Int
     held::Int
     kept::Int
@@ -178,10 +178,10 @@ function fitted_design(
         $(room.header) for a header, $TILE_STACK of stack and $TILE_CORE_DATA for constants",
         room,
     )
-    stack = TILE_STACK + (CORE_MEMORY - needed_bytes(room)) ÷ 64 * 64
+    most_stack = TILE_STACK + (CORE_MEMORY - needed_bytes(room)) ÷ 64 * 64
     held == 1 || rows || error("IRON: only a design over rows has several tiles in an object of the host's")
     kept && !rows && error("IRON: only a design over rows keeps what the cores of a column share in memory tiles")
-    return TileDesign(plans, streams, shared, rows, words, pool, stack, room.results, held, kept ? kept_bytes(streams, held) : 0, cols, borders)
+    return TileDesign(plans, streams, shared, rows, words, pool, most_stack, room.results, held, kept ? kept_bytes(streams, held) : 0, cols, borders)
 end
 
 # The memory of a memory tile, in bytes.
@@ -501,7 +501,7 @@ own_shape(design::TileDesign) =
     Tuple{Int, Int}(first(a for p in design.plans for a in p.kernel.accesses if access_slot(a) == OWN_STREAM).shape)
 
 # The workers and links of a tile design, whose cores have `stack` bytes of stack, in a new runtime.
-function tile_runtime(design::TileDesign, stack::Int = bank_stack(design))
+function tile_runtime(design::TileDesign, stack::Int)
     f = tile_fifos(design)
     rt = Runtime()
     keys = Tuple(p.key for p in design.plans)
@@ -1832,17 +1832,21 @@ function within_buffers(parts::AbstractVector{<:Pair}, lengths::Vector{Int})
 end
 
 """
-    launch_program(design, stages, lengths, eltypes; shims = nothing) -> Program
+    launch_program(design, stages, lengths, eltypes; stack, shims = nothing) -> Program
 
 The program whose runtime sequence runs `stages` (a vector of
 [`StageLaunch`](@ref)) on the tile design `design`, one after another: every
 stage is complete in its host buffers before the next starts, so a stage can
 load what an earlier one stores. `lengths` are the elements of the host buffers
-of the launch and `eltypes` their element types, the header buffer last. `shims` gives the columns of the shim
+of the launch and `eltypes` their element types, the header buffer last. `stack` is
+the bytes of stack that the cores of the design were built with, and `shims` gives the columns of the shim
 tiles of the design's FIFOs (see [`shim_columns`](@ref)).
 """
-function launch_program(design::TileDesign, stages::Vector{StageLaunch}, lengths::Vector{Int}, eltypes::Vector{Type}; shims = nothing)
-    rt, f = tile_runtime(design)
+function launch_program(
+        design::TileDesign, stages::Vector{StageLaunch}, lengths::Vector{Int}, eltypes::Vector{Type};
+        stack::Int, shims = nothing,
+    )
+    rt, f = tile_runtime(design, stack)
     descriptors = Descriptors(shims)
     # Every transfer stays within its host buffers. Where parts step, `transfer_bd` checks the last run too.
     issue_within!(ep, parts; options...) = issue!(descriptors, rt, ep, within_buffers(parts, lengths); options...)

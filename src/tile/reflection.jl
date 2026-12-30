@@ -29,13 +29,13 @@ const PROGRAM_BYTES = session_cache(Any, Int)
 
 The bytes of program memory that the code of a core of `design` takes, of the
 $PROGRAM_MEMORY a core has: the largest of its cores. The design is built for
-it, once in a session.
+it as for a launch, once in a session.
 """
 function program_memory(design::TileDesign)
     key = Tuple(p.key for p in design.plans)
     return get!(PROGRAM_BYTES, key) do
         in_workdir() do workdir
-            compile(canonical_program(design); workdir, cache = false)
+            fitting_build((unroll, flags) -> compiled_design(design; unroll, flags, workdir, cache = false), true, TileOptions().unroll)
             sizes = Int[]
             for (root, _, files) in walkdir(workdir), file in files
                 occursin(r"^elfs_main_core_\d+_\d+\.elf$", file) && push!(sizes, elf_code_bytes(joinpath(root, file)))
@@ -166,7 +166,8 @@ function NPUTile.report(io::IO, call::TileCall; program::Bool = false)
     println(
         io, "  a core: ", used_bytes(room), " of ", CORE_MEMORY, " bytes of memory (", room.fifos, " for its streams, ",
         room.buffers, " for ", length(design.pool), " tiles it keeps, ", room.header, " for the header) and ",
-        design.stack, " of stack",
+        bank_stack(design), " of stack",
+        design.most_stack > bank_stack(design) ? ", or $(design.most_stack) if its code needs more" : "",
     )
     design.results == 1 && println(io, "  a core has room for one object of results: it waits for each to be sent")
     isempty(core.fields) || println(io, "  a core is sent ", length(core.fields), " values with the header of a stage")
@@ -295,11 +296,11 @@ function mlir_call(f, args::Tuple; io::IO = stdout, grid = nothing, design = not
     if design === nothing
         stages, arrays = launched_stages(f, args; grid)
         kernels = unique(kernel_identity, TileKernel[s.kernel for s in stages])
-        design = kernels_design(kernels; stages_memory(kernels, stages, arrays, TileOptions())...)
+        program = canonical_program(kernels_design(kernels; stages_memory(kernels, stages, arrays, TileOptions())...))
     else
-        design = design.design
+        program = design.compiled.program
     end
-    println(io, generate_mlir(canonical_program(design)))
+    println(io, generate_mlir(program))
     return nothing
 end
 

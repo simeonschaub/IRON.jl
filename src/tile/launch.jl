@@ -318,16 +318,19 @@ end
 # design of five kernels.
 const SMALL_CODE_FLAGS = ["--Xopt=-force-attribute=minsize", "--Xopt=-force-attribute=optsize"]
 
-# The build of `design`, whose cores get one bank of memory as their stack, or all that their buffers leave
-# if the code needs more.
-function compiled_design(design::TileDesign; unroll::Bool = false, flags = String[])
-    build(stack) = compile(canonical_program(design; stack); checkpoint = true, unroll, flags)
+# The build of `design` with the options of `compile`. Its program says which stack its cores have (see `fitting_stack`).
+compiled_design(design::TileDesign; options...) =
+    fitting_stack(stack -> compile(canonical_program(design; stack); checkpoint = true, options...), design)
+
+# What `build(stack)` returns for a stack of one bank of memory or, if the code needs more, for all that the
+# buffers of `design` leave.
+function fitting_stack(build, design::TileDesign)
     try
         return build(bank_stack(design))
     catch e
-        (e isa StackShortfall && design.stack > bank_stack(design)) || rethrow()
+        (e isa StackShortfall && design.most_stack > bank_stack(design)) || rethrow()
     end
-    return build(design.stack)
+    return build(design.most_stack)
 end
 
 # What a launch is made of that does not change from one run to the next.
@@ -858,7 +861,9 @@ function launch_parts(design::CompiledTileDesign, kinds, stages::Vector{TileStag
     for (b, a) in enumerate(arrays)
         lengths[b], eltypes[b] = prod(padded[b]), eltype(a)
     end
-    program = launch_program(d, launched, lengths, eltypes; design.shims)
+    # What the cores were built with, which is more than a bank where the code needs it.
+    stack = first(design.compiled.program.runtime.workers).stack_size
+    program = launch_program(d, launched, lengths, eltypes; stack, design.shims)
     return (; program, stages = launched, layout, needed, padded, direct, padding, stores, loads, stores_padding, loads_padding)
 end
 

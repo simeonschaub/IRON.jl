@@ -1017,6 +1017,16 @@ module TileKernels
         return nothing
     end
     relu_sum(a, b) = max.(a .+ b, zero(eltype(a)))
+    # Sixty values that are all kept until the last one is computed: more than a bank of stack. With the
+    # differences from the first to the last it is 31x, with those from the last to the first -29x.
+    @inline numbered(x, from) = ntuple(k -> x * Float32(from + k) + 1.0f0, Val(20))
+    @inline differences(first, values) = foldl((d, v) -> v - d, values; init = first)
+    function sixty_kept(x)
+        a, b, c = numbered(x, 0), numbered(x, 20), numbered(x, 40)
+        up = differences(differences(differences(x, a), b), c)
+        return up * differences(differences(differences(x, reverse(c)), reverse(b)), reverse(a))
+    end
+    sixty_kept_sum(a, b) = sixty_kept.(a .+ b)
     # A tile and a row, which has one element for each of its columns.
     function row_added!(y, a, row, tiles)
         j = nt.bid(1)
@@ -2400,6 +2410,46 @@ end
         @test count(r"(vector|llvm)\.load", code()) < count(r"(vector|llvm)\.load", code(; unroll = true))
     end
 
+    @testset "a stack of one bank, or of more for code that needs it" begin
+        arguments = (host_array(Float32, 64, 64), host_array(Float32, 64, 64), host_array(Float32, 64, 64), nt.Constant(TileKernels.sixty_kept_sum), nt.Constant((64, 16)))
+        stages, arrays = IRON.launched_stages(TileKernels.broadcast_of!, arguments; grid = (4,))
+        kernels = [only(stages).kernel]
+        design = IRON.kernels_design(kernels)
+        bank, most = IRON.bank_stack(design), design.most_stack
+        @test bank == 16384 < most
+        # The stacks that are tried where the code needs `needed` bytes.
+        function tried(needed, error = IRON.StackShortfall)
+            stacks = Int[]
+            built = try
+                IRON.fitting_stack(design) do stack
+                    push!(stacks, stack)
+                    stack < needed && throw(error(needed, stack))
+                    stack
+                end
+            catch e
+                typeof(e)
+            end
+            return built, stacks
+        end
+        @test tried(bank) == (bank, [bank]) && tried(bank + 64) == (most, [bank, most])
+        @test tried(most + 64) == (IRON.StackShortfall, [bank, most])
+        # More stack does not help code that is too long.
+        @test tried(most, (needed, stack) -> IRON.ProgramOverflow("main_core_0_2", 16)) == (IRON.ProgramOverflow, [bank])
+        # A launch on either build is for the cores as they were built, and so is what is printed of them.
+        for stack in (bank, most)
+            program = IRON.canonical_program(design; stack)
+            shims = Dict{String, Int}(f.name => (i - 1) % 8 for (i, f) in enumerate(IRON.fifos(program)))
+            compiled = IRON.CompiledTileDesign(
+                design, IRON.CompiledProgram(program, UInt8[], UInt32[]), shims, Dict(IRON.kernel_identity(only(kernels)) => 1), Dict{Any, Any}(), ReentrantLock(),
+            )
+            @test IRON.design_difference(program, IRON.launch_parts(compiled, [1], stages, arrays).program) === nothing
+            printed = sprint(io -> IRON.mlir_call(TileKernels.broadcast_of!, arguments; io, grid = (4,), design = compiled))
+            @test occursin("stack_size = $stack", printed)
+        end
+        report = sprint(io -> nt.report(io, TileKernels.broadcast_of!, arguments...; grid = (4,)))
+        @test occursin("and $bank of stack, or $most if its code needs more", report)
+    end
+
     @testset "the transfers of a few iterations of a loop are waited for together" begin
         # The waits of a launch whose cores each move `trips` tiles in a loop: one for each stream
         # and column for three iterations, so that a change which waits for every one is seen.
@@ -3226,6 +3276,10 @@ npu_present() || @testset "what a kernel compiles to" begin
     # The arrays have the names of the kernel's arguments.
     @test occursin("load  x ", report) && occursin("store y ", report) && occursin("depends on nt.bid(1)", report)
     @test occursin(r"program memory: \d+ of 16384 bytes", report)
+    # The build is that of a launch, with more stack than a bank for code that needs it.
+    a = host_array(Float32, 64, 64)
+    long = sprint(io -> nt.report(io, TileKernels.broadcast_of!, a, a, a, nt.Constant(TileKernels.sixty_kept_sum), nt.Constant((64, 16)); grid = (4,), program = true))
+    @test occursin(r"program memory: \d+ of 16384 bytes", long)
     # The macros take the call as `@npu` does, with or without it, and print.
     @test sprint(io -> IRON.@device_code_tiles io = io program = true @npu TileExamples.layernorm!(y, x)) == report
     plain = sprint(io -> IRON.@device_code_tiles io = io TileExamples.layernorm!(y, x))
@@ -3499,6 +3553,16 @@ if npu_present()
             y, x = NPUArray{Int16}(undef, 64, 16), NPUArray(Int16.(X))
             quiet(() -> @npu grid = (4,) TileKernels.rows_apart!(y, x, nt.Constant(TileKernels.tripled_sum), nt.Constant((64, 4, 128))))
             @test Array(y) == 3 .* X[2:65, :] .+ X[41:104, :]
+        end
+
+        @testset "code that needs more than a bank of stack" begin
+            A, B = Float32.(rand(rng, -9:9, 64, 64)), Float32.(rand(rng, -9:9, 64, 64))
+            y, a, b = NPUArray{Float32}(undef, 64, 64), NPUArray(A), NPUArray(B)
+            call = IRON.tile_call(TileKernels.broadcast_of!, (y, a, b, nt.Constant(TileKernels.sixty_kept_sum), nt.Constant((64, 16))); grid = (4,))
+            quiet(() -> IRON.launch_tiles([call]; options = IRON.TileOptions()))
+            @test Array(y) == -899 .* (A .+ B) .^ 2
+            design = IRON.compiled_tile_design(IRON.TileKernel[IRON.analyzed(call)]; options = IRON.TileOptions())
+            @test all(w -> w.stack_size == design.design.most_stack > 16384, design.compiled.program.runtime.workers)
         end
 
         @testset "code that does not fit a core is built again without unrolled loops" begin

@@ -120,7 +120,7 @@ tile kernel `dense!` on the grid (64,):
   store y         tile 32x16 at (t1 + 1, nt.bid(1)); depends on nt.bid(1); 16 tiles along loop 1
       ...
   the grid is dealt to 8 columns of 4 cores, 2 rounds each
-  a core: 21696 of 65536 bytes of memory (...) and 43584 of stack
+  a core: 21696 of 65536 bytes of memory (...) and 16384 of stack, or 43584 if its code needs more
 ```
 
 Read this report when a kernel is slower than you expect. Here it shows a

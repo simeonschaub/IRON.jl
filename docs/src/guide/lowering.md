@@ -167,7 +167,7 @@ tile kernel `dense!` on the grid (32,):
   store y         tile 32x8 at (t1 + 1, nt.bid(1)); depends on nt.bid(1); 8 tiles along loop 1
       at dense.jl:10; on the stream of results
   the grid is dealt to 8 columns of 4 cores, 1 rounds each
-  a core: 7232 of 65536 bytes of memory (7168 for its streams, 0 for 0 tiles it keeps, 64 for the header) and 58048 of stack
+  a core: 7232 of 65536 bytes of memory (7168 for its streams, 0 for 0 tiles it keeps, 64 for the header) and 16384 of stack, or 58048 if its code needs more
   a core is sent 2 values with the header of a stage
 ```
 
@@ -268,7 +268,7 @@ you keep. For a tile kernel that takes internal functions, which may change:
 ```julia
 call = only(IRON.launched_calls(dense!, (y, W, x, T); grid = (32,)))
 design = IRON.kernels_design([IRON.analyzed(call)])
-IRON.compile(IRON.canonical_program(design); workdir = abspath("build"), cache = false)
+IRON.compiled_design(design; workdir = abspath("build"), cache = false)
 ```
 
 For a [low-level design](@ref "Writing kernels"), `IRON.compile(program;

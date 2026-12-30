@@ -709,7 +709,7 @@ function shared_tile_design(runs::Vector{Vector{Statement}}, base::Union{Nothing
         tried = ids
         design = fitted_design(shared.design; options = options.tiles)
         last_choice && or_throw(design)
-        (design isa Unfit || (design.stack < SHARED_STACK && !last_choice)) && continue
+        (design isa Unfit || (design.most_stack < SHARED_STACK && !last_choice)) && continue
         try
             # A function in place of the build is for tests of what a build throws.
             compiling === nothing || (compiling isa Function ? compiling(shared.design) : built_tile_design(shared.design; options = options.tiles, small = true))

@@ -323,7 +323,7 @@ end
     lengths = fill(IRON.header_layout(design, 1).length, IRON.TILE_BUFFERS)
     lengths[1:4] = [M * N, M * K, K * N, M]
     shims = Dict(string(name, c) => c - 1 for name in ("own_in", "shared_in", "out_out") for c in 1:8)
-    program = IRON.launch_program(design, [launch], lengths, Type[fill(BFloat16, IRON.TILE_BUFFERS)...]; shims)
+    program = IRON.launch_program(design, [launch], lengths, Type[fill(BFloat16, IRON.TILE_BUFFERS)...]; stack = IRON.bank_stack(design), shims)
     @test waits_in_order(program.runtime.sequence)
     # Over rows, each row of cores is sent its tiles on the shim tile of the
     # column of its number, once for every round of the column with the most,
@@ -348,7 +348,7 @@ end
         lengths[1:4] .= map(prod, sizes)
         shims = Dict(string(name, c) => c - 1 for name in ("shared_in", "out_out") for c in 1:8)
         foreach(r -> shims["row_in$r"] = IRON.row_column(r, 8) - 1, 1:4)
-        program = IRON.launch_program(design, [launch], lengths, Type[fill(BFloat16, IRON.TILE_BUFFERS)...]; shims)
+        program = IRON.launch_program(design, [launch], lengths, Type[fill(BFloat16, IRON.TILE_BUFFERS)...]; stack = IRON.bank_stack(design), shims)
         transfers = filter(op -> op isa IRON.Transfer, program.runtime.sequence)
         shares = IRON.launch_shares(plan; most = 8)
         most = maximum(share -> share.rounds, shares)
@@ -580,7 +580,7 @@ end
         end
         shims = Dict(string(name, c) => c - 1 for name in ("shared_in", "out_out") for c in 1:8)
         foreach(r -> shims["row_in$r"] = IRON.row_column(r, 8) - 1, 1:4)
-        program = IRON.launch_program(design, [launch], lengths, Type[Int32, Int8, Int8, fill(Int8, IRON.TILE_BUFFERS - 3)...]; shims)
+        program = IRON.launch_program(design, [launch], lengths, Type[Int32, Int8, Int8, fill(Int8, IRON.TILE_BUFFERS - 3)...]; stack = IRON.bank_stack(design), shims)
         outstanding = Dict{String, Vector{IRON.Transfer}}()
         in_order, most = true, Dict{Int, Int}()
         for op in program.runtime.sequence
