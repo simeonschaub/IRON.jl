@@ -421,8 +421,20 @@ where Julia's result is subnormal, a number below `floatmin(Float32)`.
 """
 function Base.exp2(x::Vec{N, Float32}) where {N}
     none = zero(x)
-    return exp2_scaled(none, min(max(x, EXP2_RANGE[1]), EXP2_RANGE[2]))
+    return exp2_scaled(none, clamp(x, EXP2_RANGE...))
 end
+
+# The limits of `exp10` on `Float32` lanes, which are `BFloat16`s.
+const EXP10_RANGE = (-37.75f0, 38.0f0)
+
+"""
+    exp10(x::Vec{N,Float32})
+
+Ten to the power of each lane, as [`exp`](@ref Base.exp(::Vec{N, Float32}) where {N})
+computes it and as accurate, for `x` in [$(EXP10_RANGE[1]), $(EXP10_RANGE[2])]. `x` outside
+that range is taken as the nearest limit.
+"""
+Base.exp10(x::Vec{N, Float32}) where {N} = scaled_exp(clamp(x, EXP10_RANGE...), LOG2_10)
 
 # The largest magnitude that `logistic` takes an exponential of: `exp` has no
 # result for a larger one. The reciprocal of an exponential beyond
@@ -450,7 +462,7 @@ logistic(x::Real) = inv(one(x) + exp(-x))
 function logistic(x::Vec{N, Float32}) where {N}
     # Limited here, a NaN too, so `exp` need not limit it again.
     x = min(max(x, -LOGISTIC_LIMIT), LOGISTIC_LIMIT)
-    return inv(limited_exp(-x) + 1.0f0)
+    return inv(scaled_exp(-x, LOG2_E) + 1.0f0)
 end
 
 # --- BFloat16 lanes, computed as Float32 ----------------------------------------------------
@@ -470,7 +482,7 @@ end
 # Of `x^y` with a number for one of the operands, that is `^`.
 width_message(V, f::Base.Fix) = width_message(V, f.f)
 width_message(V, f) = "`$f` of BFloat16 lanes takes 16 or 32 of them, and is not for $V"
-for f in (:inv, :exp, :exp2, :tanh, :round, :floor, :ceil, :trunc)
+for f in (:inv, :exp, :exp2, :exp10, :tanh, :round, :floor, :ceil, :trunc)
     @eval Base.$f(x::Vec{N, BFloat16}) where {N} = as_float32($f, x)
 end
 for f in (:inverse_sqrt, :logistic)
@@ -485,7 +497,7 @@ function Base.sqrt(x::Vec{16, BFloat16})
     wide = Vec{16, Float32}(x)
     inverse = inverse_sqrt(wide)
     high, low = bf16_limbs(inverse)
-    root = Vec{16, BFloat16}(bf16_muladd(x, high, bf16_muladd(x, low, zero(inverse))))
+    root = Vec{16, BFloat16}(muladd(x, high, muladd(x, low, zero(inverse))))
     # The masks of `root_is_operand`, of the 16 bits of `x`, which need no widened lanes.
     I = Vec{16, Int16}
     bits, infinity = vreinterpret(I, x), reinterpret(Int16, BFloat16(Inf))

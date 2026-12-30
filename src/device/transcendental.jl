@@ -6,9 +6,9 @@
 # As in `exp`, the bits of a float reduce the argument and a polynomial is evaluated
 # with products of `BFloat16` limbs. The polynomials are minimax fits by
 # `dev/transcendental_coefficients.jl`; the comments give the degree and the weight of
-# the error, and the error with the coefficients as they are rounded here. Each is
-# given from its highest coefficient down, and that one is a `BFloat16`: its share of
-# the result is small, so one limb is enough. The constants `..._ERROR` are bounds on
+# the error, and the error with the coefficients as they are rounded here. The highest
+# coefficient of each, which is its last, is a `BFloat16`: its share of the result is
+# small, so one limb is enough. The constants `..._ERROR` are bounds on
 # the error of a function, measured on a core. The products lose the last places of a
 # result below 1e-30 in magnitude, so bounds that are relative hold from there on.
 #
@@ -28,7 +28,7 @@ function constant_limbs(x::BigFloat, n::Int)
 end
 
 # The limbs of a constant as vectors, for `limbs_muladd` and its like.
-vector_limbs(like::Vec, limbs::NTuple{K, Float32}) where {K} = map(limb -> bf16_constant(like, limb), limbs)
+vector_limbs(::Vec{N}, limbs::NTuple{K, Float32}) where {N, K} = map(limb -> Vec{N, BFloat16}(limb), limbs)
 
 # `p * f + c` with both factors in three limbs: within a relative 2^-22 of the
 # product, in thirteen instructions. Two limbs (`two_limb_step`) take seven and leave
@@ -36,20 +36,20 @@ vector_limbs(like::Vec, limbs::NTuple{K, Float32}) where {K} = map(limb -> bf16_
 three_limb_step(p::Vec{N, Float32}, f::NTuple{3}, c::Vec{N, Float32}) where {N} =
     six_product_muladd(bf16_limbs3(p), f, c)
 
-# The polynomial with the coefficients `c`, from the highest down, by Horner's rule,
-# of the variable with the three limbs `f`. The highest coefficient is one limb. The
-# last `Long` steps, whose products are the largest part of the result, have both
+# `evalpoly` of the variable with the three limbs `f`. The highest coefficient is one
+# limb. The last `Long` steps, whose products are the largest part of the result, have both
 # factors in three limbs, and the others in two.
 function horner(f::NTuple{3, Vec{N, BFloat16}}, c::Tuple, long::Val = Val(0)) where {N}
-    top = bf16_constant(f[1], c[1])
-    p = bf16_muladd(f[1], top, bf16_muladd(f[2], top, zero(Vec{N, Float32}) + c[2]))
-    return horner_steps(p, f, Base.tail(Base.tail(c)), long)
+    top = typeof(f[1])(last(c))
+    c = Base.front(c)
+    p = muladd(f[1], top, muladd(f[2], top, Vec{N, Float32}(last(c))))
+    return horner_steps(p, f, Base.front(c), long)
 end
 horner_steps(p, f, c::Tuple{}, ::Val) = p
 function horner_steps(p, f, c::Tuple, long::Val{Long}) where {Long}
-    next = zero(p) + c[1]
+    next = typeof(p)(last(c))
     p = length(c) <= Long ? three_limb_step(p, f, next) : two_limb_step(p, f[1], f[2], next)
-    return horner_steps(p, f, Base.tail(c), long)
+    return horner_steps(p, f, Base.front(c), long)
 end
 
 # The bits of `x` as integer lanes, and those of the number `c` in as many lanes:
@@ -80,7 +80,7 @@ as_lane(f::F, xs::Float32...) where {F} = lane_value(f(map(Vec{16, Float32}, xs)
 
 # log(1 + r) = r + r^2 u(r) for r in [sqrt(1/2) - 1, sqrt(2) - 1], within a
 # relative 1.4e-6 (degree 5, weight r^2 / log(1 + r)).
-const LOG_POLY = (0.119628906f0, -0.18594834f0, 0.20448537f0, -0.24918447f0, 0.33319208f0, -0.5000086f0)
+const LOG_POLY = (-0.5000086f0, 0.33319208f0, -0.24918447f0, 0.20448537f0, -0.18594834f0, 0.119628906f0)
 
 # What is added to the bits of a float so that its exponent field is that of
 # `x / m` for a mantissa `m` in [sqrt(1/2), sqrt(2)).
@@ -90,6 +90,7 @@ const EXPONENT_FIELD = 0x7f800000 % Int32
 const LN2 = constant_limbs(log(big(2)), 3)
 const LOG2_E = constant_limbs(1 / log(big(2)), 3)
 const LOG10_E = constant_limbs(1 / log(big(10)), 3)
+const LOG2_10 = constant_limbs(log2(big(10)), 3)
 const LOG10_2 = constant_limbs(log(big(2)) / log(big(10)), 3)
 
 # `x` as `2^e * (1 + r)` with `1 + r` in [sqrt(1/2), sqrt(2)): `e` as a float,
@@ -138,25 +139,38 @@ function log_scaled(e::Vec{N, Float32}, l::Vec{N, Float32}, scale, step) where {
     scale === nothing || (l = limbs_muladd(bf16_limbs3(l), vector_limbs(l, scale), zero(l)))
     step === nothing && return l + e
     k, limbs = Vec{N, BFloat16}(e), vector_limbs(l, step)
-    return bf16_muladd(k, limbs[1], bf16_muladd(k, limbs[2], bf16_muladd(k, limbs[3], l)))
+    return muladd(k, limbs[1], muladd(k, limbs[2], muladd(k, limbs[3], l)))
 end
 
 # The relative error of the logarithms, `log1p` among them.
 const LOG_ERROR = 3.0e-6
 
 """
-    log(x::Vec{N,Float32}),  log2(x),  log10(x)
+    log(x::Vec{N,Float32})
 
-The logarithms of each lane to the bases `e`, 2 and 10, within a relative
-$(LOG_ERROR) of their value, also next to one, where they are small. A zero of either
-sign and a subnormal number give negative infinity, a negative number a NaN, and
-infinity and a NaN themselves.
+The natural logarithm of each lane, within a relative $(LOG_ERROR) of its value, also next
+to one, where it is small. A zero of either sign and a subnormal number give negative
+infinity, a negative number a NaN, and infinity and a NaN themselves.
 
 `x` is `2^e * (1 + r)` with `1 + r` between `sqrt(1/2)` and `sqrt(2)`; the logarithm
 is `e * log(2)` and a polynomial in `r`.
 """
 Base.log(x::Vec{N, Float32}) where {N} = lanes_log(x, nothing, LN2)
+
+"""
+    log2(x::Vec{N,Float32})
+
+The logarithm of each lane to the base 2, as accurate as
+[`log`](@ref Base.log(::Vec{N, Float32}) where {N}) and with the same special values.
+"""
 Base.log2(x::Vec{N, Float32}) where {N} = lanes_log(x, LOG2_E, nothing)
+
+"""
+    log10(x::Vec{N,Float32})
+
+The logarithm of each lane to the base 10, as accurate as
+[`log`](@ref Base.log(::Vec{N, Float32}) where {N}) and with the same special values.
+"""
 Base.log10(x::Vec{N, Float32}) where {N} = lanes_log(x, LOG10_E, LOG10_2)
 
 function lanes_log(x::Vec{N, Float32}, scale, step) where {N}
@@ -183,7 +197,7 @@ function Base.log1p(x::Vec{N, Float32}) where {N}
     l = log_scaled(e, log_reduced(r), nothing, LN2)
     inverse = max(Vec{N, BFloat16}(2.0f0 - u), zero(Vec{N, BFloat16}))
     high, middle, low = bf16_limbs3(left)
-    l = bf16_muladd(high, inverse, bf16_muladd(middle, inverse, bf16_muladd(low, inverse, l)))
+    l = muladd(high, inverse, muladd(middle, inverse, muladd(low, inverse, l)))
     return log_special(bits, l)
 end
 
@@ -191,7 +205,7 @@ end
 
 # 2^f - 1 = f q(f) for |f| <= 1/2, within a relative 2.5e-8 (degree 5, weight
 # f / (2^f - 1)).
-const EXPM1_POLY = (0.00015449524f0, 0.0013392236f0, 0.009618125f0, 0.055503547f0, 0.2402265f0, 0.6931472f0)
+const EXPM1_POLY = (0.6931472f0, 0.2402265f0, 0.055503547f0, 0.009618125f0, 0.0013392236f0, 0.00015449524f0)
 
 # The relative error of `expm1`.
 const EXPM1_ERROR = 8.0e-6
@@ -206,7 +220,7 @@ negative infinity gives -1; a NaN gives an unspecified number.
 It is `2^k * (2^f - 1) + (2^k - 1)` for `x * log2(e) = k + f`, with a polynomial for
 `2^f - 1`.
 """
-Base.expm1(x::Vec{N, Float32}) where {N} = limited_expm1(min(max(x, EXP_RANGE[1]), EXP_RANGE[2]))
+Base.expm1(x::Vec{N, Float32}) where {N} = limited_expm1(clamp(x, EXP_RANGE...))
 
 # `expm1(x)` for `x` between the limits of `EXP_RANGE`: any other `x`, a NaN among
 # them, gives an unspecified number.
@@ -223,14 +237,14 @@ function limited_expm1(x::Vec{N, Float32}) where {N}
     # 2^k, whose exponent is the last places of `rounded`.
     power = vreinterpret(Vec{N, Float32}, (bits_of(rounded) << 23) + reinterpret(Int32, 1.0f0))
     scale = Vec{N, BFloat16}(power)
-    return bf16_muladd(scale, t[1], bf16_muladd(scale, t[2], bf16_muladd(scale, t[3], power - 1.0f0)))
+    return muladd(scale, t[1], muladd(scale, t[2], muladd(scale, t[3], power - 1.0f0)))
 end
 
 # The largest magnitude that `tanh` takes an exponential of twice of: beyond it
 # the result is one.
 const TANH_LIMIT = 20.0f0
 
-# The relative error of `tanh`, and the absolute one of `fast_tanh`.
+# The relative error of `tanh`, and the absolute one of `@fastmath tanh`.
 const TANH_ERROR = 3.0e-6
 const FAST_TANH_ERROR = 5.0e-6
 
@@ -240,10 +254,6 @@ const FAST_TANH_ERROR = 5.0e-6
 The hyperbolic tangent of each lane, as `t / (t + 2)` with `t = expm1(2x)` of the
 magnitude: within a relative $(TANH_ERROR) of its value, for a small `x` too, and
 never above one in magnitude. A NaN gives 1 or -1, by its sign bit.
-
-`NNlib.tanh_fast` of a vector, and the activations that NNlib makes of it, are
-`1 - 2 / (exp(2x) + 1)` instead: faster, and within $(FAST_TANH_ERROR) of the value,
-with no relative accuracy for a small `x`.
 """
 function Base.tanh(x::Vec{N, Float32}) where {N}
     a = limited_magnitude(x, TANH_LIMIT)
@@ -253,19 +263,24 @@ function Base.tanh(x::Vec{N, Float32}) where {N}
     return copysign(vreinterpret(Vec{N, Float32}, quotient), x)
 end
 
-# `1 - 2 / (exp(2a) + 1)` of the magnitude `a` of `x`, with its sign.
-function fast_tanh(x::Vec{N, Float32}) where {N}
+"""
+    @fastmath tanh(x::Vec{N,Float32})
+
+The hyperbolic tangent of each lane as `1 - 2 / (exp(2x) + 1)` of the magnitude: faster
+than `tanh(x)` and within $(FAST_TANH_ERROR) of its value, with no relative accuracy for a
+small `x`. `NNlib.tanh_fast`, and the activations that NNlib makes of it, are the same.
+"""
+function Base.FastMath.tanh_fast(x::Vec{N, Float32}) where {N}
     a = limited_magnitude(x, TANH_LIMIT)
-    half = inv(limited_exp(a + a) + 1.0f0)
+    half = inv(scaled_exp(a + a, LOG2_E) + 1.0f0)
     return copysign(1.0f0 - (half + half), x)
 end
-fast_tanh(x::Vec{N, BFloat16}) where {N} = tanh(x)
 
 # --- sines and cosines ---------------------------------------------------------------------
 
 # sin(f) = f + f z s(z) with z = f^2, for |f| <= pi/2 and a little more, within
-# a relative 1.9e-8 (degree 3, weight f z / sin(f)).
-const SIN_POLY = (2.592802f-6, -0.00019803428f0, 0.008332975f0, -0.16666655f0)
+# a relative 1.0e-8 (degree 3, weight f z / sin(f)).
+const SIN_POLY = (-0.16666657f0, 0.008332989f0, -0.00019803806f0, 2.592802f-6)
 
 # The limbs of pi, of pi / 2 and of their reciprocals. Those that are subtracted
 # are negative, for the multiply-accumulate, which adds.
@@ -310,19 +325,19 @@ function trig_reduce(x::Vec{N, Float32}, ::Val{Half}) where {N, Half}
     nlow = B(n - Vec{N, Float32}(nhigh))
     p = vector_limbs(x, MINUS_PI)
     h = MINUS_HALF_PI
-    f = bf16_muladd(nhigh, p[1], xhigh)
+    f = muladd(nhigh, p[1], xhigh)
     Half == 1 && (f = f + h[1])
-    f = bf16_muladd(nlow, p[1], f + xmiddle)
-    f = bf16_muladd(nhigh, p[2], f)
+    f = muladd(nlow, p[1], f + xmiddle)
+    f = muladd(nhigh, p[2], f)
     Half == 1 && (f = f + h[2])
-    f = bf16_muladd(nlow, p[2], f + xlow)
-    f = bf16_muladd(nhigh, p[3], f)
+    f = muladd(nlow, p[2], f + xlow)
+    f = muladd(nhigh, p[3], f)
     Half == 1 && (f = f + h[3])
-    f = bf16_muladd(nlow, p[3], f)
-    f = bf16_muladd(nhigh, p[4], f)
+    f = muladd(nlow, p[3], f)
+    f = muladd(nhigh, p[4], f)
     Half == 1 && (f = f + h[4])
-    f = bf16_muladd(nlow, p[4], f)
-    f = bf16_muladd(nhigh, p[5], f)
+    f = muladd(nlow, p[4], f)
+    f = muladd(nhigh, p[5], f)
     return f, rounded
 end
 
@@ -364,17 +379,15 @@ const SIN_ZERO_ERROR = 2.0e-3
 const SIN_ZERO_RANGE = 20000.0f0
 
 """
-    sin(x::Vec{N,Float32}),  cos(x),  sincos(x),  tan(x)
+    sin(x::Vec{N,Float32})
 
-The sine and the cosine of each lane, both as a tuple, and the tangent, for `x`
-up to $(TRIG_RANGE) in magnitude. A larger `x`, an infinity and a NaN give a NaN.
+The sine of each lane, for `x` up to $(TRIG_RANGE) in magnitude. A larger `x`, an infinity
+and a NaN give a NaN.
 
-A sine or cosine is within $(SIN_ERROR) of its value, so it may be above one in
-magnitude, by up to 5e-7. The sine of a small `x` is as accurate as `x`. `cos(0)` is
-the float below one, and a zero may be negative. Next to a zero of the function its
-relative error is within $(SIN_ZERO_ERROR) for `x` up to $(SIN_ZERO_RANGE) in magnitude, and up
-to 6e-3 beyond. The tangent is the quotient of the two and has their relative errors,
-next to a pole too.
+It is within $(SIN_ERROR) of its value, so it may be above one in magnitude, by up to
+5e-7. The sine of a small `x` is as accurate as `x`, and a zero may be negative. Next to
+another zero of the sine the relative error is within $(SIN_ZERO_ERROR) for `x` up to
+$(SIN_ZERO_RANGE) in magnitude, and up to 6e-3 beyond.
 
 The nearest multiple of pi, in five `BFloat16` limbs, is subtracted from `x`, and one
 polynomial gives the sine of what is left.
@@ -383,11 +396,32 @@ function Base.sin(x::Vec{N, Float32}) where {N}
     f, rounded = trig_reduce(x, Val(0))
     return trig_result(sin_reduced(f), bits_of(rounded), x, TRIG_RANGE)
 end
+
+"""
+    cos(x::Vec{N,Float32})
+
+The cosine of each lane, in the range and with the errors of
+[`sin`](@ref Base.sin(::Vec{N, Float32}) where {N}). `cos(0)` is the float below one.
+"""
 function Base.cos(x::Vec{N, Float32}) where {N}
     f, rounded = trig_reduce(x, Val(1))
     return trig_result(sin_reduced(f), bits_of(rounded) + Int32(1), x, TRIG_RANGE)
 end
+
+"""
+    sincos(x::Vec)
+
+`(sin(x), cos(x))`.
+"""
 Base.sincos(x::Vec) = (sin(x), cos(x))
+
+"""
+    tan(x::Vec{N,Float32})
+
+The tangent of each lane, `sin(x) / cos(x)`, with the range and the relative errors of
+[`sin`](@ref Base.sin(::Vec{N, Float32}) where {N}) and
+[`cos`](@ref Base.cos(::Vec{N, Float32}) where {N}), next to a pole too.
+"""
 Base.tan(x::Vec{N, Float32}) where {N} = sin(x) / cos(x)
 
 # The largest magnitude that has a `sinpi`: from 2^22 on `ROUNDER` does not round to
@@ -398,14 +432,20 @@ const TRIGPI_RANGE = 4.0f6
 const SINPI_ZERO_ERROR = 2.0e-6
 
 """
-    sinpi(x::Vec{N,Float32}),  cospi(x)
+    sinpi(x::Vec{N,Float32})
 
-`sin(pi * x)` and `cos(pi * x)` of each lane, within $(SIN_ERROR) of their value for
-`x` up to $(TRIGPI_RANGE) in magnitude, and next to a zero within a relative
-$(SINPI_ZERO_ERROR). `cospi(0)` is the float below one. Beyond the range the result is
-a NaN.
+`sin(pi * x)` of each lane, within $(SIN_ERROR) of its value for `x` up to
+$(TRIGPI_RANGE) in magnitude, and next to a zero within a relative $(SINPI_ZERO_ERROR).
+Beyond the range the result is a NaN.
 """
 Base.sinpi(x::Vec{N, Float32}) where {N} = lanes_sinpi(x, Val(0))
+
+"""
+    cospi(x::Vec{N,Float32})
+
+`cos(pi * x)` of each lane, in the range and with the errors of
+[`sinpi`](@ref Base.sinpi(::Vec{N, Float32}) where {N}). `cospi(0)` is the float below one.
+"""
 Base.cospi(x::Vec{N, Float32}) where {N} = lanes_sinpi(x, Val(1))
 
 function lanes_sinpi(x::Vec{N, Float32}, ::Val{Half}) where {N, Half}
@@ -430,11 +470,11 @@ end
 # within 3.6e-7 of one. The first piece ends at one because Horner's rule with two
 # limbs loses accuracy fast where `z` is above it.
 const ERF_SLOPE = 1.1283792f0
-const ERF_NEAR = (-0.0005683899f0, 0.0049319323f0, -0.026725583f0, 0.11280794f0, -0.37612432f0)
+const ERF_NEAR = (-0.37612432f0, 0.11280794f0, -0.026725583f0, 0.0049319323f0, -0.0005683899f0)
 const ERF_FAR = (
-    -5.7935715f-5,
-    -0.00014153938f0, 0.0009663217f0, -0.0006700125f0, -0.003188223f0, 0.010021067f0,
-    -0.016482508f0, 0.018089332f0, -0.013092347f0, 0.0056954264f0, 0.998857f0,
+    0.998857f0, 0.0056954264f0, -0.013092347f0, 0.018089332f0,
+    -0.016482508f0, 0.010021067f0, -0.003188223f0, -0.0006700125f0,
+    0.0009663217f0, -0.00014153938f0, -5.7935715f-5,
 )
 const ERF_LONG = 3
 const ERF_SPLIT = 1.0f0
@@ -458,8 +498,8 @@ kernel, are IRON's.
 """
 function erf(x::Real)
     u = min(abs(Float64(x)), Float64(ERF_LIMIT))
-    near = u * muladd(u^2, evalpoly(u^2, reverse(ERF_NEAR)), ERF_SLOPE)
-    far = min(evalpoly(u - ERF_MIDDLE, reverse(ERF_FAR)), 1.0)
+    near = u * muladd(u^2, evalpoly(u^2, ERF_NEAR), ERF_SLOPE)
+    far = min(evalpoly(u - ERF_MIDDLE, ERF_FAR), 1.0)
     return oftype(float(x), copysign(u < ERF_SPLIT ? near : u < ERF_LIMIT ? far : 1.0, x))
 end
 
@@ -473,7 +513,7 @@ erfc(x::Real) = oftype(float(x), 1 - erf(Float64(x)))
 
 function erf(x::Vec{N, Float32}) where {N}
     u = limited_magnitude(x, ERF_LIMIT)
-    q, ulimbs = odd_series(u, ERF_NEAR, zero(x) + ERF_SLOPE)
+    q, ulimbs = odd_series(u, ERF_NEAR, typeof(x)(ERF_SLOPE))
     near = limbs_muladd(bf16_limbs3(q), ulimbs, zero(x))
     far = horner(bf16_limbs3(u - ERF_MIDDLE), ERF_FAR, Val(ERF_LONG))
     value = ifelse(vlt(bits_of(u), bits_of(x, ERF_SPLIT)), near, far)
@@ -519,8 +559,8 @@ function Base.:^(x::Vec{N, Float32}, y::Vec{N, Float32}) where {N}
     l = limbs_muladd(bf16_limbs3(log_reduced(r)), vector_limbs(x, LOG2_E), none)
     ylimbs = bf16_limbs3(y)
     t = limbs_muladd(ylimbs, bf16_limbs3(l), none)
-    t = bf16_muladd(ylimbs[1], k, bf16_muladd(ylimbs[2], k, bf16_muladd(ylimbs[3], k, t)))
-    value = exp2_scaled(none, min(max(t, EXP2_RANGE[1]), EXP2_RANGE[2]))
+    t = muladd(ylimbs[1], k, muladd(ylimbs[2], k, muladd(ylimbs[3], k, t)))
+    value = exp2_scaled(none, clamp(t, EXP2_RANGE...))
     # A negation makes both zeros a positive zero, so only negative numbers pass,
     # a NaN with the sign bit among them.
     value = ifelse(vlt(zero(bits), bits_of(-x)), NaN32, value)
@@ -545,45 +585,57 @@ const HYPERBOLIC_ERROR = 1.2e-5
 const INVERSE_HYPERBOLIC_ERROR = 3.0e-6
 
 """
-    sinh(x::Vec{N,Float32}),  cosh(x)
+    sinh(x::Vec{N,Float32})
 
-The hyperbolic sine and cosine of each lane, within a relative $(HYPERBOLIC_ERROR) of their
-value, the sine for a small `x` too. A magnitude above $(HYPERBOLIC_LIMIT), and that of a NaN,
-is taken as that limit, so the result is finite.
+The hyperbolic sine of each lane, within a relative $(HYPERBOLIC_ERROR) of its value, for a
+small `x` too. A magnitude above $(HYPERBOLIC_LIMIT), and that of a NaN, is taken as that
+limit, so the result is finite.
 
-They are `t * (1 + 1 / (t + 1)) / 2` with `t = expm1(abs(x))`, and `(e + 1 / e) / 2`
-with `e = exp(abs(x))`.
+It is `t * (1 + 1 / (t + 1)) / 2` with `t = expm1(abs(x))`.
 """
 function Base.sinh(x::Vec{N, Float32}) where {N}
     t = limited_expm1(limited_magnitude(x, HYPERBOLIC_LIMIT))
     return copysign(t * (halved(inv(t + 1.0f0)) + 0.5f0), x)
 end
+
+"""
+    cosh(x::Vec{N,Float32})
+
+The hyperbolic cosine of each lane, within a relative $(HYPERBOLIC_ERROR) of its value. A
+magnitude above $(HYPERBOLIC_LIMIT), and that of a NaN, is taken as that limit, so the result
+is finite.
+
+It is `(e + 1 / e) / 2` with `e = exp(abs(x))`.
+"""
 function Base.cosh(x::Vec{N, Float32}) where {N}
-    e = limited_exp(limited_magnitude(x, HYPERBOLIC_LIMIT))
+    e = scaled_exp(limited_magnitude(x, HYPERBOLIC_LIMIT), LOG2_E)
     return halved(e) + halved(inv(e))
 end
 
 """
-    asinh(x::Vec{N,Float32}),  acosh(x),  atanh(x)
+    asinh(x::Vec{N,Float32})
 
-The inverse hyperbolic functions of each lane, within a relative
-$(INVERSE_HYPERBOLIC_ERROR) of their value, for arguments near zero (near one for `acosh`) too.
-A NaN gives a NaN.
+The inverse hyperbolic sine of each lane, within a relative $(INVERSE_HYPERBOLIC_ERROR) of
+its value, for a small `x` too. A NaN gives a NaN, and a magnitude beyond 1e15, infinities
+included, an infinity or a NaN.
 
-- `asinh(x)` is `log1p(a + a^2 / (1 + sqrt(1 + a^2)))` of the magnitude `a`;
-- `acosh(x)` is `log1p(t + sqrt(t * (t + 2)))` with `t = x - 1`, and a NaN for `x`
-  below one;
-- `atanh(x)` is `(log1p(x) - log1p(-x)) / 2`: infinite at `1` and `-1`, and a NaN
-  beyond them.
-
-Beyond 1e15 in magnitude, infinities included, `asinh` and `acosh` give an infinity
-or a NaN.
+It is `log1p(a + a^2 / (1 + sqrt(1 + a^2)))` of the magnitude `a`.
 """
 function Base.asinh(x::Vec{N, Float32}) where {N}
     a = abs(x)
     square = a * a
     return copysign(log1p(a + square * inv(sqrt(square + 1.0f0) + 1.0f0)), x)
 end
+
+"""
+    acosh(x::Vec{N,Float32})
+
+The inverse hyperbolic cosine of each lane, within a relative $(INVERSE_HYPERBOLIC_ERROR)
+of its value, for an `x` near one too. An `x` below one and a NaN give a NaN, and an `x`
+beyond 1e15, infinity included, an infinity or a NaN.
+
+It is `log1p(t + sqrt(t * (t + 2)))` with `t = x - 1`.
+"""
 function Base.acosh(x::Vec{N, Float32}) where {N}
     t = x - 1.0f0
     value = log1p(t + sqrt(t * (t + 2.0f0)))
@@ -592,21 +644,34 @@ function Base.acosh(x::Vec{N, Float32}) where {N}
     # below -1.
     return ifelse(vlt(bits_of(x), bits_of(x, 1.0f0)), NaN32, value)
 end
+
+"""
+    atanh(x::Vec{N,Float32})
+
+The inverse hyperbolic tangent of each lane, within a relative
+$(INVERSE_HYPERBOLIC_ERROR) of its value, for a small `x` too. It is infinite at `1` and
+`-1`, and a NaN beyond them and for a NaN.
+
+It is `(log1p(x) - log1p(-x)) / 2`.
+"""
 function Base.atanh(x::Vec{N, Float32}) where {N}
     difference = log1p(x) - log1p(-x)
     # Half of it, by a multiply-accumulate with its limbs, which a zero survives.
     high, middle, low = bf16_limbs3(difference)
-    half = bf16_constant(x, 0.5f0)
-    value = bf16_muladd(high, half, bf16_muladd(middle, half, bf16_muladd(low, half, zero(x))))
+    half = typeof(high)(0.5f0)
+    value = muladd(high, half, muladd(middle, half, muladd(low, half, zero(x))))
     value = ifelse(veq(bits_of(x), bits_of(x, 1.0f0)), Inf32, value)
     return ifelse(veq(bits_of(x), bits_of(x, -1.0f0)), -Inf32, value)
 end
 
 # --- inverse trigonometric functions ------------------------------------------------------------
 
-# atan(w) = w + w z p(z) with z = w^2, for 0 <= w <= 1, within a relative 1.2e-7
+# atan(w) = w + w z p(z) with z = w^2, for 0 <= w <= 1, within a relative 1.3e-7
 # (degree 6, weight w z / atan(w)).
-const ATAN_POLY = (-0.0047912598f0, 0.024633804f0, -0.060078256f0, 0.099608794f0, -0.14039014f0, 0.19973893f0, -0.33332378f0)
+const ATAN_POLY = (
+    -0.33332378f0, 0.19973893f0, -0.14039016f0, 0.09960882f0,
+    -0.060078274f0, 0.02463381f0, -0.0047912598f0,
+)
 
 # The limits of the magnitudes that `atan` takes a quotient of, so that the reciprocal
 # holds: two zeros give a zero, and an infinity the right angle.
@@ -617,14 +682,12 @@ const ATAN_RANGE = (1.0f-30, 1.0f30)
 const ATAN_ERROR = 3.0e-6
 
 """
-    atan(x::Vec{N,Float32}),  atan(y, x),  asin(x),  acos(x)
+    atan(y::Vec{N,Float32}, x::Vec{N,Float32})
 
-The arctangent of each lane, the angle of the point `(x, y)` between `-pi` and `pi`,
-and the arcsine and arccosine, each within $(ATAN_ERROR) of its value; `atan(x)` and
-`asin(x)` are within a relative $(ATAN_ERROR) of it, for a small `x` too. Beyond `-1` and
-`1`, and for a NaN, `asin` and `acos` give a NaN; `atan` of a NaN is unspecified.
+The angle of the point `(x, y)` of each lane, between `-pi` and `pi`, within $(ATAN_ERROR)
+of its value. That of a NaN is unspecified.
 
-`atan(y, x)` divides the smaller magnitude by the larger, which it takes as at least
+It divides the smaller magnitude by the larger, which it takes as at least
 $(ATAN_RANGE[1]), and both as at most $(ATAN_RANGE[2]). So `atan(0, 0)` is zero whatever the
 signs, and the angle is off where both magnitudes are below the first limit or above
 the second: `atan(1f-31, 1f-31)` is 0.1, not `pi/4`.
@@ -640,8 +703,29 @@ function Base.atan(y::Vec{N, Float32}, x::Vec{N, Float32}) where {N}
     angle = ifelse(vlt(zero(side), bits_of(-x)), Float32(pi) - angle, angle)
     return copysign(angle, y)
 end
+
+"""
+    atan(x::Vec{N,Float32})
+
+The arctangent of each lane, within a relative $(ATAN_ERROR) of its value, for a small `x`
+too. That of a NaN is unspecified.
+"""
 Base.atan(x::Vec{N, Float32}) where {N} = atan(x, one(x))
+
+"""
+    asin(x::Vec{N,Float32})
+
+The arcsine of each lane, within a relative $(ATAN_ERROR) of its value, for a small `x`
+too. Beyond `-1` and `1`, and for a NaN, it is a NaN.
+"""
 Base.asin(x::Vec{N, Float32}) where {N} = within_one(atan(x, other_leg(x)), x)
+
+"""
+    acos(x::Vec{N,Float32})
+
+The arccosine of each lane, within $(ATAN_ERROR) of its value. Beyond `-1` and `1`, and for
+a NaN, it is a NaN.
+"""
 Base.acos(x::Vec{N, Float32}) where {N} = within_one(atan(other_leg(x), x), x)
 
 # `value`, or a NaN where `x` is beyond one in magnitude or a NaN.
@@ -662,9 +746,10 @@ for f in (
     @eval Base.$f(x::Vec{N, BFloat16}) where {N} = as_float32($f, x)
     @eval Base.Experimental.@overlay IRONMethodTable Base.$f(x::Float32) = as_lane($f, x)
 end
-for f in (:exp, :exp2, :tanh, :sqrt)
+for f in (:exp, :exp2, :exp10, :tanh, :sqrt)
     @eval Base.Experimental.@overlay IRONMethodTable Base.$f(x::Float32) = as_lane($f, x)
 end
+Base.Experimental.@overlay IRONMethodTable Base.FastMath.tanh_fast(x::Float32) = as_lane(Base.FastMath.tanh_fast, x)
 for f in (:atan, :^)
     @eval Base.$f(x::Vec{N, BFloat16}, y::Vec{N, BFloat16}) where {N} = as_float32($f, x, y)
     @eval Base.Experimental.@overlay IRONMethodTable Base.$f(x::Float32, y::Float32) = as_lane($f, x, y)

@@ -120,13 +120,12 @@ NNlib.relu(x::Vec{N, Float32}) where {N} = vreinterpret(Vec{N, Float32}, first(I
 
 # NNlib's `sigmoid` takes the exponential of a magnitude it selects with a
 # comparison, and its `tanh_fast` is a rational function with a division of
-# lanes. Of a `Vec` the first is `IRON.logistic`. The second is the hyperbolic
-# tangent that is accurate in absolute terms only, which is faster than `tanh`
-# of a `Vec`, as the name asks: NNlib's `gelu_tanh`, `lisht` and `tanhshrink` are
-# made of it.
+# lanes. Of a `Vec` the first is `IRON.logistic`, and the second `@fastmath tanh`. For
+# `BFloat16` lanes it is `tanh`: `@fastmath` has only about four bits there.
 NNlib.sigmoid(x::Vec) = IRON.logistic(x)
 NNlib.sigmoid_fast(x::Vec) = IRON.logistic(x)
-NNlib.tanh_fast(x::Vec) = IRON.fast_tanh(x)
+NNlib.tanh_fast(x::Vec) = @fastmath tanh(x)
+NNlib.tanh_fast(x::IRON.ShortLanes) = tanh(x)
 # Of `BFloat16` lanes these round once, not after each of their operations.
 NNlib.swish(x::IRON.ShortLanes) = IRON.swish(x)
 NNlib.gelu_tanh(x::IRON.ShortLanes) = IRON.gelu_tanh(x)
@@ -145,7 +144,7 @@ NNlib.softplus(x::Vec) = NNlib.relu(x) + log1p(exp(-abs(x)))
 const MISH_LIMIT = 20.0f0
 function NNlib.mish(x::Vec{N, Float32}) where {N}
     low = max(x, IRON.EXP_RANGE[1])
-    w = IRON.limited_exp(min(low, MISH_LIMIT))
+    w = IRON.scaled_exp(min(low, MISH_LIMIT), IRON.LOG2_E)
     n = w * (w + 2.0f0)
     return low * (n * inv(n + 2.0f0))
 end

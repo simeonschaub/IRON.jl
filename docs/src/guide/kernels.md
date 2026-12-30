@@ -212,18 +212,16 @@ except for the sign of a zero.
 | `sqrt` | `x * inverse_sqrt(x)`, 5e-7; a NaN for a negative `x` | two multiply-accumulates with it, 16 lanes, or 32 in two halves |
 | `round`, `floor`, `ceil`, `trunc` | the rounding of the unit's adder, `(abs(x) + 2^23) - 2^23`, corrected by one; exact | as `Float32` |
 | `round(Int32, x)` and the like, `Vec{16,Int32}(x)`, `Vec{16,Float32}(n)` | the core compiler's conversion, lane after lane; exact | to and from `Int16`, 16 or 32 lanes |
-| `exp`, `exp2` | a polynomial and a power of two from the bits, 1.2e-5 | the same in one limb, within a last place, 16 or 32 lanes |
-| `tanh` | from `expm1` and `inv`, within a relative 3e-6, for a small `x` too | `x` times a polynomial of `x^2`, within a last place, 16 or 32 lanes |
-| `logistic` | from `exp` and `inv`, within 5e-6 of the value, and a relative 1.5e-5 where it is small, down to `x = -70` | an exponential times a polynomial, within a last place down to `x = -87`, 16 or 32 lanes |
-| `log`, `log2`, `log10`, `log1p` | the exponent from the bits and a polynomial of the rest, 3e-6, next to one too | as `Float32`; `log` in one limb, within a last place, 16 or 32 lanes |
-| `expm1` | `2^k * (2^f - 1) + (2^k - 1)`, 8e-6, for a small `x` too | as `Float32` |
-| `sin`, `cos`, `sincos`, `tan` | `x` less the nearest multiple of pi, in five limbs, and a polynomial; within 2.5e-6 up to 2e5 in magnitude, and next to a zero within a relative 2e-3 up to 2e4; a NaN beyond 2e5 | as `Float32` |
-| `sinpi`, `cospi` | the same of `x` less the nearest integer; within 2.5e-6 up to 4e6 in magnitude | as `Float32` |
-| `IRON.erf`, `IRON.erfc` | two polynomials, within 3e-6 of the value; `erfc` is `1 - erf(x)` | as `Float32` |
-| `x^y` with a float | `exp2(y * log2(x))`, 1.2e-5 for `y` up to 4 in magnitude; a NaN for a negative `x` and for a NaN | as `Float32` |
-| `sinh`, `cosh` | from `expm1`, `exp` and `inv`, 1.2e-5 | as `Float32` |
-| `asinh`, `acosh`, `atanh` | from `log1p`, `sqrt` and `inv`, 3e-6; a NaN outside their domains | as `Float32` |
-| `atan`, `atan(y, x)`, `asin`, `acos` | a quotient and a polynomial, within 3e-6 of the value | as `Float32` |
+| `exp`, `exp2`, `exp10` | 1.2e-5 | one unit in the last place |
+| `tanh`, `expm1` | 3e-6, 8e-6; `@fastmath tanh` within 5e-6 of the value | one unit in the last place |
+| `logistic` | within 5e-6 of the value, 1.5e-5 where it is small | one unit in the last place |
+| `log`, `log2`, `log10`, `log1p` | 3e-6 | one unit in the last place |
+| `sin`, `cos`, `sincos`, `tan` | within 2.5e-6 of the sine or cosine, for `x` up to 2e5 in magnitude | as `Float32` |
+| `sinpi`, `cospi` | within 2.5e-6 of the value, for `x` up to 4e6 in magnitude | one unit in the last place, for every finite `x` |
+| `IRON.erf`, `IRON.erfc` | within 3e-6 of the value | as `Float32` |
+| `x^y` with a float | 1.2e-5 for `y` up to 4 in magnitude | as `Float32` |
+| `sinh`, `cosh`; `asinh`, `acosh`, `atanh` | 1.2e-5; 3e-6 | as `Float32` |
+| `atan`, `atan(y, x)`, `asin`, `acos` | within 3e-6 of the value | as `Float32` |
 
 An error that is not said to be "of the value" is relative. The relative ones
 hold for operands and results from 1e-30 in magnitude: below that the products

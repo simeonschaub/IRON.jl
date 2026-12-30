@@ -257,7 +257,7 @@ end
     @test_throws "cannot fuse" fuse(lazy(+, p, zeros(Float32, 64)))
     # A function a core cannot run is rejected when the expression is evaluated.
     @test_throws "`cbrt` cannot be fused" fuse(lazy(cbrt, p))
-    @test_throws "`exp10` cannot be fused" fuse(lazy(exp10, p))
+    @test string(fuse(lazy(exp10, p))[1]) == "Epilogue(exp10(x))"
     # Float32 lanes have a product and a quotient, made of BFloat16 multiplies.
     @test string(fuse(lazy(*, p, 2.0f0))[1]) == "Epilogue(*(x, a1))"
     @test string(fuse(lazy(/, p, bias))[1]) == "Epilogue(/(x, a1))"
