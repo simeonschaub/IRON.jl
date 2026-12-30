@@ -50,6 +50,8 @@ core does at a time:
   images with 64 kernels, load the channels of an image in parts and add up the
   products. The four cores of a column then share the channels of the result, if
   the kernels do not fit one of them.
+- **Strips of an image**, where a core has room for none of these: it loads the columns
+  that some rows of the result need, and the last of them again with the next strip.
 
 The batch is dealt to the cores. A compiled design serves batches of every size:
 a new size takes a fraction of a second, not a build. Only where another of the
@@ -61,9 +63,9 @@ and of hundreds, for example.
 - The convolution must have stride 1, no padding, dilation 1 and one group.
 - The pooling window must be square, with its stride equal to its size and no
   padding.
-- An image of the input, or a part of its channels, must fit a core's memory
-  twice, next to the weights for it and the sums of all positions. Large images
-  with many channels do not.
+- What a few rows of the result need of an image must fit a core's memory twice,
+  next to the weights for it. That depends on the rows of an image, not on its
+  columns: with 3 channels and 8 kernels of 3 x 3, pooled, they can be 336.
 
 `conv` and `maxpool` name what they get otherwise, and the error says so when
 an image does not fit.

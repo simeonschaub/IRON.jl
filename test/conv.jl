@@ -266,6 +266,25 @@ end
     for (image, kernel, C, p) in (((8, 8, 3), (5, 3), 1, 1), ((13, 9, 3), (1, 3), 1, 2), ((2, 2, 1), (2, 2), 1, 1), ((7, 3, 3), (5, 1), 3, 1))
         @test stage(image, kernel, C, p) isa Any
     end
+    @testset "images in strips" begin
+        tiles_of(s) = only(q for q in s.kernel.argtypes.parameters if q <: nt.Constant).parameters[2]
+        # An image that no core has room for is loaded in strips: a block of rows of the result has the
+        # columns that it needs, of which the last ones are the first of the next strip.
+        for (image, kernel, C, p) in (((64, 64, 3), (3, 3), 8, 2), ((65, 63, 3), (3, 3), 8, 1), ((67, 70, 2), (4, 5), 5, 3), ((32, 32, 16), (3, 3), 32, 2), ((128, 128, 1), (3, 3), 4, 1))
+            tiles = tiles_of(stage(image, kernel, C, p))
+            @test tiles.strips && last(tiles.image) == last(tiles.positions) + last(kernel) - 1
+            @test tiles.blocks * last(tiles.positions) >= (image[2] - kernel[2] + 1) ÷ p * p
+        end
+        # A form of whole images can pass by its sizes and have no room next to what else a core holds.
+        @test tiles_of(stage((62, 62, 3), (3, 3), 8, 2)).strips
+        # Of one that fits, no tiles are strips, whatever these would take.
+        for (image, kernel, C, p) in (((50, 50, 3), (3, 3), 8, 2), ((28, 28, 1), (5, 5), 6, 2), ((14, 14, 64), (3, 3), 64, 1), ((6, 6, 16), (5, 5), 16, 2))
+            @test !tiles_of(stage(image, kernel, C, p)).strips
+        end
+        # The rows of an image are what limits it.
+        @test tiles_of(stage((336, 336, 3), (3, 3), 8, 2; N = 2)).strips
+        @test_throws "a core has no room for the tile kernel of images of 352 x 352 x 3" stage((352, 352, 3), (3, 3), 8, 2; N = 2)
+    end
 end
 
 @testset "the forms of a convolution" begin
@@ -299,8 +318,9 @@ end
         end
     end
     # Why there is no call: no tiles fit a core, or no kernel compiles.
-    found, _, planning, read = forms((64, 64, 3), (3, 3), 8, 2, relu)
-    @test isempty(found) && occursin("no such parts fit the 65536 bytes", IRON.conv_problem(planning, read.info, found, read.types))
+    found, _, planning, read = forms((384, 384, 3), (3, 3), 8, 2, relu)
+    @test isempty(found) && isempty(IRON.conv_forms(read.info, typemax(Int); strips = true))
+    @test occursin("no such parts fit the 65536 bytes", IRON.conv_problem(planning, read.info, found, read.types))
     found, call, planning, read = forms((8, 8, 1), (3, 3), 4, 1, relu)
     wrong = IRON.ConvForm(merge(first(found).tiles, (; flipped = nothing)), first(found).grid)
     @test call(wrong) === nothing && occursin("with its function compiles: IRON: ", IRON.conv_problem(planning, read.info, [wrong], read.types))
@@ -428,9 +448,9 @@ end
         end
     end
     @test launch_ranges(pair) == [1:2]
-    # A convolution whose images do not fit a core in parts of their channels is an error.
-    let x = host_array(BFloat16, 128, 128, 1, 2), w = host_array(BFloat16, 3, 3, 1, 4), y = host_array(BFloat16, 126, 126, 4, 2)
-        @test_throws "For images of 128 x 128 x 1 and weights of 3 x 3 x 1 x 4 no such parts fit the 65536 bytes of a core" IRON.launches_of(
+    # A convolution whose images do not fit a core in strips is an error.
+    let x = host_array(BFloat16, 2048, 64, 1, 2), w = host_array(BFloat16, 3, 3, 1, 4), y = host_array(BFloat16, 2046, 62, 4, 2)
+        @test_throws "For images of 2048 x 64 x 1 and weights of 3 x 3 x 1 x 4 no such parts fit the 65536 bytes of a core" IRON.launches_of(
             statements_of(() -> @fuse y .= BFloat16.(conv(x, w)))
         )
     end

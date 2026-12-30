@@ -27,6 +27,8 @@ The planner makes the kernel in three steps (`fused_convolution` in `src/fuse/ch
 
 1. [`conv_forms`](@ref) lists the tiles and grids whose sizes fit a core's memory: whole images,
    in blocks of rows of the result; parts of the channels of an image; several small images.
+   Only where none of these has a call, it lists those that load an image in strips, one for
+   each block of rows of the result.
 2. [`conv_time`](@ref) estimates what a launch takes with each.
 3. The first by that estimate whose kernel compiles, with the function of the stage, and
    whose code fits a core is the call.

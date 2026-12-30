@@ -599,9 +599,17 @@ end
 # least by the estimate.
 function fused_convolution(planning, info::StageInfo, types, limit::Int; alone::Bool = true)
     seconds(form) = conv_time(planning, info, form; alone)
+    calls_of(forms) = picked_calls(planning, one_call_choices(form -> conv_call(planning, info, form, types; alone), forms; seconds))
     forms = conv_forms(info, limit)
-    calls = picked_calls(planning, one_call_choices(form -> conv_call(planning, info, form, types; alone), forms; seconds))
+    calls = calls_of(forms)
     calls === nothing || return calls
+    # In strips only where no tiles of whole images do: a launch that has no room for them is two launches.
+    if limit == typemax(Int) || calls_of(conv_forms(info, typemax(Int))) === nothing
+        strips = conv_forms(info, limit; strips = true)
+        calls = calls_of(strips)
+        calls === nothing || return calls
+        append!(forms, strips)
+    end
     return @refused planning conv_problem(planning, info, sort!(forms; by = seconds, alg = MergeSort), types)
 end
 
