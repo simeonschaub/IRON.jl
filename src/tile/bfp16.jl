@@ -229,8 +229,9 @@ const BFP16_EDGE_PROBLEM = "the tiles of a `BFP16Array` are padded with zeros pa
 
 @inline function eachtile(
         a::BFP16TileArray{Dim}, shape::NTuple{2, Integer};
-        step::NTuple{2, Integer} = shape, padding_mode = PaddingMode.Zero, edge = :pad, hold::Integer = 0,
+        step::NTuple{2, Integer} = shape, padding_mode = PaddingMode.Zero, edge = :pad, hold::Integer = 0, unsupported...,
     ) where {Dim}
+    check_view_keywords(values(unsupported))
     dims, steps, ends = map(Int, shape), map(Int, step), edges(edge, Val(2))
     (hold == 0 && padding_mode === PaddingMode.Zero && ends === (:pad, :pad)) || kernel_problem(BFP16_EDGE_PROBLEM)
     (all(>(0), dims) && all(>(0), steps) && dims[Dim] % 8 == 0 && dims[3 - Dim] % 16 == 0 && steps[Dim] % 8 == 0 && steps[3 - Dim] % 16 == 0) ||

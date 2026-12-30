@@ -229,14 +229,15 @@ The tiles of `shape` along `axis` of `A`: `cld(size(A, axis), shape[axis])`.
 # of which means anything on the NPU.
 @inline check_keywords(::@NamedTuple{}) = nothing
 @inline check_keywords(::NamedTuple) = kernel_problem(
-    "`nt.load` and `nt.store` take `index`, `shape`, `tile` and `padding_mode` of cuTile.jl's keywords, `edge`, \
-    for a load of an array `order` and `hold`, for a store `overlap`, and no other: there are no hints for a transfer. The tiles of `nt.eachtile` have the \
+    "`nt.load` and `nt.store` take `index`, `shape`, `tile` and `padding_mode` of cuTile.jl's keywords, \
+    `edge`, and no other but `order` and `hold` for a load of an array, and `overlap` for a store: IRON has no \
+    hints for a transfer, such as `latency`. The tiles of `nt.eachtile` have the \
     `padding_mode`, the `edge` and the `hold` it is given"
 )
 @inline check_view_keywords(::@NamedTuple{}) = nothing
 @inline check_view_keywords(::NamedTuple) = kernel_problem(
     "`nt.eachtile` takes `step` and `padding_mode` of cuTile.jl's keywords, `edge` and `hold`, and no other: \
-    there are no hints for a transfer"
+    IRON has no hints for a transfer, such as `latency`"
 )
 
 @inline padding(mode::PaddingMode.T) = mode
@@ -328,10 +329,11 @@ otherwise the tiles are sent as without it. The report says which.
 """
 @inline function load(
         a::TileArray{T, N}, index, shape::NTuple{N, Integer};
-        order::Union{Nothing, NTuple{N, Integer}} = nothing,
+        order = nothing,
         padding_mode = PaddingMode.Zero, edge = :pad, hold::Integer = 0, unsupported...,
     ) where {T, N}
     check_keywords(values(unsupported))
+    order === nothing || is_order(Val(map(Int, shape)), Val(order)) || kernel_problem(ORDER_PROBLEM)
     order === nothing && return loaded(a, tile_index(index), shape, padding_mode, edge, hold)
     into = Val(map(Int, order))
     return permutedims(loaded(a, reordered(tile_index(index), into), reordered(shape, into), padding_mode, edge, hold), order)
@@ -340,11 +342,14 @@ end
     dims, mode, ends = map(Int, shape), padding(padding_mode), edges(edge, Val(N))
     return load_tile(a, Val(dims), Val(dims), Val(padding(mode, ends)), Val(ends), Val(Int(hold)), index...)
 end
-# What `order` puts at dimension `d` of a tile, at dimension `order[d]` again.
-@generated function reordered(x::NTuple{N, Any}, ::Val{order}) where {N, order}
-    isperm(order) || return :(kernel_problem("`order` is a permutation of the dimensions of the array"))
-    return Expr(:tuple, (:(x[$d]) for d in invperm(order))...)
-end
+const ORDER_PROBLEM = "`order` is a constant permutation of the dimensions of the array, such as `(2, 1)`, for a tile of \
+    which at most two dimensions have more than one element"
+@generated is_order(::Val{shape}, ::Val{order}) where {shape, order} =
+    order isa Tuple{Vararg{Integer}} && length(order) == length(shape) && isperm(order) && count(>(1), shape) <= 2
+# `x`, given for the dimensions of the tile, for those of the array.
+@generated reordered(x::NTuple{N, Any}, ::Val{order}) where {N, order} = Expr(:tuple, (:(x[$d]) for d in invperm(order))...)
+@inline load(a::TileArray, index, shape::Tuple; options...) =
+    kernel_problem("the `shape` of a load has a size for every dimension of the array: write `1` for those that a tile has one element of")
 @inline function load(
         v::TiledView{A, Shape, Step, Padding, Edge, Hold}, index; unsupported...,
     ) where {A, Shape, Step, Padding, Edge, Hold}
@@ -423,6 +428,9 @@ eachtile(::IRON.NPUArray, rest...; options...) = throw(HostCall("nt.eachtile"))
 
 # --- tiles as values --------------------------------------------------------------------
 
+# The integers that a core has vectors of.
+const CoreInteger = Union{Int8, UInt8, Int16, UInt16, Int32, UInt32}
+
 # The lanes of the vectors that the functions of whole tiles here compute with.
 const TILE_LANES = 16
 
@@ -497,25 +505,47 @@ Base.Experimental.@overlay IRONMethodTable @inline Base.fill(x, dims::NTuple{N, 
 
 """
     nt.arange(n; dtype = Int32, start = 1, step = 1) -> Tile
+    nt.arange((n,); ...) -> Tile
 
 The numbers `start`, `start + step` and so on as a tile of `n` elements of type
-`dtype`, as in cuTile.jl. `n` is a constant; `start` and `step` may be computed.
+`dtype`, as in cuTile.jl: an integer of up to 32 bits, `Float32` or `BFloat16`.
+`n` is a constant; `start` and `step` may be computed. Where one of them is a float, it has
+to be a number of type `dtype`, and an integer keeps the low bits that `dtype` holds.
 A core writes the elements one by one, so make such a tile before a loop, not in it.
 
     nt.arange(32)                                   # 1:32, of `Int32`
     reshape(nt.arange(32; start = 0), 1, 32)        # 0:31 as a row
-    nt.arange(64; dtype = Float32, step = 0.5f0)    # converted by a broadcast, so 16, 32, ... elements
+    nt.arange(20; dtype = Float32, step = 0.5f0)    # 1.0f0:0.5f0:10.5f0
 """
-@inline arange(n::Integer; dtype::Type = Int32, start::Number = 1, step::Number = 1) = counted(dtype, Int(n), start, step)
-@inline function counted(::Type{Int32}, n::Int, start::Integer, step::Integer)
-    t = Tile{Int32}(undef, n)
+@inline arange((n,)::Tuple{Integer}; options...) = arange(n; options...)
+@inline function arange(n::Integer; dtype::Type = Int32, start::Number = 1, step::Number = 1)
+    dtype <: Union{CoreInteger, Float32, BFloat16} ||
+        kernel_problem("the `dtype` of `nt.arange` is an integer type of up to 32 bits, `Float32` or `BFloat16`")
+    (holds(dtype, start) && holds(dtype, step)) || kernel_problem(
+        "`start` and `step` of `nt.arange` are numbers of type `dtype`: write `0.1f0` for the `Float32` that is nearest \
+        to 0.1, and give a `dtype` of floats where the numbers are no integers"
+    )
+    return counted(dtype, Int(n), counting_number(dtype, start), counting_number(dtype, step))
+end
+@inline function counted(::Type{T}, n::Int, start::Integer, step::Integer) where {T <: Integer}
+    t = Tile{T}(undef, n)
     for i in 1:n
-        t[i] = (start + (i - 1) * step) % Int32
+        t[i] = (start + (i - 1) * step) % T
     end
     return t
 end
-@inline counted(::Type{T}, n::Int, start::Integer, step::Integer) where {T} = T.(counted(Int32, n, start, step))
-@inline counted(::Type{T}, n::Int, start::Number, step::Number) where {T} = T.(counted(Int32, n, 0, 1)) .* step .+ start
+# As a row, whose number of elements may be any.
+@inline counted(::Type{T}, n::Int, start::Float32, step::Float32) where {T} =
+    reshape(T.(Float32.(reshape(counted(Int32, n, 0, 1), 1, n)) .* step .+ start), n)
+
+# Whether `T` has the number `x`, as far as `nt.arange` checks it.
+@inline holds(::Type, x) = true
+@inline holds(::Type{T}, x::AbstractFloat) where {T <: Integer} = isinteger(x) && typemin(T) <= x <= typemax(T)
+@inline holds(::Type{<:AbstractFloat}, x::Float64) = Float32(x) == x
+# What the numbers of a tile of `T` are computed from.
+@inline counting_number(::Type{<:Integer}, x::Integer) = x
+@inline counting_number(::Type{T}, x) where {T <: Integer} = unsafe_trunc(T, x)
+@inline counting_number(::Type, x) = Float32(x)
 
 # copyto!(dest::Tile, src::Tile) -> dest
 #
@@ -1055,8 +1085,10 @@ ruled_type(::Type{T}, ::Type{U}, rest::Type...) where {T, U} = same_kind(T, U) ?
 @inline ruled_scalar(x::Number, eltypes::Tuple) = scalar_as(ruled_type(typeof(x), eltypes...), x)
 @inline scalar_as(::Type{T}, x::T) where {T} = x
 @inline scalar_as(::Type{U}, x) where {U} = convert(U, x)
-# A core cannot throw, so an `Int` that is computed, as from `nt.bid`, keeps its low bits.
-@inline scalar_as(::Type{Int32}, x::Int64) = x % Int32
+# A core cannot throw, so an integer that is computed, as from `nt.bid`, keeps its low bits. A
+# constant is no different here, so one that does not fit is not found either.
+@inline scalar_as(::Type{U}, x::Int64) where {U <: CoreInteger} = x % U
+@inline scalar_as(::Type{U}, x::Int32) where {U <: Union{Int8, UInt8, Int16, UInt16}} = x % U
 @inline scalar_as(::Type{BFloat16}, x::Float32) = Splat{BFloat16, Float32}(x)
 @inline scalar_as(::Type{BFloat16}, x::Float64) = Splat{BFloat16, Float32}(Float32(x))
 @inline scalar_as(::Type{Float32}, x::BFloat16) = Splat{Float32, BFloat16}(x)

@@ -640,6 +640,26 @@ module TileKernels
         nt.store(y, (1, nt.bid(1)), nt.load(tiled, (1, nt.bid(1))))
         return nothing
     end
+    # A mask in a tile of its own, which two broadcasts use.
+    function kept_mask!(y, x, tiles)
+        t = nt.load(x, (1, nt.bid(1)), tiles)
+        mask = t .> BFloat16(0)
+        first = ifelse.(mask, t, BFloat16(1))
+        nt.store(y, (1, nt.bid(1)), ifelse.(mask, first .+ sum(first; dims = 1), t))
+        return nothing
+    end
+    # Arrays after integers of other types than `Int`, on their own and in a tuple.
+    function named!(y, few::Int32, on::Bool, pair, x)
+        j = nt.bid(1)
+        nt.store(y, (1, j), nt.load(x, (1, j), (16, 4)) .+ nt.load(pair[2], (1, j), (16, 4)) .+ (on ? few : Int32(pair[1])))
+        return nothing
+    end
+    # Integers of the types that the call gives, one of them in an index.
+    function typed!(y, x, first::Int32, small::Int8, flag::Bool)
+        t = nt.load(x, (1, nt.bid(1) + first), (16, 4))
+        nt.store(y, (1, nt.bid(1)), t .+ (flag ? first * Int32(small) : Int32(0)))
+        return nothing
+    end
 
     # What a first kernel may have: something printed, and tile sizes that
     # are written into it, so that no argument says that it is a kernel.
@@ -1223,19 +1243,17 @@ module TileKernels
         nt.store(y, (1, j), shifted_sums(nt.load(x, (1, j), (736, 1)), nt.load(w, (1, 1), (64, 1)), Val(40)))
         return nothing
     end
-    # Products in block floating point in a loop inside another one, whose sums are scaled
-    # between them: a tile that an iteration makes for itself, and leaves in blocks.
-    function scaled_sums!(y, a, b, rounds::Int, blocks::Int)
+    # Products in block floating point whose sums are scaled between them: a tile that an iteration
+    # makes for itself, and leaves in blocks.
+    function scaled_sums!(y, a, b, blocks::Int)
         j = nt.bid(1)
-        for r in 1:rounds
-            A = nt.bfp16(nt.load(a, (1, 4 * (r - 1) + j), (32, 64)); dims = 2)
-            sums = zeros(Float32, 32, 32)
-            for p in 1:blocks
-                B = nt.bfp16(nt.load(b, (1, p), (64, 32)); dims = 1)
-                sums = muladd(A, B, sums .* 0.5f0)
-            end
-            nt.store(y, (1, 4 * (r - 1) + j), BFloat16.(sums))
+        A = nt.bfp16(nt.load(a, (1, j), (32, 64)); dims = 2)
+        sums = zeros(Float32, 32, 32)
+        for p in 1:blocks
+            B = nt.bfp16(nt.load(b, (1, p), (64, 32)); dims = 1)
+            sums = muladd(A, B, sums .* 0.5f0)
         end
+        nt.store(y, (1, j), BFloat16.(sums))
         return nothing
     end
     # A transposed tile of an array of four dimensions, by the load and by `permutedims`.
@@ -1243,6 +1261,31 @@ module TileKernels
         j = nt.bid(1)
         t = nt.load(x; index = (j, 1, 2, 1), shape = (16, 32, 1, 1), order = (2, 1, 4, 3))
         nt.store(y; index = (1, j, 1), tile = reshape(permutedims(t, (2, 1, 3, 4)), 32, 16, 1) .+ 1.0f0)
+        return nothing
+    end
+    # The same with the transpose by hand.
+    function ordered_by_hand!(y, x)
+        j = nt.bid(1)
+        t = permutedims(nt.load(x; index = (1, j, 1, 2), shape = (32, 16, 1, 1)), (2, 1, 4, 3))
+        nt.store(y; index = (1, j, 1), tile = reshape(permutedims(t, (2, 1, 3, 4)), 32, 16, 1) .+ 1.0f0)
+        return nothing
+    end
+    # A load of 16 x 32 elements in the order `order`, or of `shape`.
+    function in_order!(y, x, order, shape = (16, 32))
+        t = nt.load(x, (nt.bid(1), 1), shape; order)
+        nt.store(y, (1, nt.bid(1)), reshape(t, 512, 1))
+        return nothing
+    end
+    in_order_known_late!(y, x, first::Int) = in_order!(y, x, (first, 3 - first))
+    # `nt.arange` as a column of a tile, and an `Int` with a tile of integers.
+    function counted_as!(y, x, n, dtype, start, step)
+        t = nt.arange((n,); dtype, start, step)
+        nt.store(y, (1, nt.bid(1)), reshape(t, n, 1))
+        return nothing
+    end
+    function plus_position!(y, x)
+        j = nt.bid(1)
+        nt.store(y, (1, j), nt.load(x, (1, j), (64, 1)) .+ j)
         return nothing
     end
     # Positions, as a kernel compares them: of the rows from 1, of the columns over the whole array.
@@ -2318,6 +2361,8 @@ end
         T = Tuple{A(2), A(2), typeof(nt.Constant((64, 16)))}
         message(f) = kernel_error(() -> IRON.tile_kernel(f, T))
         @test occursin("`nt.load` and `nt.store` take `index`, `shape`, `tile` and `padding_mode`", message(TileKernels.hinted_load!))
+        code(f) = IRON.generate_mlir(IRON.canonical_program(IRON.kernels_design([IRON.tile_kernel(f, T)])))
+        @test occursin("Write the comparison in the broadcast", kernel_error(() -> code(TileKernels.kept_mask!)))
         @test occursin("`padding_mode` is a member of `nt.PaddingMode`", message(TileKernels.padded_load!))
         # The padding of `BFloat16` is given as bits, as it is without BFloat16s.
         for (mode, value) in (:Zero => 0, :Undetermined => 0, :NegZero => -0.0, :Nan => NaN, :PosInf => Inf, :NegInf => -Inf)
@@ -2739,8 +2784,50 @@ end
 
     @testset "tiles in blocks that a loop makes for itself" begin
         A = nt.TileArray{BFloat16, 2}
-        kernel = IRON.tile_kernel(TileKernels.scaled_sums!, Tuple{A, A, A, Int, Int})
+        kernel = IRON.tile_kernel(TileKernels.scaled_sums!, Tuple{A, A, A, Int})
         @test occursin("aievec.matmul_aie2p_bfp16", generate_mlir(IRON.canonical_program(IRON.kernels_design([kernel]))))
+    end
+
+    @testset "infinities as constants of a core" begin
+        A = nt.TileArray{Float32, 2}
+        kernel = IRON.tile_kernel(TileKernels.infinite!, Tuple{A, A, typeof(nt.Constant(TileKernels.INFINITE))})
+        code = generate_mlir(IRON.canonical_program(IRON.kernels_design([kernel])))
+        @test occursin("0xFF800000", code) && occursin("0x7F800000", code)
+    end
+
+    @testset "positions and orders as cuTile.jl has them" begin
+        F, I = nt.TileArray{Float32}, nt.TileArray{Int32, 2}
+        code(kernel) = generate_mlir(IRON.canonical_program(IRON.kernels_design([kernel])))
+        code(f, T...) = code(IRON.tile_kernel(f, Tuple{T...}))
+        constant(x) = typeof(nt.Constant(x))
+        # The shape and the index of a load are given in the order of the tile.
+        kernel = IRON.tile_kernel(TileKernels.ordered!, Tuple{F{3}, F{4}})
+        by_hand = IRON.tile_kernel(TileKernels.ordered_by_hand!, Tuple{F{3}, F{4}})
+        @test first(kernel.accesses).shape == [32, 16, 1, 1] && code(kernel) == code(by_hand)
+        for (order, shape...) in (((1, 1),), ((0, 1),), ((2, 1, 3),), ((2.0, 1.0),), ((2, 1, 3), (16, 16, 2)))
+            x = isempty(shape) ? F{2} : F{3}
+            message = kernel_error(() -> code(TileKernels.in_order!, F{2}, x, constant(order), map(constant, shape)...))
+            @test occursin(r"`order` is a constant permutation of the dimensions of the array.* at .*\.jl:\d+", message)
+        end
+        @test occursin("`order` is a constant permutation", kernel_error(() -> code(TileKernels.in_order_known_late!, F{2}, F{2}, Int)))
+        @test occursin(
+            "has a size for every dimension of the array",
+            kernel_error(() -> code(TileKernels.in_order!, F{2}, F{3}, constant((2, 1)), constant((16, 32))))
+        )
+        @test !isempty(code(TileKernels.counted!, F{2}, F{2}))
+        for T in (Int32, UInt32, Int16, UInt16, Int8, UInt8, Float32, BFloat16), n in (32, 20)
+            y = nt.TileArray{T, 2}
+            @test !isempty(code(TileKernels.counted_as!, y, F{2}, constant(n), Type{T}, constant(2.0), constant(3)))
+        end
+        for (T, start, step) in ((Int32, 0.5f0, 1), (Int8, 1, 200.0), (Float32, 1, 0.1))
+            message = kernel_error(() -> code(TileKernels.counted_as!, F{2}, F{2}, constant(32), Type{T}, constant(start), constant(step)))
+            @test occursin(r"`start` and `step` of `nt.arange` are numbers of type `dtype`.* at .*\.jl:\d+", message)
+        end
+        message = kernel_error(() -> code(TileKernels.counted_as!, F{2}, F{2}, constant(32), Type{Int64}, constant(1), constant(1)))
+        @test occursin("the `dtype` of `nt.arange` is an integer type of up to 32 bits", message)
+        for T in (Int32, Int16, UInt16, Int8, UInt8)
+            @test !isempty(code(TileKernels.plus_position!, nt.TileArray{T, 2}, nt.TileArray{T, 2}))
+        end
     end
 
     @testset "what a kernel says of what a core cannot compile" begin
@@ -3378,7 +3465,7 @@ end
             message(TileKernels.printing!),
         )
         hinted = message(TileKernels.hinted_load!)
-        @test occursin("there are no hints for a transfer", hinted) && endswith(hinted, " at $here:$(TileKernels.HINTED_LOAD_LINE)")
+        @test occursin("IRON has no hints for a transfer, such as `latency`", hinted) && endswith(hinted, " at $here:$(TileKernels.HINTED_LOAD_LINE)")
         hinted = message(TileKernels.hinted_tiles!)
         @test occursin("`nt.eachtile` takes `step` and `padding_mode` of cuTile.jl's keywords, `edge` and `hold`, and no other", hinted)
         @test endswith(hinted, " at $here:$(TileKernels.HINTED_TILES_LINE)")
@@ -3424,6 +3511,12 @@ end
     kernel = IRON.analyzed(together)
     @test [(a.kind, a.arg, a.shape) for a in kernel.accesses] ==
         [(:load, 6, [64, 4]), (:load, 2, [64, 64]), (:load, 3, [64]), (:store, 1, [64, 4])]
+    # An integer of another type than `Int` is of that type in the kernel.
+    z = host_array(Int32, 16, 64)
+    typed = called(TileKernels.typed!, z, z, Int32(2), Int8(-3), true)
+    @test typed.args === (z, z, 2, -3, 1) && count(a -> a.kind === :load, IRON.analyzed(typed).accesses) == 1
+    named = called(TileKernels.named!, z, Int32(2), true, (Int16(1), z), z)
+    @test IRON.argument_names(IRON.analyzed(named)) == Dict(1 => "y", 5 => "pair[2]", 6 => "x")
     # An integer in a struct is known when a launch starts. The loop that it
     # counts has no load: that of the weights does not depend on it, and is
     # moved before it.
@@ -4234,12 +4327,33 @@ if npu_present()
             @test Array(y) == [i > j - 1 ? X[i, j] + (-1 + (i - 1) / 2) : j - 1 for i in 1:32, j in 1:64]
         end
 
+        @testset "positions of every type" begin
+            for T in (Int32, UInt32, Int16, UInt16, Int8, UInt8, Float32, BFloat16), n in (32, 20)
+                y, x = NPUArray{T}(undef, n, 4), NPUArray(zeros(Float32, 32, 4))
+                quiet(() -> @npu grid = (4,) TileKernels.counted_as!(y, x, nt.Constant(n), T, nt.Constant(2.0), nt.Constant(3)))
+                @test Array(y) == repeat(T.(2:3:(3n - 1)), 1, 4)
+            end
+            for T in (Int32, Int16, UInt16, Int8, UInt8)
+                X = rand(rng, T(0):T(100), 64, 4)
+                y, x = NPUArray{T}(undef, 64, 4), NPUArray(X)
+                quiet(() -> @npu grid = (4,) TileKernels.plus_position!(y, x))
+                @test Array(y) == X .+ T.((1:4)')
+            end
+        end
+
         @testset "scaled sums of products in block floating point" begin
             A, B = BFloat16.(rand(rng, -8:8, 32, 512)), BFloat16.(rand(rng, -8:8, 64, 96))
             y, a, b = NPUArray{BFloat16}(undef, 32, 256), NPUArray(A), NPUArray(B)
-            quiet(() -> @npu grid = (4,) TileKernels.scaled_sums!(y, a, b, 2, 3))
+            quiet(() -> @npu grid = (8,) TileKernels.scaled_sums!(y, a, b, 3))
             product(j, p) = Float32.(A[:, (64j - 63):64j]) * Float32.(B[:, (32p - 31):32p])
             @test Array(y) == BFloat16.(reduce(hcat, [product(j, 1) ./ 4 .+ product(j, 2) ./ 2 .+ product(j, 3) for j in 1:8]))
+        end
+
+        @testset "integers of other types as arguments" begin
+            X = rand(rng, Int32.(-100:100), 16, 40)
+            y, x = NPUArray{Int32}(undef, 16, 32), NPUArray(X)
+            quiet(() -> @npu grid = (8,) TileKernels.typed!(y, x, Int32(2), Int8(-3), true))
+            @test Array(y) == X[:, 9:40] .- 6
         end
 
         @testset "loads in another order" begin

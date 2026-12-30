@@ -169,7 +169,8 @@ nt.candidates(dense!, y, W, x, b;
 
 - `NPUArray`s, which it sees as [`nt.TileArray`](@ref)s;
 - integers and `Float32` numbers, which are sent to the cores with each
-  launch, so one compiled kernel runs with any values;
+  launch, so one compiled kernel runs with any values. An integer has the type
+  in the kernel that it has in the call;
 - functions, and `nt.Constant(x)`, whose value is part of the kernel's type;
 - structs, tuples and `NamedTuple`s of these. A struct needs
   `Adapt.@adapt_structure Layer` (from Adapt.jl), which turns its `NPUArray`s
@@ -207,7 +208,7 @@ its arguments as they are.
 | [`nt.muladd_rounded`](@ref)`(a, b, c; shift)` | `c + a * b / 2^shift` for `Int8` matrices, with sums of `Int8` or `Int16` that every call rounds and limits: larger tiles for large products, at the cost of exactness |
 | [`nt.bfp16`](@ref)`(a; dims)` | a `BFloat16` matrix rounded to block floating point, a factor of products that are several times as fast and off by about 1% (see [Products in block floating point](@ref)) |
 | `a * b` | the product of a `BFloat16` matrix and a matrix or a vector, as `BFloat16` |
-| `f.(a, b, ...)` | a broadcast. Operands are tiles of the result's shape, of one column, of one row, or numbers. A number takes the element type of the tile it is with: `t .* 2.0f0` of a `BFloat16` tile is `BFloat16`, and an `Int` such as `nt.bid(1)` with a tile of `Int32` keeps its low 32 bits. The result has a multiple of 16 rows, or one row, whose elements are computed one by one if they fill no whole vectors |
+| `f.(a, b, ...)` | a broadcast. Operands are tiles of the result's shape, of one column, of one row, or numbers. A number takes the element type of the tile it is with: `t .* 2.0f0` of a `BFloat16` tile is `BFloat16`, and an `Int` such as `nt.bid(1)` with a tile of integers keeps the low bits that they have. The result has a multiple of 16 rows, or one row, whose elements are computed one by one if they fill no whole vectors |
 | `a + b`, `a - b`, `-a`, `a * s`, `a / s`, `map(f, a, b...)` | the broadcast each is, for a number `s` |
 | `T.(a)`, `convert(Tile{T}, a)` | the elements converted |
 | [`nt.rsqrt`](@ref)`.(a)` | `1 / sqrt(x)` of `Float32` elements |
@@ -661,8 +662,9 @@ the NPU unchanged, though, because the cores have no access to the arrays.
 | indices | any value | sums of constant multiples of `nt.bid`s, loop counters and values known at launch; no `gather`, `scatter` or atomic operations |
 | stores of two blocks into one element | undefined | an error when the launch starts, which names the element and both grid points; allowed with `overlap = true` or `edge = :overlap`, where both have to store the same value |
 | `muladd(a, b, c)`, `a * b` | any element type | `BFloat16` with a `Float32` sum, in multiples of 16 rows; `Int8` with an `Int32` sum |
-| `order` of a load | changes how the array is read | the core permutes the tile, as `permutedims` |
+| `order` | of loads, stores and `eachtile`; changes how an array is read | of a load of an array only, for a tile with at most two dimensions of more than one element, as `permutedims`, which the core does after the tile arrives |
+| `shape` of a load | may leave out the last dimensions | has every dimension of the array |
+| `nt.bid`, loop counters | `Int32` | `Int`, which takes the type of a tile of integers that it is with |
 | masks | tiles of `Bool` | comparisons in the broadcast that uses them: a core cannot store a tile of `Bool` |
-| integer arguments | of their type | `Int` |
-| hints such as `latency` | yes | none: leave them out |
+| hints such as `latency` | yes | none, and an error: leave them out |
 | limits | those of a GPU | 15 arrays, 64 KiB of data and 16 KiB of code in a core ([Limits of a launch](@ref)) |
