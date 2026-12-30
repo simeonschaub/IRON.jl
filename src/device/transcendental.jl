@@ -250,14 +250,14 @@ function Base.tanh(x::Vec{N, Float32}) where {N}
     t = limited_expm1(a + a)
     # The quotient is above one by its error for some `x`.
     quotient = min(bits_of(t * inv(t + 2.0f0)), bits_of(x, 1.0f0))
-    return with_sign(vreinterpret(Vec{N, Float32}, quotient), x)
+    return copysign(vreinterpret(Vec{N, Float32}, quotient), x)
 end
 
 # `1 - 2 / (exp(2a) + 1)` of the magnitude `a` of `x`, with its sign.
 function fast_tanh(x::Vec{N, Float32}) where {N}
     a = limited_magnitude(x, TANH_LIMIT)
     half = inv(limited_exp(a + a) + 1.0f0)
-    return with_sign(1.0f0 - (half + half), x)
+    return copysign(1.0f0 - (half + half), x)
 end
 fast_tanh(x::Vec{N, BFloat16}) where {N} = tanh(x)
 
@@ -479,7 +479,7 @@ function erf(x::Vec{N, Float32}) where {N}
     value = ifelse(vlt(bits_of(u), bits_of(x, ERF_SPLIT)), near, far)
     # Exactly one from the limit on, and no more than one below it.
     value = ifelse(vlt(bits_of(u), bits_of(x, ERF_LIMIT)), value, 1.0f0)
-    return with_sign(vreinterpret(Vec{N, Float32}, min(bits_of(value), bits_of(x, 1.0f0))), x)
+    return copysign(vreinterpret(Vec{N, Float32}, min(bits_of(value), bits_of(x, 1.0f0))), x)
 end
 erfc(x::Vec{N, Float32}) where {N} = 1.0f0 - erf(x)
 
@@ -556,7 +556,7 @@ with `e = exp(abs(x))`.
 """
 function Base.sinh(x::Vec{N, Float32}) where {N}
     t = limited_expm1(limited_magnitude(x, HYPERBOLIC_LIMIT))
-    return with_sign(t * (halved(inv(t + 1.0f0)) + 0.5f0), x)
+    return copysign(t * (halved(inv(t + 1.0f0)) + 0.5f0), x)
 end
 function Base.cosh(x::Vec{N, Float32}) where {N}
     e = limited_exp(limited_magnitude(x, HYPERBOLIC_LIMIT))
@@ -582,7 +582,7 @@ or a NaN.
 function Base.asinh(x::Vec{N, Float32}) where {N}
     a = abs(x)
     square = a * a
-    return with_sign(log1p(a + square * inv(sqrt(square + 1.0f0) + 1.0f0)), x)
+    return copysign(log1p(a + square * inv(sqrt(square + 1.0f0) + 1.0f0)), x)
 end
 function Base.acosh(x::Vec{N, Float32}) where {N}
     t = x - 1.0f0
@@ -638,7 +638,7 @@ function Base.atan(y::Vec{N, Float32}, x::Vec{N, Float32}) where {N}
     angle = odd_polynomial(small * inv(large), ATAN_POLY)
     angle = ifelse(vlt(side, height), Float32(pi / 2) - angle, angle)
     angle = ifelse(vlt(zero(side), bits_of(-x)), Float32(pi) - angle, angle)
-    return with_sign(angle, y)
+    return copysign(angle, y)
 end
 Base.atan(x::Vec{N, Float32}) where {N} = atan(x, one(x))
 Base.asin(x::Vec{N, Float32}) where {N} = within_one(atan(x, other_leg(x)), x)

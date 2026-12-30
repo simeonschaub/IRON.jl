@@ -202,7 +202,8 @@ except for the sign of a zero.
 | function | 16 lanes of `Float32` | `BFloat16` lanes |
 |:---------|:----------------------|:-----------------|
 | `-x` | the unit's negation of an accumulator; exact | the same, 16 or 32 lanes |
-| `abs`, `copysign` | the larger or smaller of the bits of `x` and `-x`, as integers; exact | the same, 16 or 32 lanes |
+| `abs` | the larger of the bits of `x` and `-x`, as integers; exact | the same, 16 or 32 lanes |
+| `copysign` | operations on the bits; exact | the same, 16 or 32 lanes |
 | `sign` | selects by the integers ordered like the floats; a NaN gives `1` or `-1` | compares, 16 or 32 lanes; exact |
 | `<`, `<=`, `==`, `!=` with `ifelse` | compare integers that are ordered like the floats, select bits; a NaN is ordered by its bits | the unit's comparisons, 16 or 32 lanes; no `!=` |
 | `max`, `min`, `clamp` | integer `max` and `min` of the same integers; do not propagate a NaN | the unit's, 16 or 32 lanes |
@@ -273,8 +274,8 @@ whose `tanh` stays accurate.
 
 Four things differ from the host:
 
-- The negation of a zero is a positive zero, so nothing here gives a negative
-  zero.
+- The negation of a zero is a positive zero, and other functions may give a zero
+  of the other sign too. `copysign` keeps the sign.
 - The unit's arithmetic takes a subnormal number as zero. In a sum of `BFloat16`
   lanes it may count in part, so that the sum is off by up to `floatmin`.
   `tanh` of `BFloat16` lanes gives a zero of either sign for subnormal numbers,

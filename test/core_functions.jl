@@ -73,8 +73,10 @@ const FLOAT_FUNCTIONS = (
     (x, y) -> sign(x), (x, y) -> ifelse(x < y, x, 2y), (x, y) -> ifelse(x <= y, 2x, y), (x, y) -> ifelse(x == y, x, -y),
     (x, y) -> ifelse(isinf(x) | (x === y), y, -x),
 )
-# `isinf` and `isfinite`, of each float type.
-const CLASS_FUNCTIONS = ((x, y) -> ifelse(isinf(x), y, -x), (x, y) -> ifelse(isfinite(x), x, y))
+# `isinf`, `isfinite` and `copysign`, of each float type.
+const CLASS_FUNCTIONS = (
+    (x, y) -> ifelse(isinf(x), y, -x), (x, y) -> ifelse(isfinite(x), x, y), (x, y) -> copysign(x, y),
+)
 const FLOATS = Float32[0, -0.0, 1, -1, Inf, -Inf, NaN, 0.5, -0.5, 1.5, -1.5, 2.5, -2.5, 3.0f38, -1.0f-30, 8388609]
 const INTEGER_FUNCTIONS = (
     (x, y) -> -x, (x, y) -> abs(x), (x, y) -> sign(x), (x, y) -> flipsign(y, x), (x, y) -> x ÷ Int32(7), (x, y) -> x ÷ (y + Int32(1)), (x, y) -> x << (y % UInt32),
