@@ -224,6 +224,20 @@ for op in (:&, :|, :xor)
 end
 Base.:~(a::Vec{N, T}) where {N, T <: Integer} = xor(a, Vec{N, T}(~zero(T)))
 
+# Masks. The compiler of a core takes a mask from a comparison to a selection and has no code
+# for anything in between, as `arith.andi` or a `Bool` in all lanes. So masks are combined and
+# made as integers, 1 for `true`, of lanes that compare.
+mask_number(::Val{16}) = Int32
+mask_number(::Val) = Int16
+mask_numbers(a::Vec{N, Bool}) where {N} = (V = Vec{N, mask_number(Val(N))}; vselect(a, one(V), zero(V)))
+is_one(x::Vec) = vne(x, zero(x))
+mask_of(::Val{N}, b::Bool) where {N} = (I = mask_number(Val(N)); is_one(vbroadcast(Vec{N, I}, b % I)))
+Base.:&(a::Vec{N, Bool}, b::Vec{N, Bool}) where {N} = (y = mask_numbers(b); is_one(vselect(a, y, zero(y))))
+Base.:|(a::Vec{N, Bool}, b::Vec{N, Bool}) where {N} = (y = mask_numbers(b); is_one(vselect(a, one(y), y)))
+Base.xor(a::Vec{N, Bool}, b::Vec{N, Bool}) where {N} = vne(mask_numbers(a), mask_numbers(b))
+Base.:~(a::Vec{N, Bool}) where {N} = (x = mask_numbers(a); veq(x, zero(x)))
+Base.:!(a::Vec{N, Bool}) where {N} = ~a
+
 """
     rem(v::Vec{N,S}, T)
     v % T

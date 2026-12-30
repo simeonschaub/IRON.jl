@@ -1038,14 +1038,6 @@ function core_plan(kernel::TileKernel, streams::CoreStreams)
     for (op, n) in tiles
         n > 0 && (made_at[n] = op)
     end
-    for (op, n) in tiles
-        (n > 0 && eltype(scratch[n]) === Bool) && throw(
-            KernelError(
-                "a core cannot keep the tile of `Bool` made at $(kernel_line(ir, op)) in its memory. Write the comparison in the \
-                broadcast that uses it, as in `t .+ ifelse.(a .>= b, 0.0f0, -Inf32)`"
-            )
-        )
-    end
     spans = UnitRange{Int}[
         haskey(worked_at, n) ? (p = layout.position[worked_at[n]]; p:p) :
             tile_span(layout, made_at[n], class(RegionIR.result(ir, made_at[n])), roots, users, carriers)

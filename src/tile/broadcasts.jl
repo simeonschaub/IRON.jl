@@ -371,19 +371,21 @@ function merge_loops!(ir::RegionIR.IR, head::LaneLoop, second::LaneLoop)
     return nothing
 end
 
-# Remove the tile of the store `s` if nothing reads it: the store, the tile,
+# Remove the tile of the store `s` if nothing reads it.
+drop_unread!(ir::RegionIR.IR, s::RegionIR.Op) = drop_unread!(ir, viewed_tile(ir, accessed(ir, s)[1]), RegionIR.Op[s])
+
+# Remove `tile` if nothing reads it: the stores `writes` into it, the tile,
 # its views and what it is as the result of a broadcast. The tiles that the
 # result might have been kept in are what a broadcast computed from it may be
 # kept in instead.
-function drop_unread!(ir::RegionIR.IR, s::RegionIR.Op)
-    tile = viewed_tile(ir, accessed(ir, s)[1])
+function drop_unread!(ir::RegionIR.IR, tile::RegionIR.Value, writes::Vector{RegionIR.Op})
     d = RegionIR.def(ir, tile)
     (d isa RegionIR.ResultOf && RegionIR.kind(ir, d.op) == k"nputile.tile") || return false
     values, moves = stored_values(ir, tile)
     hints = Tuple{RegionIR.Op, RegionIR.Value}[]
     for v in values, use in RegionIR.uses(ir, v)
         u = use.op
-        u == s && continue
+        u in writes && continue
         u in moves && use.index == 1 && continue
         (called(ir, u) === tile_view && RegionIR.result(ir, u) in values) && continue
         if RegionIR.kind(ir, u) == k"nputile.move" && use.index >= 2 && !(u in moves)
@@ -415,7 +417,7 @@ function drop_unread!(ir::RegionIR.IR, s::RegionIR.Op)
         d = RegionIR.def(ir, v)
         d isa RegionIR.ResultOf && called(ir, d.op) === tile_view && push!(views, d.op)
     end
-    RegionIR.erase!(ir, RegionIR.Op[s; views; moves; RegionIR.def(ir, tile).op])
+    RegionIR.erase!(ir, RegionIR.Op[writes; views; moves; RegionIR.def(ir, tile).op])
     return true
 end
 

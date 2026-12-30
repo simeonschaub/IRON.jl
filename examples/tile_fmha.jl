@@ -8,7 +8,6 @@
 # | arrays `D x length x heads x batches` | `D x length x (heads * batches)`, reshaped by `fmha!` | an index is a sum of multiples of `nt.bid`s, without `cld` and `mod1` |
 # | `off_kv_h = cld(head_idx, QUERY_GROUP_SIZE)` | `off_kv_h = nt.bid(3)`, and `head_idx` is computed from it | the same |
 # | a causal kernel stops at the last block of keys that its tile of queries sees | at the last that one of the 4 tiles sees, `k_blocks`, with a launch of the kernel for every round (`fmha_rounds!`) | the four cores are sent the same blocks |
-# | one mask, a tile of `Bool` | two sums with `ifelse` | a core cannot store a tile of `Bool` |
 # | scores are masked, then scaled | the queries are scaled | once for all keys, and a product of `Float32` with `-Inf` is a NaN on a core |
 # | exponentials in `Float32` | in `BFloat16`, with sums in `Float32` | a core computes them in a third of the time; the relative error of the results is 0.2% to 0.6% for 128 to 4096 keys, the most where few keys have most of the weight, and 0.2% in `Float32` |
 # | `ct.@compiler_options`, `latency = ...` | none | there are no such hints |
@@ -32,8 +31,8 @@ function fmha_kernel(
     off_kv_h = nt.bid(3)
     head_idx = (off_kv_h - 1) * QUERY_GROUP_SIZE + nt.bid(2)
     qk_scale = qk_scale * INV_LOG_2                       # for `exp2`
-    offs_n_tile = reshape(nt.arange(TILE_N; start = 0), TILE_N, 1)
-    offs_m_tile = reshape(nt.arange(TILE_M; start = 0), 1, TILE_M)
+    offs_m_tile = reshape(nt.arange(TILE_M; start = 0), (1, TILE_M))
+    offs_n_tile = reshape(nt.arange(TILE_N; start = 0), (TILE_N, 1))
     k_seqlen = size(K, 2)
 
     for round in 1:rounds
@@ -57,8 +56,14 @@ function fmha_kernel(
 
             if (CAUSAL | !EVEN_K) & (j >= mask_start)
                 offs_n = j * TILE_N .+ offs_n_tile
-                EVEN_K || (qk = qk .+ ifelse.(offs_n .< k_seqlen, 0.0f0, Float32(-Inf)))
-                CAUSAL && (qk = qk .+ ifelse.(offs_m .>= offs_n, 0.0f0, Float32(-Inf)))
+                mask = fill(true, (TILE_N, TILE_M))
+                if !EVEN_K
+                    mask = mask .& (offs_n .< k_seqlen)
+                end
+                if CAUSAL
+                    mask = mask .& (offs_m .>= offs_n)
+                end
+                qk = qk .+ ifelse.(mask, 0.0f0, Float32(-Inf))
             end
 
             m_ij = max.(m_i, maximum(qk; dims = 1))

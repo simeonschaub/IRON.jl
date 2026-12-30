@@ -684,6 +684,7 @@ function tile_kernel_ir(@nospecialize(f), @nospecialize(argtypes); splice = noth
         count_in_steps!(ir)
         split_dealt_axes!(ir)
         drop_fills!(ir)
+        read_fills!(ir)
         insert_in_place!(ir; computed = true)
         fuse_broadcasts!(ir)
         insert_in_place!(ir)

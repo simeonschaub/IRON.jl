@@ -207,6 +207,13 @@ emit_intrinsic!(kc::KernelContext, block::IR.Block, C, ::typeof(stepped), ops) =
 
 # --- vector memory ------------------------------------------------------------
 
+# A tile of `Bool` is kept as bytes, 1 for `true`: what is stored for a `Bool` or a mask, and
+# what a load makes of it.
+stored_mask(b::Bool) = b % Int8
+stored_mask(mask::Vec{N, Bool}) where {N} = Vec{N, Int8}(mask_numbers(mask))
+loaded_mask(b::Int8) = b != zero(b)
+loaded_mask(bytes::Vec{N, Int8}) where {N} = is_one(Vec{N, mask_number(Val(N))}(bytes))
+
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, V, ::typeof(vload), ops)
     if value_type(kc, ops[2]) <: Cursor
         return push_result!(block, pointer_load(kc.ctx, lookup!(kc, block, ops[2]), mlir_type(kc.ctx, V), loc(kc.ctx)))
@@ -215,9 +222,9 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, V, ::typeof(vload),
     tile = lookup!(kc, block, ops[2])
     check_vector_alignment(value_type(kc, ops[2]), V, @view ops[3:end])
     indices = subscripts!(kc, block, tile, @view ops[3:end])
-    return push_result!(
-        block, vector.load(tile, indices; result = mlir_type(kc.ctx, V), location = loc(kc.ctx))
-    )
+    M = eltype(V) === Bool ? Vec{lanes(V), Int8} : V
+    value = push_result!(block, vector.load(tile, indices; result = mlir_type(kc.ctx, M), location = loc(kc.ctx)))
+    return M === V ? value : emit_helper!(kc, block, loaded_mask, M => value)
 end
 
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vstore!), ops)
@@ -232,6 +239,7 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vstore!
         "`vstore!` of a $(latest_string(V)) into a tile of $(latest_string(eltype(stored))): convert the lanes first, as `Vec{$(lanes(V)), $(latest_string(eltype(stored)))}(v)` does"
     )
     check_vector_alignment(stored, V, @view ops[3:end])
+    eltype(V) === Bool && (value = emit_helper!(kc, block, stored_mask, V => value))
     indices = subscripts!(kc, block, tile, @view ops[3:end])
     push!(block, vector.store(value, tile, indices; location = loc(kc.ctx)))
     return nothing
@@ -239,6 +247,7 @@ end
 
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vbroadcast), ops)
     source = lookup!(kc, block, ops[2])
+    eltype(T) === Bool && return emit_helper!(kc, block, mask_of, Val(lanes(T)), Bool => source)
     return push_result!(
         block,
         vector.broadcast(source; vector = mlir_type(kc.ctx, T), location = loc(kc.ctx)),

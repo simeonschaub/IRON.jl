@@ -109,7 +109,8 @@ function memref_type(ctx::IR.Context, @nospecialize(tile::Type{<:Tile}))
     # every size of tile.
     T, Dims = tile.parameters[1]::Type, tile.parameters[2]::Type
     dims = reverse(Int[Dims.parameters...])
-    element = mlir_eltype(ctx, T)
+    # Memory has no bits: a `Bool` is a byte of it (see `stored_mask`).
+    element = mlir_eltype(ctx, T === Bool ? Int8 : T)
     return IR.Type(API.mlirMemRefTypeContiguousGet(element, length(dims), dims, IR.Attribute()))
 end
 

@@ -170,3 +170,41 @@ function pass_tiles!(known, from, to)
     foreach((v, t) -> t isa FilledTile ? (known[v] = t) : delete!(known, v), to, tiles)
     return nothing
 end
+
+"""
+    read_fills!(ir) -> Int
+
+Have the kernel `ir` read the `Bool` itself where it reads a tile filled with one that is
+only read, as `fill(true, M, N)` in `mask .& (a .< b)`, and return how many tiles that
+removed.
+"""
+function read_fills!(ir::RegionIR.IR)
+    fills = RegionIR.Op[]
+    RegionIR.walk(ir) do op
+        RegionIR.kind(ir, op) == k"nputile.tile" && eltype(RegionIR.type(ir, RegionIR.result(ir, op))) === Bool &&
+            !isempty(RegionIR.operands(ir, op, :fill)) && push!(fills, op)
+    end
+    return count(op -> read_number!(ir, op), fills)
+end
+
+function read_number!(ir::RegionIR.IR, fill::RegionIR.Op)
+    tile, x = RegionIR.result(ir, fill), only(RegionIR.operands(ir, fill, :fill))
+    values, moves = stored_values(ir, tile)
+    loads = RegionIR.Op[]
+    for v in values, use in RegionIR.uses(ir, v)
+        f = called(ir, use.op)
+        if f === vload || f === Base.getindex
+            push!(loads, use.op)
+        else
+            # A broadcast may be kept in its memory (`nputile.move`), which does not read it.
+            f === tile_view || (RegionIR.kind(ir, use.op) == k"nputile.move" && use.index >= 2) || return false
+        end
+    end
+    (isempty(moves) && !isempty(loads)) || return false
+    for op in loads
+        V = RegionIR.type(ir, RegionIR.result(ir, op))
+        at = RegionIR.Builder(ir, RegionIR.before(op); loc = RegionIR.location(ir, op))
+        RegionIR.replace!(ir, op => (V <: Vec ? call!(at, vbroadcast, V, literal(V), x) : x,))
+    end
+    return drop_unread!(ir, tile, RegionIR.Op[])
+end

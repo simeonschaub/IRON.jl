@@ -692,12 +692,55 @@ module TileKernels
         nt.store(y, (1, nt.bid(1)), nt.load(tiled, (1, nt.bid(1))))
         return nothing
     end
-    # A mask in a tile of its own, which two broadcasts use.
-    function kept_mask!(y, x, tiles)
-        t = nt.load(x, (1, nt.bid(1)), tiles)
-        mask = t .> BFloat16(0)
-        first = ifelse.(mask, t, BFloat16(1))
-        nt.store(y, (1, nt.bid(1)), ifelse.(mask, first .+ sum(first; dims = 1), t))
+    # Masks that are combined, each in the broadcast that uses it.
+    function combined_masks!(out, x, y, tiles)
+        a, b, n = nt.load(x, (1, nt.bid(1)), tiles), nt.load(y, (1, nt.bid(1)), tiles), 5 * (nt.bid(1) - 1)
+        none = zero(eltype(a))
+        nt.store(out, (1, n + 1), ifelse.((a .< b) .& (a .> none), a, b))
+        nt.store(out, (1, n + 2), ifelse.((a .< b) .| (a .> none), a, b))
+        nt.store(out, (1, n + 3), ifelse.(xor.(a .< b, a .> none), a, b))
+        nt.store(out, (1, n + 4), ifelse.(.!(a .< b), a, b))
+        nt.store(out, (1, n + 5), ifelse.(fill(true, tiles) .& (a .<= b) .| false, a, b))
+        return nothing
+    end
+    # Masks in tiles of their own, as sums between their uses keep them, and one of two such.
+    function kept_masks!(out, x, y, tiles)
+        a, b = nt.load(x, (1, nt.bid(1)), tiles), nt.load(y, (1, nt.bid(1)), tiles)
+        none = zero(eltype(a))
+        less, positive = a .< b, a .> none
+        low, high = sum(ifelse.(less, a, none); dims = 1), sum(ifelse.(positive, a, none); dims = 1)
+        both = less .& .!positive
+        nt.store(out, (1, nt.bid(1)), ifelse.(both, a .+ low, high))
+        return nothing
+    end
+    # A mask that a branch and a loop change, and one of a row.
+    function changed_mask!(out, x, first::Int, n::Int, tiles)
+        a, at = nt.load(x, (1, nt.bid(1)), tiles), nt.arange(tiles[1])
+        mask = fill(true, (tiles[1], 1))
+        if nt.bid(1) > first
+            mask = mask .& (at .> 8)
+        end
+        for i in 1:n
+            mask = mask .& (at .!= i)
+        end
+        even = reshape(nt.arange(tiles[2]), (1, tiles[2])) .== 2
+        nt.store(out, (1, nt.bid(1)), ifelse.(mask .| even, a, zero(eltype(a))))
+        return nothing
+    end
+    # The mask of `examples/fmha.jl` of cuTile.jl.
+    function masked_scores!(out, x, len::Int, tiles, padded::Bool, causal::Bool)
+        M, N = tiles
+        scores, rows = nt.load(x, (1, nt.bid(1)), tiles), reshape(nt.arange(M), (M, 1))
+        columns = N * (nt.bid(1) - 1) .+ reshape(nt.arange(N), (1, N))
+        mask = fill(true, tiles)
+        if padded
+            mask = mask .& (rows .<= len)
+        end
+        if causal
+            mask = mask .& (columns .>= rows)
+        end
+        masked = scores .+ ifelse.(mask, 0.0f0, -Inf32)
+        nt.store(out, (1, nt.bid(1)), masked)
         return nothing
     end
     # Arrays after integers of other types than `Int`, on their own and in a tuple.
@@ -2510,8 +2553,6 @@ end
         T = Tuple{A(2), A(2), typeof(nt.Constant((64, 16)))}
         message(f) = kernel_error(() -> IRON.tile_kernel(f, T))
         @test occursin("`nt.load` and `nt.store` take `index`, `shape`, `tile` and `padding_mode`", message(TileKernels.hinted_load!))
-        code(f) = IRON.generate_mlir(IRON.canonical_program(IRON.kernels_design([IRON.tile_kernel(f, T)])))
-        @test occursin("Write the comparison in the broadcast", kernel_error(() -> code(TileKernels.kept_mask!)))
         @test occursin("`padding_mode` is a member of `nt.PaddingMode`", message(TileKernels.padded_load!))
         # The padding of `BFloat16` is given as bits, as it is without BFloat16s.
         for (mode, value) in (:Zero => 0, :Undetermined => 0, :NegZero => -0.0, :Nan => NaN, :PosInf => Inf, :NegInf => -Inf)
@@ -3234,6 +3275,16 @@ end
         # A tile of more dimensions than the parts that are inserted.
         T4 = nt.TileArray{BFloat16, 4}
         @test fills(TileKernels.patches_of_images!, T4, T4, typeof(nt.Constant((32, 4, 2)))) == 0
+    end
+
+    @testset "masks that are not kept" begin
+        F2, tiles = nt.TileArray{Float32, 2}, typeof(nt.Constant((32, 16)))
+        kept(f, types...) = count(S -> eltype(S) === Bool, (k = IRON.tile_kernel(f, Tuple{types...}); IRON.core_plan(k, IRON.design_streams([k])).scratch))
+        @test kept(TileKernels.combined_masks!, F2, F2, F2, tiles) == 0
+        for padded in (true, false), causal in (true, false)
+            @test kept(TileKernels.masked_scores!, F2, F2, Int, tiles, typeof(nt.Constant(padded)), typeof(nt.Constant(causal))) == 0
+        end
+        @test kept(TileKernels.kept_masks!, F2, F2, F2, tiles) == 3
     end
 
     @testset "products of parts of tiles" begin
@@ -4352,6 +4403,29 @@ if npu_present()
                 y, x = NPUArray{Float32}(undef, 32, 8n), NPUArray(X)
                 quiet(() -> @npu grid = (8,) TileKernels.short_columns!(y, x, nt.Constant((32, n))))
                 @test Array(y) == X .+ 2 .* sum(X; dims = 1) .- maximum(X; dims = 1)
+            end
+        end
+
+        @testset "masks" begin
+            for T in (Int32, Float32, Int16, BFloat16)
+                A, B = T.(rand(rng, -2:2, 64, 16)), T.(rand(rng, -2:2, 64, 16))
+                x, y, out = NPUArray(A), NPUArray(B), NPUArray{T}(undef, 64, 40)
+                quiet(() -> @npu grid = (8,) TileKernels.combined_masks!(out, x, y, nt.Constant((64, 1))))
+                masks = ((a, b) -> (a < b) & (a > 0), (a, b) -> (a < b) | (a > 0), (a, b) -> xor(a < b, a > 0), (a, b) -> !(a < b), <=)
+                @test Array(out) == reduce(hcat, [ifelse.(f.(A[:, j], B[:, j]), A[:, j], B[:, j]) for j in 1:8 for f in masks])
+                out = NPUArray{T}(undef, 64, 16)
+                quiet(() -> @npu grid = (8,) TileKernels.kept_masks!(out, x, y, nt.Constant((64, 2))))
+                less, positive = A .< B, A .> 0
+                low, high = sum(ifelse.(less, Float32.(A), 0); dims = 1), sum(ifelse.(positive, Float32.(A), 0); dims = 1)
+                @test Array(out) == ifelse.(less .& .!positive, A .+ low, high)
+                quiet(() -> @npu grid = (8,) TileKernels.changed_mask!(out, x, 3, 3, nt.Constant((64, 2))))
+                @test Array(out) == [iseven(j) || (j > 6 ? i > 8 : i > 3) ? A[i, j] : zero(T) for i in 1:64, j in 1:16]
+            end
+            X = Float32.(rand(rng, -9:9, 32, 32))
+            for padded in (true, false), causal in (true, false)
+                out = NPUArray{Float32}(undef, 32, 32)
+                quiet(() -> @npu grid = (4,) TileKernels.masked_scores!(out, NPUArray(X), 20, nt.Constant((32, 8)), nt.Constant(padded), nt.Constant(causal)))
+                @test Array(out) == [(!padded || i <= 20) && (!causal || j >= i) ? X[i, j] : -Inf32 for i in 1:32, j in 1:32]
             end
         end
 
