@@ -542,6 +542,12 @@ module TileKernels
         end
         return nothing
     end
+    function up_to_point!(y, x, tiles)
+        for i in 1:nt.bid(1)
+            nt.store(y, (i, nt.bid(1)), nt.load(x, (i, nt.bid(1)), tiles))
+        end
+        return nothing
+    end
     const DOWN_LINE = @__LINE__() + 3
     function counts_down!(y, x, tiles)
         for i in 4:-1:1
@@ -725,6 +731,23 @@ module TileKernels
         end
         even = reshape(nt.arange(tiles[2]), (1, tiles[2])) .== 2
         nt.store(out, (1, nt.bid(1)), ifelse.(mask .| even, a, zero(eltype(a))))
+        return nothing
+    end
+    # Sums over ranges that start at an argument, also at steps, and at a number computed from a size.
+    function sum_from!(out, x, a::Int, b::Int, last::Int, tiles)
+        some, steps, rest = zeros(Int32, tiles), zeros(Int32, tiles), zeros(Int32, tiles)
+        for j in a:b
+            some = some .+ nt.load(x, (1, j), tiles)
+        end
+        for j in a:2:b
+            steps = steps .+ nt.load(x, (1, j), tiles)
+        end
+        for j in (size(x, 2) ÷ tiles[2] - last + 1):(size(x, 2) ÷ tiles[2])
+            rest = rest .+ j % Int32 .* nt.load(x, (1, j), tiles)
+        end
+        nt.store(out, (1, nt.bid(1)), some)
+        nt.store(out, (2, nt.bid(1)), steps)
+        nt.store(out, (3, nt.bid(1)), rest .+ nt.bid(1))
         return nothing
     end
     # The mask of `examples/fmha.jl` of cuTile.jl.
@@ -2475,8 +2498,10 @@ end
         @test occursin("not a sum of constant multiples", message) && occursin("tile.jl:", message)
         message = kernel_error(() -> IRON.tile_kernel(TileKernels.data_index!, T2))
         @test occursin("tile.jl:", message)
-        message = kernel_error(() -> IRON.tile_kernel(TileKernels.every_other!, T2))
-        @test occursin("a launch cannot tell its iterations", message) && occursin("a power of two above 2", message)
+        message = kernel_error(() -> IRON.tile_kernel(TileKernels.up_to_point!, T2))
+        @test occursin("a launch cannot tell its iterations", message) && occursin("such as `m:n` or `m:2:n`", message)
+        every_other = IRON.plan_launch(IRON.tile_kernel(TileKernels.every_other!, T2); sizes = [(320, 64), (320, 64)], grid = (4,))
+        @test all(m -> m.trips == [3], every_other.mappings)
         message = kernel_error(() -> IRON.tile_kernel(TileKernels.counts_down!, T2))
         @test occursin("A loop over a range must count up", message) && endswith(message, "($(@__FILE__):$(TileKernels.DOWN_LINE))")
         message = kernel_error(() -> IRON.tile_kernel(TileKernels.untyped_tile!, T2))
@@ -3275,6 +3300,18 @@ end
         # A tile of more dimensions than the parts that are inserted.
         T4 = nt.TileArray{BFloat16, 4}
         @test fills(TileKernels.patches_of_images!, T4, T4, typeof(nt.Constant((32, 4, 2)))) == 0
+    end
+
+    @testset "loops that start at an argument" begin
+        I2 = nt.TileArray{Int32, 2}
+        kernel = IRON.tile_kernel(TileKernels.sum_from!, Tuple{I2, I2, Int, Int, Int, typeof(nt.Constant((32, 4)))})
+        planned(integers...) = IRON.plan_launch(kernel; sizes = [(96, 16), (32, 32)], grid = (4,), integers)
+        trips(plan) = [plan.trips[l] for l in sort!(collect(keys(plan.trips)))]
+        @test trips(planned(2, 5, 3)) == [4, 2, 3]
+        @test trips(planned(3, 7, 8)) == [5, 3, 8]
+        @test isempty(trips(planned(4, 3, 0)))        # none of the loops runs
+        @test trips(planned(4, 1, 1)) == [1]
+        @test occursin("counts to `typemax(Int)`", kernel_error(() -> planned(4, typemax(Int), 1)))
     end
 
     @testset "masks that are not kept" begin
@@ -4403,6 +4440,19 @@ if npu_present()
                 y, x = NPUArray{Float32}(undef, 32, 8n), NPUArray(X)
                 quiet(() -> @npu grid = (8,) TileKernels.short_columns!(y, x, nt.Constant((32, n))))
                 @test Array(y) == X .+ 2 .* sum(X; dims = 1) .- maximum(X; dims = 1)
+            end
+        end
+
+        @testset "loops that start at an argument" begin
+            X = rand(rng, Int32.(-100:100), 32, 32)
+            x = NPUArray(X)
+            tile(j) = X[:, (4j - 3):4j]
+            for (a, b, last) in ((2, 5, 3), (3, 7, 8), (4, 3, 1), (8, 8, 2))
+                out = NPUArray{Int32}(undef, 96, 16)
+                quiet(() -> @npu grid = (4,) TileKernels.sum_from!(out, x, a, b, last, nt.Constant((32, 4))))
+                none = zeros(Int32, 32, 4)
+                some, steps, rest = sum(tile, a:b; init = none), sum(tile, a:2:b; init = none), sum(j -> j .* tile(j), (9 - last):8)
+                @test Array(out) == reduce(hcat, [[some; steps; rest .+ j] for j in 1:4])
             end
         end
 

@@ -498,10 +498,9 @@ function read_region!(r::KernelReader, region::RegionIR.Region, nest::Vector{Int
             isempty(inner) && continue
             counted || push!(
                 r.problems,
-                "the loop $(loop_place(ir, op)) has loads or stores, and a launch cannot tell its iterations. It can for a range such as \
-                `1:n`, from a constant on, or `m:4:n`, with a step that is a power of two above 2, where `m` and `n` are computed \
-                from sizes, the grid and integer arguments. Instead of `i in m:n`, count `k in 1:(n - m + 1)` and compute \
-                `i = m + k - 1`, and instead of `i in 1:2:n`, count `k in 1:cld(n, 2)` and compute `i = 2k - 1`",
+                "the loop $(loop_place(ir, op)) has loads or stores, and a launch cannot tell its iterations. It can for a \
+                range that counts up in constant steps, such as `m:n` or `m:2:n`, where `m` and `n` are `Int`s that are computed from \
+                sizes, the grid and integer arguments",
             )
             push!(nodes, LoopNode(number, inner))
         elseif k == k"core.loop" || k == k"scf.while"
@@ -641,6 +640,38 @@ function unshifted(ir::RegionIR.IR, op::RegionIR.Op)
     return first(RegionIR.operands(ir, joined, :args))
 end
 
+# Whether the loop `op` has a load or a store in it.
+function has_access(ir::RegionIR.IR, op::RegionIR.Op)
+    found = false
+    RegionIR.walk(o -> found |= called(ir, o) in (load_tile, store_tile), ir, RegionIR.region(ir, op, :body))
+    return found
+end
+
+"""
+    exclude_ends!(ir)
+
+Have the loops over `a:b` with loads or stores end before `b + 1`, where neither `a` nor `b` is
+a constant. `RegionIR.exclusive_loops!` makes two loops of such a one, as `b` may be
+`typemax(Int)`, and the plan of a launch has no bounds for them. A launch refuses that `b`
+(see `loop_trips`).
+"""
+function exclude_ends!(ir::RegionIR.IR)
+    loops = RegionIR.Op[]
+    RegionIR.walk(op -> RegionIR.kind(ir, op) == k"scf.for" && push!(loops, op), ir)
+    for op in loops
+        counter = first(RegionIR.arguments(ir, RegionIR.region(ir, op, :body)))
+        lower, upper, step = (constant_operand(ir, RegionIR.operand(ir, op, name)) for name in (:lower, :upper, :step))
+        (RegionIR.attributes(ir, op).inclusive && RegionIR.type(ir, counter) === Int && has_access(ir, op)) || continue
+        (upper !== nothing || (lower !== nothing && step === 1)) && continue
+        b = RegionIR.Builder(ir, RegionIR.before(op); loc = RegionIR.location(ir, op))
+        past = call!(b, Core.Intrinsics.add_int, Int, RegionIR.operand(ir, op, :upper), literal(1))
+        RegionIR.setoperand!(ir, RegionIR.Use(ir, op, :upper), past)
+        RegionIR.setattributes!(ir, op; inclusive = false)
+        RegionIR.complete_with_carries!(ir, op)
+    end
+    return ir
+end
+
 """
     tile_kernel_ir(f, argtypes) -> RegionIR.IR
 
@@ -668,6 +699,7 @@ function tile_kernel_ir(@nospecialize(f), @nospecialize(argtypes); splice = noth
     )
     rettype === Nothing || throw(KernelError("the tile kernel `$(latest_string(f))` must return nothing, got $rettype"))
     count_iterations!(ir)
+    exclude_ends!(ir)
     RegionIR.exclusive_loops!(ir)
     RegionIR.dce!(ir)
     if splice !== nothing
@@ -1033,6 +1065,7 @@ function loop_trips(env::LaunchValues, loop::KernelLoop)
     lower = launch_value(env, RegionIR.operand(ir, loop.op, :lower))
     upper = launch_value(env, RegionIR.operand(ir, loop.op, :upper))
     step = launch_value(env, RegionIR.operand(ir, loop.op, :step))
+    upper == typemin(Int) && throw(KernelError("the loop at $(loop.line) counts to `typemax(Int)`, for which a core has no next number"))
     return max(0, cld(upper - lower, step))
 end
 
