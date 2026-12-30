@@ -47,15 +47,16 @@ nest_trips((lower, upper, step, inclusive)) = max(0, cld(upper - lower + (inclus
 
 # As how many operations `op` counts: a product of `Float32` lanes as those on the
 # `BFloat16` limbs of its factors, which are fewer for one that was widened from
-# `BFloat16` (as `is_widened` finds it in the MLIR).
+# `BFloat16` (as `is_widened` finds it in the MLIR) or is such a number (see `is_short_constant`).
 function operations(ir::RegionIR.IR, op::RegionIR.Op)
     called(ir, op) === vfma && eltype(RegionIR.type(ir, RegionIR.result(ir, op))) === Float32 || return 1
-    function widened(factor)
+    function has_one_limb(factor)
+        is_short_constant(ir, factor) && return true
         d = RegionIR.def(ir, factor)
         return d isa RegionIR.ResultOf && called(ir, d.op) === vcast &&
             eltype(RegionIR.type(ir, RegionIR.operands(ir, d.op, :args)[2])) === BFloat16
     end
-    return (42, 11, 1)[count(widened, RegionIR.operands(ir, op, :args)[1:2]) + 1]
+    return (42, 11, 1)[count(has_one_limb, RegionIR.operands(ir, op, :args)[1:2]) + 1]
 end
 
 # The operations of the bodies of a nest, without the loops in it and what ends a body.

@@ -2305,8 +2305,9 @@ end
         @test copies(relu, (16, 9)) == [4]
         @test copies(relu, (16, 6)) == [2]
         @test copies(relu, (16, 7)) == [1]
-        # A body with a product of `Float32` is long, and stays as it is.
-        @test copies(TileKernels.scaled_sum, (16, 32)) == [1]
+        # A body with a product of `Float32` is long and stays as it is, unless a `BFloat16` holds one of the factors.
+        @test copies((a, b) -> a .* 0.1f0 .+ b, (16, 32)) == [1]
+        @test copies(TileKernels.scaled_sum, (16, 32)) == [4]
         # The code of a core has the vectors of four columns in an iteration, and that of the ninth after the loop.
         function sums(shape)
             A = nt.TileArray{Float32, 2}

@@ -481,6 +481,11 @@ if npu_present()
             wanted = [Float32.(f.(Float64.(x), Float64.(y))) for f in fs]
             @test all(isapprox(got[j], wanted[j]; rtol = 5.0e-6) for j in eachindex(fs))
             @test isapprox(got[1], wanted[1]; rtol = 3.0e-7)
+            # The bits of the host, also for infinities and a NaN, if one factor is a number that a `BFloat16` holds.
+            fs = ((x, y) -> 3x, (x, y) -> x * -0.5f0)
+            x = [special; spread(48)]
+            got = on_lanes(fs, 16, x, x)
+            @test agrees(got, fs, x, x)
         end
 
         @testset "roots and exponentials of Float32 lanes" begin

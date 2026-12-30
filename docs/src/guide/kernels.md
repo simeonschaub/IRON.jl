@@ -205,7 +205,7 @@ except for the sign of a zero.
 | `max`, `min`, `clamp` | integer `max` and `min` of the same integers; do not propagate a NaN | the unit's, 16 or 32 lanes |
 | `NNlib.relu` | integer `max` of the bits and zero, exact; a NaN stays one, or gives zero if its sign bit is set; that of `Inf - Inf` on a core has none | the unit's `max`, 16 or 32 lanes; a NaN stays one |
 | `x + y`, `x - y` | the unit's adder, within 1.5 last places of the larger operand | the nearest `BFloat16` to the sum, 16 or 32 lanes; a product among the operands is not rounded before it is added |
-| `x * y`, `x^2`, `abs2`, `x^p` | eight `BFloat16` multiply-accumulates a product, within a relative 3e-7; three if one factor was widened from `BFloat16`, and one, which is exact, if both were | one multiplication, rounded to `BFloat16`, 16 or 32 lanes |
+| `x * y`, `x^2`, `abs2`, `x^p` | eight `BFloat16` multiply-accumulates a product, within a relative 3e-7; three if one factor was widened from `BFloat16` or is a number that it holds, such as `3.0f0`, and one, which is exact, if both were | one multiplication, rounded to `BFloat16`, 16 or 32 lanes |
 | `muladd`, `fma`, `evalpoly` | a product that starts from the third operand | one multiply-accumulate, rounded once |
 | `inv`, `x / y` | Newton's iteration and a product, 3e-7; a quotient by a number is one product | as `Float32` |
 | `inverse_sqrt` | the core's instruction for one number, lane after lane; 2e-7 | as `Float32` |
@@ -278,7 +278,8 @@ Four things differ from the host:
   `tanh` of `BFloat16` lanes gives a zero of either sign for subnormal numbers,
   for `floatmin` and for `-0.0`.
 - A product of `Float32` lanes with an infinity is a NaN, as its factors are split into
-  `BFloat16` parts. Sums, `max`, `min`, `ifelse` and products of `BFloat16` lanes take
+  `BFloat16` parts, unless one factor is a number that a `BFloat16` holds, such as `0.5f0`,
+  or was widened from `BFloat16`. Sums, `max`, `min`, `ifelse` and products of `BFloat16` lanes take
   infinities as the host does, and `exp2` gives zero and infinity for them. `exp` gives
   the value at the end of its range. So scale the scores of a softmax before a mask
   makes some of them `-Inf`, not after.

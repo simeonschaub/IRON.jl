@@ -636,17 +636,37 @@ end
 # in `src/tile/unroll.jl` finds the same before there is MLIR.
 is_widened(value::IR.Value) = IR.is_op_res(value) && IR.name(IR.op_owner(value)) == "arith.extf"
 
-# The three `BFloat16` limbs of the `Float32` vector `x`, each widened again: what
-# `bf16_limbs3` gives.
-function widened_limbs!(kc::KernelContext, block::IR.Block, x::IR.Value, N::Int)
+# Whether `factor` is a number in all lanes that a `BFloat16` holds exactly, such as `3.0f0`.
+function is_short_constant(ir::RegionIR.IR, factor)
+    d = RegionIR.def(ir, factor)
+    d isa RegionIR.ResultOf && called(ir, d.op) === vbroadcast || return false
+    c = constant_operand(ir, RegionIR.operands(ir, d.op, :args)[2])
+    return c isa Float32 && Float32(BFloat16(c)) === c
+end
+
+# The first `count` of the three `BFloat16` limbs of the `Float32` vector `x`, each widened again:
+# what `bf16_limbs3` gives.
+function widened_limbs!(kc::KernelContext, block::IR.Block, x::IR.Value, N::Int, count::Int)
     wide, narrow = mlir_type(kc.ctx, Vec{N, Float32}), mlir_type(kc.ctx, Vec{N, BFloat16})
     limbs = IR.Value[]
-    for last in (false, false, true)
+    for i in 1:count
         limb = push_result!(block, arith.truncf(x; out = narrow, location = loc(kc.ctx)))
         push!(limbs, push_result!(block, arith.extf(limb; out = wide, location = loc(kc.ctx))))
-        last || (x = push_result!(block, arith.subf(x, limbs[end]; result = wide, location = loc(kc.ctx))))
+        i == count || (x = push_result!(block, arith.subf(x, limbs[end]; result = wide, location = loc(kc.ctx))))
     end
     return limbs
+end
+
+# `a` where it is an infinity or a NaN, and `b` in the other lanes.
+function unless_finite!(kc::KernelContext, block::IR.Block, T, a::IR.Value, b::IR.Value)
+    type = mlir_type(kc.ctx, Vec{lanes(T), Int32})
+    bits(v) = push_result!(block, arith.bitcast(v; out = type, location = loc(kc.ctx)))
+    exponent = push_result!(block, vector.broadcast(lookup!(kc, block, reinterpret(Int32, Inf32)); vector = type, location = loc(kc.ctx)))
+    a, b = bits(a), bits(b)
+    masked = push_result!(block, arith.andi(a, exponent; result = type, location = loc(kc.ctx)))
+    mask = compare!(kc, block, arith.cmpi, 0, masked, exponent, Vec{lanes(T), Bool})
+    result = push_result!(block, arith.select(mask, a, b; result = type, location = loc(kc.ctx)))
+    return push_result!(block, arith.bitcast(result; out = mlir_type(kc.ctx, T), location = loc(kc.ctx)))
 end
 
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vfma), ops)
@@ -657,13 +677,16 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vfma), 
     fma(x, y, acc) = push_result!(block, vector.fma(x, y, acc; result, location = loc(kc.ctx)))
     if eltype(T) === Float32
         # The vector unit multiplies `BFloat16` lanes. A factor that is not one of them
-        # widened is multiplied in limbs, as `limbs_muladd` does it.
-        limbs(x) = is_widened(x) ? [x] : widened_limbs!(kc, block, x, lanes(T))
-        x, y = limbs(a), limbs(b)
-        for (i, j) in ((1, 1), (1, 2), (2, 1), (2, 2), (1, 3), (3, 1), (2, 3), (3, 2))
-            i <= length(x) && j <= length(y) && (c = fma(x[i], y[j], c))
+        # widened is multiplied in limbs, as `limbs_muladd` does it: one if it is a number with no more.
+        limbs(x, o) = is_widened(x) ? [x] : widened_limbs!(kc, block, x, lanes(T), is_short_constant(kc.ir, o) ? 1 : 3)
+        x, y = limbs(a, ops[1]), limbs(b, ops[2])
+        first_sum = sum = fma(x[1], y[1], c)
+        for (i, j) in ((1, 2), (2, 1), (2, 2), (1, 3), (3, 1), (2, 3), (3, 2))
+            i <= length(x) && j <= length(y) && (sum = fma(x[i], y[j], sum))
         end
-        return c
+        # The second limb of an infinity is a NaN. If the other factor has one limb, the first sum is the product there.
+        one_split = (length(x) == 1) != (length(y) == 1)
+        return one_split ? unless_finite!(kc, block, T, first_sum, sum) : sum
     end
     has_short_fma(T) && return short_fma!(kc, block, T, a, b, c)
     eltype(T) <: AbstractFloat && return fma(a, b, c)

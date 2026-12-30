@@ -202,6 +202,11 @@ end
         for (f, products) in ((x -> wide(x) * wide(x), 1), (x -> wide(x) * (wide(x) - 1), 3), (x -> muladd(wide(x) - 1, wide(x), 1), 3))
             @test count("vector.fma", lanewise(f, BFloat16, 16, Float32)) == products
         end
+        # So is a number that a `BFloat16` holds. Such a product keeps an infinity, which takes a selection.
+        for (f, products) in ((x -> 3x, 3), (x -> x * -0.5f0, 3), (x -> x * 3.1f0, 8))
+            ir = lanewise(f, Float32, 16)
+            @test count("vector.fma", ir) == products && count("arith.select", ir) == (products == 3)
+        end
         @test count("vector.fma", lanewise(x -> x^3, Float32, 16)) == 16
         @test count("vector.fma", lanewise(x -> x^8, Float32, 16)) == 24
         @test count("arith.mulf", lanewise(x -> x^5, BFloat16, 32)) == 3
@@ -379,7 +384,7 @@ end
         # `muladd` of plain `Float32` lanes is the product that starts from its
         # third operand.
         @test count("vector.fma", lanewise(x -> muladd(x, x, 1), Float32, 16)) == 8
-        @test count("vector.fma", lanewise(x -> fma(2, x, x), Float32, 16)) == 8
+        @test count("vector.fma", lanewise(x -> fma(2, x, x), Float32, 16)) == 3
         @test logistic(0.0f0) == 0.5f0 && inverse_sqrt(4.0f0) == 0.5f0
         # NNlib's names of them, which IRON's extension defines for lanes: its `tanh_fast`
         # is the faster `IRON.fast_tanh`.

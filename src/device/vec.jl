@@ -406,7 +406,8 @@ and `2i` of the result.
 
 `a * b + c`. Of `BFloat16` lanes, and of `Float32` lanes whose two factors were both
 widened from `BFloat16`, it is one `vector.fma`, the multiply-accumulate the vector
-unit is built around. It is three if one factor was, and eight if none was, as in a product
+unit is built around. It is three if one factor was or is a number that a `BFloat16` holds,
+such as `3.0f0`, and eight if none was, as in a product
 (see [`*`](@ref Base.:*(::Vec{N, Float32}, ::Vec{N, Float32}) where {N})).
 """
 @intrinsic vfma(a::Vec{N, T}, b::Vec{N, T}, c::Vec{N, T})::Vec{N, T} where {N, T}
@@ -665,11 +666,14 @@ end
 for `Float32` lanes. The vector unit has neither a product nor a quotient of
 `Float32` vectors, so the product is the sum of the products of the factors'
 `BFloat16` limbs, eight multiply-accumulates, or three or one if one or both
-factors were widened from `BFloat16`, and the reciprocal two steps of
+factors were widened from `BFloat16` or are numbers that it holds, such as `3.0f0`,
+and the reciprocal two steps of
 Newton's iteration on an estimate taken from the bits of `a`. A product is within
 a relative $(FLOAT_PRODUCT_ERROR) of the exact one, a reciprocal within $(FLOAT_INVERSE_ERROR) and a quotient,
 which is `a * inv(b)`, within their sum. This holds while operands and results
-are between 1e-30 and 1e30 in magnitude. The reciprocal of a zero is an infinity
+are between 1e-30 and 1e30 in magnitude. A product with an infinity or a NaN
+is that of Julia if it takes three multiply-accumulates or one, and a NaN if it takes eight.
+The reciprocal of a zero is an infinity
 of its sign; that of a number below `floatmin` is one, too, or a NaN if the number is
 negative. The reciprocal of a magnitude from 2^126 on, about 8.5e37, and of an
 infinity is a zero of its sign, so that `a / Inf` is a zero; that of a NaN is a zero.

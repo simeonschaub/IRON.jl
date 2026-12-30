@@ -616,10 +616,10 @@ function emit_call!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
 end
 
 # Whether `a` and `b` compare as `predicate` says, a number of `arith.cmpi` or
-# `arith.cmpf`, whichever `builder` is (see `ARITH_OPS`).
-compare!(kc::KernelContext, block::IR.Block, builder, predicate::Int, a::IR.Value, b::IR.Value) = push_result!(
+# `arith.cmpf`, whichever `builder` is (see `ARITH_OPS`), as a `T`: a `Vec` of `Bool` for lanes.
+compare!(kc::KernelContext, block::IR.Block, builder, predicate::Int, a::IR.Value, b::IR.Value, T = Bool) = push_result!(
     block, builder(
-        a, b; result = mlir_type(kc.ctx, Bool),
+        a, b; result = mlir_type(kc.ctx, T),
         predicate = IR.Attribute(predicate, IR.Type(Int64; context = kc.ctx)), location = loc(kc.ctx),
     )
 )
