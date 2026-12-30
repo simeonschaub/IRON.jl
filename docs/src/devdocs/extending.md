@@ -398,7 +398,7 @@ most of them no toolchain.
 | `test/fuse.jl` | the kinds and type rules of the dialect, structural hashing and `RegionIR.inline!`, the launches of a run |
 | `test/linalg.jl` | the macro, recording and its errors, the core code of products, softmax, `Int8` and low-precision operands, plans and redefinitions |
 | `test/conv.jl` | convolutions: `conv` and `maxpool`, recording, weights, their launches on tile kernels |
-| `test/shapes.jl` | runtime sequences on another program's design, checkpoints, the distance of lock instructions |
+| `test/shapes.jl` | runtime sequences on another program's design, checkpoints |
 | `test/examples.jl` | the examples that have a mode without an NPU, run in that mode |
 | `test/tile.jl` | tile kernels: what the analysis derives and rejects, the code of a core, the transfers of a launch; on an NPU, kernels against the host |
 | `test/tile_examples.jl` | the tile kernels of `examples/tile_dense.jl` and `examples/tile_attention.jl`: what they pack and plan; on an NPU, their results against the host |

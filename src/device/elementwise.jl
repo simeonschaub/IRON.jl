@@ -67,6 +67,7 @@ The magnitude of each float lane of `v` with the sign of that of `w`, which may 
 number.
 """
 function Base.copysign(a::Vec{N, T}, b::Vec{N, T}) where {N, T <: UnitFloat}
+    # Of an `a` that the kernel computed, the core compiler takes the magnitude lane after lane.
     I = lane_bits(T)
     magnitude = vreinterpret(Vec{N, I}, a) & typemax(I)
     return vreinterpret(Vec{N, T}, magnitude | (vreinterpret(Vec{N, I}, b) & typemin(I)))

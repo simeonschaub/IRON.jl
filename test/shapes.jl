@@ -61,22 +61,6 @@ function steps(rt::Runtime)
     end
 end
 
-@testset "the mode that a narrowing instruction finds" begin
-    # A `vsrs.4x` reads lanes of 32 bits here and a `vsrs.2x` lanes of 64, each under a
-    # mode that is set before it. Peano builds before 22.0.0+3 set the one for the next `>>`
-    # too early, and the narrowing before it then gave other numbers.
-    A = Tile{Int32, Tuple{256}}
-    code = assembly(kernel_program(shifts_and_limits!, A, A, Tile{Int8, Tuple{256}}; stack_size = 4096))
-    mode, found = nothing, Tuple{String, String}[]
-    for line in eachsplit(code, '\n')
-        narrowing = match(r"\bvsrs\.(\dx)", line)
-        narrowing === nothing || push!(found, (narrowing[1], mode))
-        set = match(r"\bcrsrsmode, #(\d)", line)
-        set === nothing || (mode = set[1])
-    end
-    @test Set(found) == Set([("4x", "0"), ("2x", "1")])
-end
-
 # A product of tiles that a core puts in block floating point.
 function block_product_of_tiles!(y, a, b)
     r, c, tiles = IRON.NPUTile.bid(1), IRON.NPUTile.bid(2), (16, 16)

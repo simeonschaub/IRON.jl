@@ -317,10 +317,10 @@ end
     end
 
     @testset "the values of converted lanes" begin
-        function on_host(f, x::Vector{T}, ::Type{O}; keywords...) where {T, O}
+        function on_host(f, x::Vector{T}, ::Type{O}) where {T, O}
             n = length(x)
             o = zeros(O, n)
-            run_kernel(Lanewise{typeof(f), T, n}(), Tuple{Tile{T, Tuple{n}}, Tile{O, Tuple{n}}}, x, o; keywords...)
+            run_kernel(Lanewise{typeof(f), T, n}(), Tuple{Tile{T, Tuple{n}}, Tile{O, Tuple{n}}}, x, o)
             return o
         end
         # Narrowed lanes that are widened again or converted to floats.
