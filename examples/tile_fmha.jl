@@ -62,6 +62,7 @@ function fmha_kernel(
             end
 
             m_ij = max.(m_i, maximum(qk; dims = 1))
+            # In `Float32`, leave out `convert` here and in `alpha`, and convert `p` to a `nt.Tile{T}` for the product with `v`.
             p = exp2.(convert(nt.Tile{T}, qk .- m_ij))
             l_ij = sum(convert(nt.Tile{Float32}, p); dims = 1)
             alpha = exp2.(convert(nt.Tile{T}, m_i .- m_ij))
@@ -106,16 +107,18 @@ function ref_fmha(Q, K, V; qk_scale = 1 / sqrt(Float32(size(Q, 1))), input_pos =
     return Out
 end
 
-function test_fmha(batch, heads, seq_q, seq_kv, d; query_group_size = 1, options...)
-    random(length, heads) = rand(BFloat16, d, length, heads, batch) .- BFloat16(0.5)
+# With `uneven`, a few keys have most of the weight.
+function test_fmha(batch, heads, seq_q, seq_kv, d; query_group_size = 1, uneven = false, options...)
+    random(length, heads) = BFloat16.(uneven ? 3 .* randn(Float32, d, length, heads, batch) : rand(Float32, d, length, heads, batch) .- 0.5f0)
     Q, K, V = random(seq_q, heads), random(seq_kv, heads ÷ query_group_size), random(seq_kv, heads ÷ query_group_size)
     out = fmha!(NPUArray(zeros(BFloat16, size(Q))), map(NPUArray, (Q, K, V))...; options...)
     @assert isapprox(Float32.(Array(out)), ref_fmha(Q, K, V; options...); rtol = 1.0e-2, atol = 1.0e-3)
-    return println("B=$batch H=$heads M=$seq_q N=$seq_kv D=$d $(NamedTuple(options)): passed")
+    return println("B=$batch H=$heads M=$seq_q N=$seq_kv D=$d $((; uneven, options...)): passed")
 end
 
 if abspath(PROGRAM_FILE) == @__FILE__
     test_fmha(2, 8, 128, 128, 64)
     test_fmha(2, 8, 128, 128, 64; causal = true)
+    test_fmha(2, 8, 128, 128, 64; uneven = true)
     test_fmha(4, 16, 256, 256, 64; causal = true)
 end

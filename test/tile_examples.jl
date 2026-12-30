@@ -144,10 +144,17 @@ if npu_present()
             # Each compares with the host and throws where it differs.
             @test quiet(() -> test_fmha(2, 8, 128, 128, 64; qk_scale = 0.25f0)) === nothing
             @test quiet(() -> test_fmha(1, 8, 256, 128, 64; causal = true)) === nothing
+            # Few keys with most of the weight, for which the exponentials in `BFloat16` are least exact.
+            @test quiet(() -> test_fmha(1, 8, 256, 256, 64; uneven = true)) === nothing
+            @test quiet(() -> test_fmha(1, 8, 256, 256, 64; uneven = true, causal = true)) === nothing
             # Queries after 48 others, whose keys they see too.
             @test quiet(() -> test_fmha(1, 8, 128, 192, 64; causal = true, input_pos = 48)) === nothing
             # Queries that share keys, and keys that are no whole number of tiles.
             @test quiet(() -> test_fmha(1, 8, 128, 100, 64; query_group_size = 2)) === nothing
+            # The same with a mask, and queries that are no whole number of tiles, or of rounds of four.
+            @test quiet(() -> test_fmha(1, 8, 128, 100, 64; causal = true)) === nothing
+            @test quiet(() -> test_fmha(1, 8, 200, 200, 64; causal = true, query_group_size = 4)) === nothing
+            @test quiet(() -> test_fmha(1, 8, 160, 150, 64; causal = true, input_pos = 30)) === nothing
         end
 
         @testset "dense layers" begin
