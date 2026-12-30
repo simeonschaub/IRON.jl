@@ -39,8 +39,7 @@ forward, split or join them. The DMAs can re-lay data as they move it: the host
 side of a transfer ([`fill!`](@ref), [`drain!`](@ref)) and either side of a FIFO
 (`to_stream`, `from_stream`) take a strided view of the buffer to stream instead
 of the buffer in storage order. A long runtime sequence is paced with
-[`await!`](@ref) and [`free!`](@ref). `examples/matmul_whole_array.jl` puts these
-together.
+[`await!`](@ref) and [`free!`](@ref).
 
 A tile kernel needs no design written out. It is a function that says what one
 core computes for one point of a grid, as loads and stores of tiles of
@@ -198,10 +197,6 @@ include("fuse/compile.jl")
 include("fuse/program.jl")
 include("fuse/folds.jl")
 
-# A product on the whole array as a design written by hand.
-include("linalg/kernels.jl")
-include("linalg/design.jl")
-
 # The convolution kernel is part of `NPUTile`, and uses what the files above define.
 Base.include(NPUTile, joinpath(@__DIR__, "tile", "library.jl"))
 
@@ -236,7 +231,7 @@ export Worker, acquire!, release!
 export Runtime, start!, link!, drain!, await!, free!, Program
 export generate_mlir
 export NPUArray, @allowscalar
-export @fuse, MatMul, mul!, matmul_transposed_program
+export @fuse, MatMul, mul!
 export shift_round_saturate, layernorm
 export QuantizedMatrix
 

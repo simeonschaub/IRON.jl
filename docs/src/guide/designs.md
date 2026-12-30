@@ -11,8 +11,7 @@ listed under [Designs](@ref) in the API reference.
 
 ## Workers, links and transfers
 
-The fragments below show the pieces. `examples/matmul_whole_array.jl` uses all
-of them in one design.
+The fragments below show the pieces.
 
 ```julia
 # Several workers, each on its own compute tile (optionally a specific one, as
@@ -101,10 +100,8 @@ IRON.run!(sequence, x, y)
 
 ## Whole designs to read
 
-[`matmul_transposed_program`](@ref) builds a matrix product out of these
-pieces on all 32 cores of an NPU2. `examples/matmul_whole_array.jl` runs and
-times it, and `examples/matmul.jl` compiles one kernel for several element
-types.
+`examples/add_one.jl` is a whole design with one core, and `examples/matmul.jl`
+compiles the kernel of a matrix product for several element types.
 
 [Troubleshooting](@ref) lists what goes wrong most often in a design of your
 own: a stack that is too small, and vector loads that are not aligned.

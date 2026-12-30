@@ -958,10 +958,6 @@ end
     end
 end
 
-@testset "Int8 matmul designs" begin
-    @test count("aie.core", generate_mlir(matmul_transposed_program(1024, 1024, 1024))) == 32
-end
-
 @testset "an array without defined contents" begin
     # What a launch that failed was to store cannot be read until it is
     # stored into again.

@@ -52,7 +52,6 @@ makedocs(;
                 "devdocs/internals/dataflow.md",
                 "devdocs/internals/fusion.md",
                 "devdocs/internals/pass.md",
-                "devdocs/internals/linalg.md",
                 "devdocs/internals/conv.md",
                 "devdocs/internals/tile.md",
                 "devdocs/internals/runtime.md",

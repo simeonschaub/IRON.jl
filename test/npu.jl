@@ -1465,13 +1465,6 @@ if npu_present()
             IRON.close_design!(compiled)
         end
 
-        @testset "a product on all cores as a design written by hand" begin
-            A, B = rand(rng, Int8, 256, 1024), rand(rng, Int8, 1024, 512)
-            c = NPUArray{Int32}(undef, 256, 512)
-            IRON.run!(IRON.compile(matmul_transposed_program(256, 1024, 512)), NPUArray(permutedims(A)), NPUArray(B), c)
-            @test Array(c) == Int32.(A) * Int32.(B)
-        end
-
         @testset "objects of pieces of two buffers" begin
             local rng = Xoshiro(29)
             of_in, of_out = ObjectFifo{words(256)}("in"), ObjectFifo{words(256)}("out")

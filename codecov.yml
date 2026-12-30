@@ -2,6 +2,5 @@
 # count as missed even when a test compiles them and checks the MLIR.
 ignore:
   - "src/device"
-  - "src/linalg/kernels.jl"
   - "src/nn/kernels.jl"
   - "ext/IRONNNlibExt.jl"
