@@ -137,7 +137,9 @@ function design_streams(kernels::Vector{TileKernel})
     # The first of the narrowest tiles of a stream gives it its element type.
     for a in accesses
         slot = access_slot(a)
-        (eltypes[slot] === nothing || sizeof(a.eltype) < sizeof(eltypes[slot])) && (eltypes[slot] = a.eltype)
+        # Tiles of `Bool` move as bytes: the bytes of other tiles are no `Bool`s.
+        T = a.eltype === Bool ? Int8 : a.eltype
+        (eltypes[slot] === nothing || sizeof(T) < sizeof(eltypes[slot])) && (eltypes[slot] = T)
         bytes[slot] = max(bytes[slot], tile_bytes(a))
     end
     shared = filter(a -> access_slot(a) == SHARED_STREAM, accesses)

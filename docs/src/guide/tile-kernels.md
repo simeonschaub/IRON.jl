@@ -672,6 +672,6 @@ the NPU unchanged, though, because the cores have no access to the arrays.
 | `order` | of loads, stores and `eachtile`; changes how an array is read | of a load of an array only, for a tile with at most two dimensions of more than one element, as `permutedims`, which the core does after the tile arrives |
 | `shape` of a load | may leave out the last dimensions | has every dimension of the array |
 | `nt.bid`, loop counters | `Int32` | `Int`, which takes the type of a tile of integers that it is with |
-| masks | tiles of `Bool` | tiles of `Bool`, but no arrays: a mask that a core has to keep takes a byte for each element |
+| masks | tiles of `Bool` | tiles of `Bool`; one that a core has to keep takes a byte for each element |
 | hints such as `latency` | yes | none, and an error: leave them out |
 | limits | those of a GPU | 15 arrays, 64 KiB of data and 16 KiB of code in a core ([Limits of a launch](@ref)) |

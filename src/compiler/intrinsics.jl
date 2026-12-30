@@ -213,6 +213,8 @@ stored_mask(b::Bool) = b % Int8
 stored_mask(mask::Vec{N, Bool}) where {N} = Vec{N, Int8}(mask_numbers(mask))
 loaded_mask(b::Int8) = b != zero(b)
 loaded_mask(bytes::Vec{N, Int8}) where {N} = is_one(Vec{N, mask_number(Val(N))}(bytes))
+mask_bits(::Val{Vec{N, Bool}}, v::Vec) where {N} = loaded_mask(vreinterpret(Vec{N, Int8}, v))
+mask_bits(::Val{V}, mask::Vec{N, Bool}) where {V, N} = vreinterpret(V, stored_mask(mask))
 
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, V, ::typeof(vload), ops)
     if value_type(kc, ops[2]) <: Cursor
@@ -624,6 +626,10 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vreinte
     lanes(from) * bitwidth(eltype(from)) == lanes(to) * bitwidth(eltype(to)) ||
         kernel_error("vreinterpret needs vectors of equal size in bits, got $(latest_string(from)) and $(latest_string(to))")
     source = lookup!(kc, block, ops[2])
+    if eltype(from) !== eltype(to) && Bool in (eltype(from), eltype(to))
+        # The bits of a mask are those of the bytes that it is kept as.
+        return emit_helper!(kc, block, mask_bits, Val(to), from => source)
+    end
     out = mlir_type(kc.ctx, to)
     IR.type(source) == out && return source
     # `arith.bitcast` is lane by lane; regrouping the bits into other lanes is

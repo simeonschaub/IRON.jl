@@ -750,6 +750,13 @@ module TileKernels
         nt.store(out, (3, nt.bid(1)), rest .+ nt.bid(1))
         return nothing
     end
+    # Masks of the host, among arrays of other types.
+    function host_masks!(positive, out, x, mask, tiles)
+        a = nt.load(x, (1, nt.bid(1)), tiles)
+        nt.store(positive, (1, nt.bid(1)), a .> 0.0f0)
+        nt.store(out, (1, nt.bid(1)), ifelse.(nt.load(mask, (1, nt.bid(1)), tiles), a, 0.0f0))
+        return nothing
+    end
     # The mask of `examples/fmha.jl` of cuTile.jl.
     function masked_scores!(out, x, len::Int, tiles, padded::Bool, causal::Bool)
         M, N = tiles
@@ -4471,6 +4478,10 @@ if npu_present()
                 quiet(() -> @npu grid = (8,) TileKernels.changed_mask!(out, x, 3, 3, nt.Constant((64, 2))))
                 @test Array(out) == [iseven(j) || (j > 6 ? i > 8 : i > 3) ? A[i, j] : zero(T) for i in 1:64, j in 1:16]
             end
+            X, mask = Float32.(rand(rng, -9:9, 64, 16)), rand(rng, Bool, 64, 16)
+            positive, out = NPUArray{Bool}(undef, 64, 16), NPUArray{Float32}(undef, 64, 16)
+            quiet(() -> @npu grid = (8,) TileKernels.host_masks!(positive, out, NPUArray(X), NPUArray(mask), nt.Constant((64, 2))))
+            @test Array(positive) == (X .> 0) && Array(out) == ifelse.(mask, X, 0.0f0)
             X = Float32.(rand(rng, -9:9, 32, 32))
             for padded in (true, false), causal in (true, false)
                 out = NPUArray{Float32}(undef, 32, 32)
