@@ -3,15 +3,6 @@ using Documenter
 
 DocMeta.setdocmeta!(IRON, :DocTestSetup, :(using IRON); recursive = true)
 
-# The docstrings go on two pages, one page of all of them being too large: those
-# of kernels and designs (`src/device`, `src/compiler`) and those of arrays,
-# products and the runtime (the rest of `src`). The paths are absolute, as
-# `@autodocs` takes any file whose path ends in one of them.
-const SRC = joinpath(dirname(@__DIR__), "src")
-const SOURCES = [joinpath(dir, f) for (dir, _, fs) in walkdir(SRC) for f in fs if endswith(f, ".jl")]
-const KERNEL_SOURCES = filter(f -> any(d -> startswith(f, joinpath(SRC, d)), ("device", "compiler")), SOURCES)
-const ARRAY_SOURCES = setdiff(SOURCES, KERNEL_SOURCES)
-
 makedocs(;
     modules = [IRON],
     authors = "Simeon David Schaub <simeon@schaub.rocks> and contributors",
@@ -23,12 +14,42 @@ makedocs(;
     ),
     pages = [
         "Home" => "index.md",
-        "Arrays and products" => "arrays.md",
-        "Kernels and designs" => "kernels.md",
+        "User guide" => [
+            "guide/getting-started.md",
+            "guide/npu.md",
+            "guide/arrays.md",
+            "guide/fuse.md",
+            "guide/low-precision.md",
+            "guide/convolutions.md",
+            "guide/performance.md",
+            "guide/troubleshooting.md",
+            "Low-level designs" => [
+                "guide/kernels.md",
+                "guide/designs.md",
+            ],
+        ],
+        "API reference" => [
+            "api/index.md",
+            "api/arrays.md",
+            "api/kernels.md",
+            "api/designs.md",
+        ],
+        "Developer documentation" => [
+            "Internals" => [
+                "devdocs/internals/index.md",
+                "devdocs/internals/compiler.md",
+                "devdocs/internals/dataflow.md",
+                "devdocs/internals/fusion.md",
+                "devdocs/internals/linalg.md",
+                "devdocs/internals/conv.md",
+                "devdocs/internals/runtime.md",
+            ],
+        ],
     ],
 )
 
 deploydocs(;
     repo = "github.com/simeonschaub/IRON.jl",
     devbranch = "main",
+    push_preview = true,
 )
