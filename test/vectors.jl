@@ -52,6 +52,15 @@ function narrows!(a::Tile{Int32, Tuple{64}}, o::Tile{Int8, Tuple{64}})
     return nothing
 end
 
+# Lanes that are shifted and narrowed, and squared as `BFloat16`, which rounds.
+function shifts_and_squares!(a, o)
+    for i in 1:16:64
+        x = Vec{16, BFloat16}((vload(Vec{16, Int32}, a, i) >> 3) % Int16)
+        vstore!(x * x, o, i)
+    end
+    return nothing
+end
+
 # Copies the first half of a tile, by vectors and by elements, and fills the other.
 function copies_and_fills!(a::Tile{Int32, Tuple{1024}}, o::Tile{Int32, Tuple{1024}})
     for i in 0:15
@@ -373,19 +382,22 @@ end
     # `aiecc` starts a core that narrows by turning saturation on (control
     # register 0) and setting the rounding to nearest with halves upwards
     # (mode 9 in register 1).
-    mktempdir() do dir
-        A, O = Tile{Int32, Tuple{64}}, Tile{Int8, Tuple{64}}
-        fa, fo = ObjectFifo{A}("a"), ObjectFifo{O}("o")
-        rt = Runtime()
-        start!(rt, Worker(narrows!, [consumer(fa), producer(fo)]))
-        fill!(rt, producer(fa), 1)
-        drain!(rt, consumer(fo), 2)
-        redirect_stdio(; stdout = devnull, stderr = devnull) do
-            IRON.compile(Program(npu2, rt, [A, O]); workdir = dir, cache = false)
+    # A core that only shifts lanes and keeps their low bits rounds halves to even (mode 12).
+    for (kernel, T, saturates, rounding) in ((narrows!, Int8, true, 9), (shifts_and_squares!, BFloat16, false, 12))
+        mktempdir() do dir
+            A, O = Tile{Int32, Tuple{64}}, Tile{T, Tuple{64}}
+            fa, fo = ObjectFifo{A}("a"), ObjectFifo{O}("o")
+            rt = Runtime()
+            start!(rt, Worker(kernel, [consumer(fa), producer(fo)]; stack_size = 4096))
+            fill!(rt, producer(fa), 1)
+            drain!(rt, consumer(fo), 2)
+            redirect_stdio(; stdout = devnull, stderr = devnull) do
+                IRON.compile(Program(npu2, rt, [A, O]); workdir = dir, cache = false)
+            end
+            core = read(joinpath(dir, only(filter(startswith("peano-compat_"), readdir(dir)))), String)
+            @test !saturates || occursin("@llvm.aie2p.set.ctrl.reg(i32 0, i32 1)", core)
+            @test occursin("@llvm.aie2p.set.ctrl.reg(i32 1, i32 $rounding)", core)
         end
-        core = read(joinpath(dir, only(filter(startswith("peano-compat_"), readdir(dir)))), String)
-        @test occursin("@llvm.aie2p.set.ctrl.reg(i32 0, i32 1)", core)
-        @test occursin("@llvm.aie2p.set.ctrl.reg(i32 1, i32 9)", core)
     end
     # The loops of a kernel that copy or fill a tile stay loops, whether
     # over vectors or elements: a core's `memcpy` and `memset` are slow.
