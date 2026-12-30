@@ -16,6 +16,8 @@
 using IRON
 using Random, Printf
 
+include("check.jl")
+
 # --- running it -----------------------------------------------------------------
 
 # Test operands and the exact product. `Int8` sums of up to 2^12 products stay
@@ -39,7 +41,8 @@ function run_case(M, K, N; launches = 20, kwargs...)
     a, b = NPUArray(A), NPUArray(B)
     c = NPUArray{Int32}(undef, M, N)
     IRON.run!(compiled, a, b, c)
-    Array(c) == expected || error(
+    check(
+        Array(c) == expected,
         "$T $(M)x$(K)x$(N): the NPU result differs from the host's in \
         $(count(Array(c) .!= expected)) of $(length(expected)) entries"
     )
@@ -56,7 +59,7 @@ function run_case(M, K, N; launches = 20, kwargs...)
             copyto!(result, c)
         end
     end
-    result == expected || error("$T $(M)x$(K)x$(N): the result changed between launches")
+    check(result == expected, "$T $(M)x$(K)x$(N): the result changed between launches")
     ops = 2.0 * M * K * N
     @printf(
         "%-13s %5d x %5d x %5d   exact   launch %8.3f ms (%7.1f GOP/s)   with transfers %8.3f ms (%7.1f GOP/s)\n",

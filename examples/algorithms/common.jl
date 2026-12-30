@@ -12,15 +12,11 @@ using Printf
 using Random: Xoshiro
 
 include(joinpath(@__DIR__, "..", "timing.jl"))
+include(joinpath(@__DIR__, "..", "check.jl"))
 
 const RUN = get(ENV, "IRON_RUN", "0") == "1"
 # `IRON_REPORT=1` prints what IRON derives from each kernel before it is launched.
 const REPORT = get(ENV, "IRON_REPORT", "0") == "1"
-# `IRON_CHECK=0` leaves out the comparisons with the host.
-const CHECK = get(ENV, "IRON_CHECK", "1") == "1"
-
-# Stop with `message` unless `ok`.
-check(ok, message) = (ok || !CHECK) ? nothing : error(message)
 
 # The time in ms of `calls` calls of `f` in a row, each waited for: the smallest
 # and the median, after `warmup` seconds of calls.

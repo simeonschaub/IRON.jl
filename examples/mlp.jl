@@ -34,6 +34,8 @@ using Microfloats: Float8_E4M3FN, Float8_E5M2, Float6_E2M3FN, Float6_E3M2FN, Flo
 using LinearAlgebra: BLAS
 using Random, Printf
 
+include("check.jl")
+
 @fuse function mlp(x, W1, b1, W2, b2, W3, b3)
     h1 = BFloat16.(relu.(W1 * x .+ b1))
     h2 = BFloat16.(relu.(W2 * h1 .+ b2))
@@ -168,19 +170,22 @@ function run_case(sizes, batch)
     compile_s = @elapsed p = Array(mlp(npu_x, on_npu...))
     difference = maximum(abs, p .- expected)
     agree = count(argmax(p; dims = 1) .== argmax(expected; dims = 1))
-    difference <= TOLERANCE || error(
+    check(
+        difference <= TOLERANCE,
         "MLP $(join(sizes, '-')), batch $batch: the NPU's probabilities differ from \
         the host's by up to $difference, more than $TOLERANCE"
     )
 
     activations = Activations(npu_x, on_npu[1], on_npu[3], on_npu[5])
-    Array(mlp!(activations, npu_x, on_npu...)) == p || error(
+    check(
+        Array(mlp!(activations, npu_x, on_npu...)) == p,
         "MLP $(join(sizes, '-')), batch $batch: `mlp!` and `mlp` give different results"
     )
     # The cores' softmax against the host's of the same logits.
     on_host = mlp_host_softmax!(activations, npu_x, on_npu...)
     softmax_difference = maximum(abs.(p .- on_host) ./ on_host)
-    softmax_difference <= SOFTMAX_TOLERANCE || error(
+    check(
+        softmax_difference <= SOFTMAX_TOLERANCE,
         "MLP $(join(sizes, '-')), batch $batch: the softmax of the cores differs from \
         the host's by a relative $softmax_difference, more than $SOFTMAX_TOLERANCE"
     )
@@ -212,12 +217,14 @@ function run_quantized(sizes, batch; shift = 11)
     on_npu = map(NPUArray, params)
     npu_x = NPUArray(x)
     compile_s = @elapsed y = Array(qmlp(npu_x, on_npu..., shift))
-    y == expected || error(
+    check(
+        y == expected,
         "quantized MLP $(join(sizes, '-')), batch $batch: $(count(y .!= expected)) of \
         $(length(y)) outputs of the NPU differ from the host's"
     )
     outputs = [NPUArray{Int8}(undef, n, batch) for n in (sizes[2], sizes[3], sizes[4])]
-    Array(qmlp!(outputs[3], outputs[1], outputs[2], npu_x, on_npu..., shift)) == expected || error(
+    check(
+        Array(qmlp!(outputs[3], outputs[1], outputs[2], npu_x, on_npu..., shift)) == expected,
         "quantized MLP $(join(sizes, '-')), batch $batch: `qmlp!` differs from the host"
     )
     npu = time_ms(() -> qmlp(npu_x, on_npu..., shift))
@@ -317,7 +324,8 @@ function run_weights(sizes, batch; time = time_ms)
         run() = scaled_mlp!(activations, npu_x, npu..., inv(scale))
         compile_s = @elapsed p = Array(run())
         difference = maximum(abs, p .- expected)
-        difference <= TOLERANCE || error(
+        check(
+            difference <= TOLERANCE,
             "MLP $(join(sizes, '-')), batch $batch, $name weights: the NPU's \
             probabilities differ from the host's by up to $difference, more than $TOLERANCE"
         )

@@ -17,6 +17,8 @@ using BFloat16s: BFloat16
 using LinearAlgebra: mul!
 using Random, Printf, Statistics
 
+include("check.jl")
+
 # Small integers, so that every product and sum is exact in `Float32` and the
 # result is compared for equality.
 operands(M, K, N) = BFloat16.(rand(-8:8, M, K)), BFloat16.(rand(-8:8, K, N))
@@ -31,7 +33,8 @@ function run_case(M, K, N; launches = 20)
     A, B = operands(M, K, N)
     a, b, c = NPUArray(A), NPUArray(B), NPUArray{Float32}(undef, M, N)
     first = @elapsed IRON.@sync mul!(c, a, b)
-    Array(c) == Float32.(Float64.(A) * Float64.(B)) || error(
+    check(
+        Array(c) == Float32.(Float64.(A) * Float64.(B)),
         "$(M)x$(K)x$(N): the NPU result differs from the host's"
     )
     later = median(@elapsed(IRON.@sync mul!(c, a, b)) for _ in 1:launches)

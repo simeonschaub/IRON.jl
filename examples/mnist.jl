@@ -36,6 +36,7 @@ using LinearAlgebra: BLAS
 using Printf: @printf
 
 include("timing.jl")
+include("check.jl")
 include("mnist_data.jl")
 include("mnist_train.jl")
 
@@ -296,7 +297,8 @@ function run_qmlp(params, data, cpu, cpu_times)
         n == 10000 && (logits = Array(run()))
         return run
     end
-    logits == expected || error(
+    check(
+        logits == expected,
         "MLP in Int8: $(count(logits .!= expected)) of $(length(logits)) logits of the NPU differ from the host's"
     )
     ties = count(c -> count(==(maximum(c)), c) > 1, eachcol(logits))
