@@ -1023,6 +1023,37 @@ module TileKernels
         nt.store(y, (1, j), nt.load(a, (1, j), tiles) .+ nt.load(row, (1, j), (1, tiles[2])))
         return nothing
     end
+    # A conversion written with vectors: its rows counted, computed from the number of the vector, and the same
+    # for the diagonal of a square of such parts, whose columns are that number.
+    function narrowed_vector!(c, a, row, column)
+        IRON.vstore!(IRON.Vec{16, BFloat16}(IRON.vload(IRON.Vec{16, Float32}, a, row, column)), c, row, column)
+        return nothing
+    end
+    function rows_counted!(c, a)
+        for j in 1:size(a, 2), row in 1:16:size(a, 1)
+            narrowed_vector!(c, a, row, j)
+        end
+        return nothing
+    end
+    function vectors_counted!(c, a)
+        for j in 1:size(a, 2), i in 1:(size(a, 1) ÷ 16)
+            narrowed_vector!(c, a, (i - 1) * 16 + 1, j)
+        end
+        return nothing
+    end
+    function diagonal_counted!(c, a)
+        for i in 1:(size(a, 1) ÷ 16)
+            narrowed_vector!(c, a, (i - 1) * 16 + 1, i)
+        end
+        return nothing
+    end
+    function narrowed_by!(y, x, f!, tiles)
+        j = nt.bid(1)
+        c = nt.Tile{BFloat16}(undef, tiles...)
+        f!(c, nt.load(x, (1, j), tiles))
+        nt.store(y, (1, j), c)
+        return nothing
+    end
     # Parts of a tile that start at any row, by a function of what gives the part at a row.
     function rows_apart!(y, x, f, tiles)
         S, columns, km = tiles
@@ -2244,6 +2275,20 @@ end
         @test loops(TileKernels.broadcast_of!, (64, 16), rectified) == loops(TileKernels.broadcast_of!, (64, 1), rectified)
         # What a column has one element of is read for each column.
         @test loops(TileKernels.row_added!, (64, 16)) == loops(TileKernels.row_added!, (64, 1)) + 1
+    end
+
+    @testset "a loop that counts vectors is one that counts their rows" begin
+        function narrowed(f!)
+            types = Tuple{nt.TileArray{BFloat16, 2}, nt.TileArray{Float32, 2}, typeof(nt.Constant(f!)), typeof(nt.Constant((64, 32)))}
+            return IRON.tile_kernel(TileKernels.narrowed_by!, types)
+        end
+        core(f!) = first(split(generate_mlir(IRON.canonical_program(IRON.kernels_design([narrowed(f!)]))), "aie.end"))
+        @test core(TileKernels.vectors_counted!) == core(TileKernels.rows_counted!)
+        # A number of the vector that is used for more than its row stays.
+        steps = Int[]
+        ir = narrowed(TileKernels.diagonal_counted!).ir
+        IRON.RegionIR.walk(op -> (loop = IRON.constant_loop(ir, op)) === nothing || push!(steps, loop[3]), ir)
+        @test steps == [1]
     end
 
     @testset "a number in a broadcast has the lanes of what it is converted to" begin

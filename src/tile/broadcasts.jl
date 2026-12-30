@@ -48,6 +48,36 @@ function constant_loop(ir::RegionIR.IR, op::RegionIR.Op)
     return (bounds..., RegionIR.attributes(ir, op).inclusive)
 end
 
+# Have loops that count the vectors of a column count its rows: `for i in 1:n`, of whose counter only
+# `(i - 1) * L + 1` is used, with constants `n` and `L`, becomes `for row in 1:L:(n * L)`. The loops of broadcasts
+# are written so, and what reads loops knows them (see `is_straight`).
+function count_rows!(ir::RegionIR.IR)
+    loops = RegionIR.Op[]
+    RegionIR.walk(op -> constant_loop(ir, op) === nothing || push!(loops, op), ir)
+    for loop in loops
+        lower, upper, step, inclusive = constant_loop(ir, loop)
+        counter = only(RegionIR.arguments(ir, only(RegionIR.regions(ir, loop))))
+        before, vectors = only_used_in(ir, Core.Intrinsics.sub_int, [counter])
+        L, starts = only_used_in(ir, Core.Intrinsics.mul_int, vectors)
+        after, rows = only_used_in(ir, Core.Intrinsics.add_int, starts)
+        lower == step == before == after == 1 && L > 1 || continue
+        foreach(row -> RegionIR.replace_uses!(ir, row => counter), rows)
+        RegionIR.setoperand!(ir, RegionIR.Use(loop, 2), RegionIR.Literal((upper - !inclusive) * L + !inclusive))
+        RegionIR.setoperand!(ir, RegionIR.Use(loop, 3), RegionIR.Literal(L))
+        RegionIR.redefined!(ir, counter)
+    end
+    RegionIR.dce!(ir)
+    return ir
+end
+
+# The constant `c` and the results of all that `values` are used in, if that is only `f(value, c)`; otherwise 0 and none.
+function only_used_in(ir::RegionIR.IR, f, values::Vector{RegionIR.Value})
+    ops = unique(use.op for v in values for use in RegionIR.uses(ir, v))
+    constants = unique(called(ir, op) === f ? constant_operand(ir, RegionIR.operands(ir, op, :args)[2]) : nothing for op in ops)
+    length(constants) == 1 && only(constants) isa Int || return 0, RegionIR.Value[]
+    return only(constants), RegionIR.Value[RegionIR.result(ir, op) for op in ops]
+end
+
 is_tile_value(ir::RegionIR.IR, o) = o isa RegionIR.Value && (T = RegionIR.type(ir, o); T isa DataType && T <: Tile)
 
 # What a loop of a broadcast is made of.
