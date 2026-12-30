@@ -1334,7 +1334,8 @@ end
     kernel_body!(Val(key), bid1, bid2, words, own, shared, out, pool...)
 
 The code of the tile kernel whose [`CorePlan`](@ref) has `key`, for the grid
-point `(bid1, bid2)`, in the program of a core: `words` holds the header of the stage,
+point with index `bid1` along the first axis and number `bid2` among the points of
+the others, in the program of a core: `words` holds the header of the stage,
 the handles are those of the core's streams, and `pool` the buffers of the core.
 """
 @intrinsic kernel_body!(key::Val, bid1::Int, bid2::Int, words::Tile, own::FifoHandle, shared::FifoHandle, out::FifoHandle, pool::Tile...)::Nothing
@@ -1409,7 +1410,7 @@ end
 # What the `nputile` operations of the kernel being emitted are made from.
 struct TileEmission
     plan::CorePlan
-    bids::NTuple{2, IR.Value}
+    bids::NTuple{2, IR.Value}   # the index along the first axis, and the number among the points of the others
     words::IR.Value
     words_type::Type
     handles::NTuple{3, Any}
@@ -1551,7 +1552,7 @@ function fill_tile!(kc::KernelContext, block::IR.Block, op::RegionIR.Op, tile::P
 end
 
 # The index along `axis`, the second or third, of the point with number `n` of both, where the second
-# has `points`.
+# has `points`. A core divides by a function, which is shorter for 32 bits without signs than for an `Int`.
 @inline function dealt_point(::Val{axis}, n::Int, points::Int) where {axis}
     z = Core.Intrinsics.udiv_int((n - 1) % UInt32, points % UInt32) % Int
     return axis == 3 ? z + 1 : n - z * points
@@ -1568,7 +1569,8 @@ function emit_tile_op!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
         axis = constant_operand(ir, RegionIR.operand(ir, op, :axis))
         axis in 1:3 || throw(KernelError("`nt.bid($axis)` at $(kernel_line(ir, op)): a grid has at most three axes"))
         points = RegionIR.operands(ir, op, :points)
-        kc.values[RegionIR.result(ir, op)] = isempty(points) ? em.bids[axis] :
+        # Without `points`, a kernel has no third axis (see `split_dealt_axes!`): `axis` is the first or second.
+        kc.values[RegionIR.result(ir, op)] = isempty(points) ? em.bids[axis == 1 ? 1 : 2] :
             emit_helper!(kc, block, dealt_point, Val(axis), Int => em.bids[2], Int => lookup!(kc, block, only(points)))
     elseif k == k"nputile.load"
         how = plan.loads[op]

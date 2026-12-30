@@ -673,19 +673,24 @@ end
 # The points of `grid` that are dealt out to the columns: those after the first axis.
 column_points(grid::Dims) = prod(Base.tail(grid))
 
+# Whether the rounds of a column with `share` are whole points of the third axis apart: all are at one point
+# of the second.
+steps_third_axis(grid::Dims, share) = length(grid) == 3 && share.step % grid[2] == 0
+
 # How much something grows by from one round of a column with `share` to the next, while it grows evenly
 # (see `even_rounds`), if it grows by `along(axis)` from one point along an axis of the grid to the next.
 function round_step(along, grid::Dims, share)
     length(grid) == 1 && return CORE_ROWS * share.step * along(GridAxis(1))
-    # Whole steps along the third axis.
-    length(grid) == 3 && share.step % grid[2] == 0 && return share.step ÷ grid[2] * along(GridAxis(3))
+    steps_third_axis(grid, share) && return share.step ÷ grid[2] * along(GridAxis(3))
     return share.step * along(GridAxis(2))
 end
 
-# For how many rounds of a column with `share`, from its first, the index of `a` grows evenly: up to
-# where the third axis of `grid` has its next point, unless that is as far as the next of the second.
+# For how many rounds of a column with `share`, from its first, the index of `a` grows by `round_step`: all
+# of them if the column stays at one point of the second axis, or if the index counts the points of both axes
+# in a row (its multiple of `nt.bid(3)` is `grid[2]` times that of `nt.bid(2)`). Otherwise, it is the rounds
+# before the next point of the third axis.
 function even_rounds(grid::Dims, share, a::TileAccess)
-    even = length(grid) < 3 || share.step % grid[2] == 0 ||
+    even = length(grid) < 3 || steps_third_axis(grid, share) ||
         all(i -> coefficient(i, GridAxis(3)) == grid[2] * coefficient(i, GridAxis(2)), a.index)
     return even ? share.rounds : (grid[2] - 1 - share.base % grid[2]) ÷ share.step + 1
 end
@@ -1373,9 +1378,10 @@ end
 
 What the header buffer of a launch of `stages` (a vector of
 [`StageLaunch`](@ref)) holds, as 32-bit words: for every stage, column and core
-the kind of the stage's kernel, the rounds of the core, for both grid axes the
-grid point of its first round and the step to the next, and the values of the
-kernel that are known when the launch starts.
+the kind of the stage's kernel, the rounds of the core, for the first axis
+of the grid the index of its first round and the step to the next, the same for the
+number of the point among those of the other axes, and the values of the kernel
+that are known when the launch starts.
 
 The `Float32` arguments of the kernels are not among those: they are given
 when the launch runs, and may differ from one run to the next. `floats` has,
@@ -1447,9 +1453,9 @@ function header_words(design::TileDesign, stages::Vector{StageLaunch})
             end
             continue
         end
+        # A core counts the points of the second and third axis as those of one (see `dealt_point`).
+        dealt = length(grid) == 3 ? (first(grid), column_points(grid)) : grid
         for share in launch_shares(stage.plan; most = design.cols), r in 1:CORE_ROWS
-            # A core counts the points of the second and third axis as those of one (see `dealt_point`).
-            dealt = length(grid) == 3 ? (first(grid), column_points(grid)) : grid
             here, next = share_point(dealt, share, r, 0), share_point(dealt, share, r, 1)
             point(axis) = get(here, GridAxis(axis), 1)
             step(axis) = get(next, GridAxis(axis), 1) - point(axis)

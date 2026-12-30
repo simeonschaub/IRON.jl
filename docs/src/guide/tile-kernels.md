@@ -143,7 +143,9 @@ every step of the compiler.
   `examples/tile_attention.jl` computes a head in each core.
 - **A third axis** is dealt to the columns together with the second, which
   counts fastest: a grid `(4, y, z)` is `(4, y * z)` with two indices for its
-  points. `examples/tile_fmha.jl` has the heads of queries that share their
+  points. An index that counts both in a row is `(nt.bid(3) - 1) * Y + nt.bid(2)`,
+  where the constant `Y` is the extent `y` of the second axis: with a smaller one,
+  several points have the same tile. `examples/tile_fmha.jl` has the heads of queries that share their
   keys along the second axis, and the heads of keys along the third. More
   independent dimensions become one by a `reshape` of the arrays.
 - **Tiles must fit.** A core holds two buffers for each of its streams, each
