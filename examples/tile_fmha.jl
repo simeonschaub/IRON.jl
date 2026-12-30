@@ -7,7 +7,7 @@
 # | the grid is (tiles of queries, heads * batches) | (4, heads of `Q` for a head of `K`, heads of `K` * batches), and a loop over rounds of 4 tiles | the four cores of a column share the keys of a head |
 # | arrays `D x length x heads x batches` | `D x length x (heads * batches)`, reshaped by `fmha!` | an index is a sum of multiples of `nt.bid`s, without `cld` and `mod1` |
 # | `off_kv_h = cld(head_idx, QUERY_GROUP_SIZE)` | `off_kv_h = nt.bid(3)`, and `head_idx` is computed from it | the same |
-# | a causal kernel stops at the last block of keys it sees | it goes over all blocks | the blocks are sent to four cores that stop at different ones |
+# | a causal kernel stops at the last block of keys that its tile of queries sees | at the last that one of the 4 tiles sees, `k_blocks`, with a launch of the kernel for every round (`fmha_rounds!`) | the four cores are sent the same blocks |
 # | one mask, a tile of `Bool` | two sums with `ifelse` | a core cannot store a tile of `Bool` |
 # | scores are masked, then scaled | the queries are scaled | once for all keys, and a product of `Float32` with `-Inf` is a NaN on a core |
 # | exponentials in `Float32` | in `BFloat16`, with sums in `Float32` | a core computes them in a third of the time; the relative error of the results is 0.2% to 0.6% for 128 to 4096 keys, the most where few keys have most of the weight, and 0.2% in `Float32` |
@@ -25,7 +25,7 @@ const INV_LOG_2 = Float32(1.0 / log(2.0))
 const CORES = 4    # of a column, which share the keys of a head
 
 function fmha_kernel(
-        Q, K, V, Out, qk_scale::Float32, input_pos::Int, rounds::Int,
+        Q, K, V, Out, qk_scale::Float32, input_pos::Int, rounds_before::Int, rounds::Int, k_blocks::Int,
         TILE_D::Int, TILE_M::Int, TILE_N::Int, QUERY_GROUP_SIZE::Int, CAUSAL::Bool, EVEN_K::Bool,
     )
     T = eltype(Q)
@@ -37,7 +37,7 @@ function fmha_kernel(
     k_seqlen = size(K, 2)
 
     for round in 1:rounds
-        idx_x = CORES * (round - 1) + nt.bid(1)           # the tile of queries
+        idx_x = CORES * (rounds_before + round - 1) + nt.bid(1)    # the tile of queries
         offs_m = (idx_x - 1) * TILE_M + input_pos .+ offs_m_tile
 
         # The largest score, the sum of the weights, and the weighted values so far.
@@ -51,7 +51,7 @@ function fmha_kernel(
         mask_start = fld(k_seqlen, TILE_N)
         CAUSAL && (mask_start = min(mask_start, fld(input_pos + (idx_x - 1) * TILE_M, TILE_N)))
 
-        for j in 0:(cld(k_seqlen, TILE_N) - 1)
+        for j in 0:(k_blocks - 1)
             k = reshape(nt.load(K; index = (j + 1, 1, off_kv_h), shape = (TILE_N, TILE_D, 1), order = (2, 1, 3)), (TILE_N, TILE_D))
             qk = muladd(k, q, zeros(Float32, (TILE_N, TILE_M)))
 
@@ -80,17 +80,26 @@ function fmha_kernel(
     return nothing
 end
 
+# All rounds at once, or, if causal, one at a time over the blocks of keys that its queries see.
+function fmha_rounds!(Q, K, V, Out, qk_scale, input_pos, grid, tile_m, tile_n, causal, constants)
+    rounds = cld(size(Q, 2), CORES * tile_m)
+    at_once = causal ? 1 : rounds
+    for before in 0:at_once:(rounds - 1)
+        seen = causal ? min(size(K, 2), input_pos + CORES * tile_m * (before + 1)) : size(K, 2)
+        @tile grid = grid fmha_kernel(Q, K, V, Out, qk_scale, input_pos, before, at_once, cld(seen, tile_n), constants...)
+    end
+    return nothing
+end
+
 # `Out` and `Q` are `D x queries x heads x batches`, `K` and `V` the same with the keys and
 # with one head for every `query_group_size` of the queries.
 function fmha!(Out, Q, K, V; qk_scale = 1 / sqrt(Float32(size(Q, 1))), input_pos = 0, causal = false, tile_m = 32, tile_n = 32)
     D_k, SeqLen_Q, Heads, Batch = size(Q)
     SeqLen_KV, KV_Heads = size(K, 2), size(K, 3)
     heads_in_a_row(A) = reshape(A, size(A, 1), size(A, 2), :)
-    @npu grid = (CORES, Heads ÷ KV_Heads, KV_Heads * Batch) fmha_kernel(
-        map(heads_in_a_row, (Q, K, V, Out))..., qk_scale, input_pos, cld(SeqLen_Q, CORES * tile_m),
-        nt.Constant(D_k), nt.Constant(tile_m), nt.Constant(tile_n), nt.Constant(Heads ÷ KV_Heads),
-        nt.Constant(causal), nt.Constant(SeqLen_KV % tile_n == 0),
-    )
+    grid = (CORES, Heads ÷ KV_Heads, KV_Heads * Batch)
+    constants = map(nt.Constant, (D_k, tile_m, tile_n, Heads ÷ KV_Heads, causal, SeqLen_KV % tile_n == 0))
+    @npu fmha_rounds!(map(heads_in_a_row, (Q, K, V, Out))..., qk_scale, input_pos, grid, tile_m, tile_n, causal, constants)
     return Out
 end
 
