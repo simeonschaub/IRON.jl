@@ -342,6 +342,15 @@ for (f, float_kind, int_kind) in ((:vreduce_add, "add", "add"), (:vreduce_max, "
     end
 end
 
+# The core compiler would call a routine for each product of 64-bit lanes.
+function check_product(@nospecialize(V))
+    eltype(V) <: Integer && bitwidth(eltype(V)) == 64 && kernel_error(
+        "`*` and `muladd` do not compile for $(latest_string(V)): the vector unit multiplies \
+        lanes of at most 32 bits. A number like `2` makes lanes 64 bits wide; write `Int32(2)`"
+    )
+    return nothing
+end
+
 # Elementwise vector arithmetic is `arith` over a vector type, not a separate
 # dialect: `arith.mulf %a, %b : vector<8xf32>` is what convert-vector-to-aievec
 # turns into an `aievec.mul_elem`.
@@ -368,6 +377,7 @@ for (f, name, float_op, int_op, unsigned_op) in (
         ($(f in (:vmax, :vmin)) && T <: Integer && bitwidth(T) == 32 && lanes(R) == 64) && kernel_error(
             "`max` and `min` do not compile for $(latest_string(R)): of 32 bits, 16 lanes compare"
         )
+        $(f === :vmul) && check_product(R)
         builder = T <: AbstractFloat ? $float_op : T <: Unsigned ? $unsigned_op : $int_op
         a, b = (lookup!(kc, block, o) for o in ops)
         result = mlir_type(kc.ctx, R)
@@ -550,6 +560,7 @@ end
 
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vfma), ops)
     reject_float16("`muladd` of lanes does", T)
+    check_product(T)
     a, b, c = (lookup!(kc, block, o) for o in ops)
     result = mlir_type(kc.ctx, T)
     fma(x, y, acc) = push_result!(block, vector.fma(x, y, acc; result, location = loc(kc.ctx)))
