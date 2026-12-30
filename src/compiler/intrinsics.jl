@@ -342,6 +342,23 @@ for (f, float_kind, int_kind) in ((:vreduce_add, "add", "add"), (:vreduce_max, "
     end
 end
 
+# The product of two vectors of the integers `V`. The vector unit has none of 64-bit lanes,
+# and the core compiler calls `__muldi3` for each. On a core these calls are made here: a
+# loop with calls that the core compiler makes itself becomes a hardware loop, and some
+# of these end after half of their passes.
+function integer_product!(kc::KernelContext, block::IR.Block, @nospecialize(V), a::IR.Value, b::IR.Value)
+    at, wide = loc(kc.ctx), IR.Type(Int64; context = kc.ctx)
+    in_core(kc) && bitwidth(eltype(V)) == 64 || return push_result!(block, arith.muli(a, b; result = IR.type(a), location = at))
+    product = a
+    for i in 1:lanes(V)
+        properties = ["static_position" => parse(IR.Attribute, "array<i64: $(i - 1)>"; context = kc.ctx)]
+        lane_op!(name, result, operands...) = push_result!(block, create_op(name, at; operands = IR.Value[operands...], results = IR.Type[result], properties))
+        factors = IR.Value[lane_op!("vector.extract", wide, v) for v in (a, b)]
+        product = lane_op!("vector.insert", IR.type(a), external_call!(kc, block, "__muldi3", factors, wide), product)
+    end
+    return product
+end
+
 # Elementwise vector arithmetic is `arith` over a vector type, not a separate
 # dialect: `arith.mulf %a, %b : vector<8xf32>` is what convert-vector-to-aievec
 # turns into an `aievec.mul_elem`.
@@ -370,6 +387,7 @@ for (f, name, float_op, int_op, unsigned_op) in (
         )
         builder = T <: AbstractFloat ? $float_op : T <: Unsigned ? $unsigned_op : $int_op
         a, b = (lookup!(kc, block, o) for o in ops)
+        (T <: Integer && $(f === :vmul)) && return integer_product!(kc, block, R, a, b)
         result = mlir_type(kc.ctx, R)
         return push_result!(block, builder(a, b; result, location = loc(kc.ctx)))
     end
@@ -565,8 +583,7 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vfma), 
     eltype(T) <: AbstractFloat && return fma(a, b, c)
     # vector.fma is floating-point only, so an integer multiply-accumulate is
     # spelled out. The two ops fuse again downstream.
-    product = push_result!(block, arith.muli(a, b; result, location = loc(kc.ctx)))
-    return push_result!(block, arith.addi(product, c; result, location = loc(kc.ctx)))
+    return push_result!(block, arith.addi(integer_product!(kc, block, T, a, b), c; result, location = loc(kc.ctx)))
 end
 
 # --- negation, roots ------------------------------------------------------------

@@ -220,6 +220,12 @@ end
         @test occursin("@__addsf3", ir) && !occursin("arith.addf", ir)
         ir = core(((x, y) -> muladd(x, y, x),), BFloat16)
         @test occursin("@__addsf3", ir) && occursin("@__truncsfbf2", ir) && !occursin(r"arith\.(add|mul)f .* : bf16", ir)
+        # Products of 64-bit lanes are calls too, so that no hardware loop is made around them.
+        S = Tile{Int64, Tuple{64}}
+        for f in (*, (x, y) -> muladd(x, y, x))
+            ir = generate_mlir(kernel_program(OnLanes{Tuple{typeof(f)}, 4}(), S, S, S))
+            @test count("callee = @__muldi3", ir) == 4 && !occursin("arith.muli", ir)
+        end
         # Peano has no routine that converts a float to 64 bits.
         for T in (Float32, BFloat16)
             @test_throws "unsafe_trunc(Int32, x)" core(((x, y) -> y + (unsafe_trunc(Int, x) == 3),), T)

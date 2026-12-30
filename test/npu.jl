@@ -525,6 +525,16 @@ if npu_present()
             end
         end
 
+        @testset "products of 64-bit lanes" begin
+            rng = Xoshiro(64)
+            for T in (Int64, UInt64), N in (4, 8, 16)
+                a, b = rand(rng, T, 64), rand(rng, T, 64)
+                for f in (*, (x, y) -> muladd(x, y, x))
+                    @test only(on_lanes((f,), N, a, b)) == f.(a, b)
+                end
+            end
+        end
+
         @testset "a narrowing without a shift leaves halves to the even" begin
             # The square of 1 + k/16 with an odd k below 6 is half way between
             # two `BFloat16`, at any power of two and with either sign.
