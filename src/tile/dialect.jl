@@ -29,7 +29,7 @@ when it is loaded.
 | `nputile.size` | `array`, `axis` | | the size of a host array along `axis` |
 | `nputile.overlap` | `array`, `axis`, `length` | | the elements that the last tile of `length` along `axis` of a host array shares with the one before, 0 where a launch pads it |
 | `nputile.load` | `array`, `index...` | `shape`, `step`, `padding`, `edge`, `hold` | the tile of `shape` whose origin is `(index - 1) * step`; `padding` is what it holds past the end of the array, a member of `nt.PaddingMode`; `edge` says for every dimension whether it reaches past it (`:pad`) or ends with it (`:overlap`); of a matrix in low precision, whose storage is whole tiles, `:padded` and `:ended` are an `:overlap` whose last tile is stored padded, or ends with the matrix |
-| `nputile.store` | `array`, `tile`, `index...` | `step`, `edge` | |
+| `nputile.store` | `array`, `tile`, `index...` | `step`, `edge`, `overlap` | `overlap` says that grid points may store the same elements |
 | `nputile.tile` | `fill...` | | a tile of the core's own, with every element `fill` if it is given |
 | `nputile.mac` | `a`, `b`, `c` | `coded` | `c` with the product `a * b` added to it, in the memory of `c`; `a` is the codes of a tile in low precision of the type `coded`, or the transpose of the first factor if `coded` is `TransposedTile`, or the factors are in block floating point if it is a `BFP16Factors`, and either may be a tile of `BFloat16` that is converted as it is multiplied (see `join_conversions!`), and else `coded` is `nothing`; `b` may be an `nputile.extract` that is not contiguous, whose rows are those of the product |
 | `nputile.extract` | `tile`, `index...` | | the part of `tile` of the shape of the result at `index`, which counts parts of that shape from 1, in the memory of `tile`; one that is not contiguous, as the first rows of a matrix, is the second factor of an `nputile.mac` only |
@@ -60,7 +60,7 @@ function register_nputile_dialect!()
     )
     RegionIR.register_kind!(
         :nputile, :store; operands = [:array, :tile, Symbol("index...")],
-        attributes = [:step => Tuple, :edge => Tuple],
+        attributes = [:step => Tuple, :edge => Tuple, :overlap => Bool],
     )
     RegionIR.register_kind!(
         :nputile, :tile; operands = [Symbol("fill...")], results = 1,
@@ -260,11 +260,15 @@ function convert_calls!(ir::RegionIR.IR)
             hold = val_parameter(ir, op, args[6], "`hold` of the tiles that are loaded")
             RegionIR.replace!(ir, op, k"nputile.load", args[1], args[7:end]...; attributes = (; shape, step, padding, edge, hold))
         elseif f === store_tile
+            T = RegionIR.type(ir, args[2])
+            (T isa DataType && T <: Tile) ||
+                throw(KernelError("the type of the tile that is stored at $(kernel_line(ir, op)) is not known. $(untyped_call(ir))"))
             step = val_parameter(ir, op, args[3], "step of the tiles that are stored")
             edge = val_parameter(ir, op, args[4], "`edge` of the tiles that are stored")
+            overlap = val_parameter(ir, op, args[5], "`overlap` of the tiles that are stored")
             RegionIR.replace!(
-                ir, op, k"nputile.store", args[1], args[2], args[5:end]...;
-                types = (), attributes = (; step, edge),
+                ir, op, k"nputile.store", args[1], args[2], args[6:end]...;
+                types = (), attributes = (; step, edge, overlap),
             )
         elseif f === new_tile
             RegionIR.replace!(ir, op, k"nputile.tile")

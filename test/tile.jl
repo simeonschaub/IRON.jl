@@ -477,6 +477,83 @@ module TileKernels
         return nothing
     end
 
+    # Every fourth tile of rows, from one that a launch is given.
+    function every_fourth!(y, x, n::Int, tiles)
+        for i in n:4:nt.num_tiles(x, 1, tiles)
+            nt.store(y, (i, nt.bid(1)), nt.load(x, (i, nt.bid(1)), tiles) .+ 1.0f0)
+        end
+        return nothing
+    end
+    function every_other!(y, x, tiles)
+        for i in 1:2:nt.num_tiles(x, 1, tiles)
+            nt.store(y, (i, nt.bid(1)), nt.load(x, (i, nt.bid(1)), tiles))
+        end
+        return nothing
+    end
+    const DOWN_LINE = @__LINE__() + 3
+    function counts_down!(y, x, tiles)
+        for i in 4:-1:1
+            nt.store(y, (i, nt.bid(1)), nt.load(x, (i, nt.bid(1)), tiles))
+        end
+        return nothing
+    end
+    untyped_tile!(y, x, tiles) = (nt.store(y, (1, nt.bid(1)), Base.inferencebarrier(nt.load(x, (1, nt.bid(1)), tiles))); nothing)
+
+    # Stores of two grid points that share elements.
+    const SUM_LINE = @__LINE__() + 1
+    sum_store!(y, x, tiles) = (nt.store(y, (1, nt.bid(1) + nt.bid(2)), nt.load(x, (1, 1), tiles)); nothing)
+    window_store!(y, x, tiles) = (nt.store(nt.eachtile(y, tiles; step = (64, 1)), (1, nt.bid(1)), nt.load(x, (1, 1), tiles)); nothing)
+    function loop_store!(y, x, tiles)
+        for i in 1:4
+            nt.store(y, (1, i + nt.bid(1)), nt.load(x, (1, 1), tiles))
+        end
+        return nothing
+    end
+    # One grid point may store a tile again, and tiles far apart share nothing.
+    function interleaved!(y, x, tiles)
+        for again in 1:3, i in 1:100
+            nt.store(y, (1, nt.bid(1) + 1000 * (i - 1)), nt.load(x, (1, again), tiles))
+        end
+        return nothing
+    end
+    function pairs_of_columns!(y, x, tiles)
+        for i in 1:cld(nt.num_tiles(y, 2, tiles), 2)
+            nt.store(y, (1, nt.bid(1) + 2 * (i - 1)), nt.load(x, (1, nt.bid(1)), tiles))
+        end
+        return nothing
+    end
+    # The last four tiles are moved back to end with the array.
+    moved_back!(y, x, tiles) = move_back!(y, x, tiles, nt.Constant(false))
+    moved_groups!(y, x, tiles) = move_back!(y, x, tiles, nt.Constant(true))
+    @inline function move_back!(y, x, tiles, ::nt.Constant{Bool, overlap}) where {overlap}
+        ys, xs = nt.eachtile(y, tiles; step = (64, 1)), nt.eachtile(x, tiles; step = (64, 1))
+        j = 16 * (nt.bid(1) - 1) + 1
+        for g in 1:(cld(size(y, 2), 64) - 1)
+            nt.store(ys, (1, 64 * (g - 1) + j), nt.load(xs, (1, 64 * (g - 1) + j)); overlap)
+        end
+        nt.store(ys, (1, size(y, 2) - 64 + j), nt.load(xs, (1, size(y, 2) - 64 + j)); overlap)
+        return nothing
+    end
+    # Of these two stores, one may store what the other does, and the other may not.
+    function one_overlaps!(y, x, tiles)
+        nt.store(y, (1, nt.bid(1)), nt.load(x, (1, nt.bid(1)), tiles); overlap = true)
+        nt.store(y, (1, nt.bid(1) + 1), nt.load(x, (1, nt.bid(1) + 1), tiles))
+        return nothing
+    end
+    first_column!(y, x, tiles) = (nt.store(y, (1, 1), nt.load(x, (1, nt.bid(1)), tiles)); nothing)
+    column_copy!(y, x, tiles) = (nt.store(y, (1, nt.bid(1)), nt.load(x, (1, nt.bid(1)), tiles)); nothing)
+    overlapping_copy!(y, x, tiles) = (nt.store(y, (1, nt.bid(1)), nt.load(x, (1, 1), tiles); edge = :overlap); nothing)
+    narrow_index!(y, x, tiles) = (nt.store(y, (1, nt.bid(1)), nt.load(x, (1, Int((nt.bid(1) * 100) % Int8)), tiles)); nothing)
+    checked_index!(y, x, tiles) = (nt.store(y, (1, nt.bid(1)), nt.load(x, (1, Int32(nt.bid(1))), tiles)); nothing)
+    past_end!(y, x, tiles) = (nt.store(y, (1, nt.bid(1) + 100), nt.load(x, (1, nt.bid(1)), tiles)); nothing)
+    const DIVISION_LINE = @__LINE__() + 2
+    function divides!(y, x, tiles)
+        for i in 1:(size(x, 1) ÷ (size(x, 2) - 640))
+            nt.store(y, (i, nt.bid(1)), nt.load(x, (i, nt.bid(1)), tiles))
+        end
+        return nothing
+    end
+
     function shared_store!(y, x, tiles)
         M, tn = tiles
         nt.store(y, (1, 1), nt.load(x, (1, nt.bid(1)), (M, tn)))
@@ -1861,6 +1938,21 @@ end
         kernel = IRON.tile_kernel(TileKernels.doubled!, Tuple{A(2), A(2), Int, typeof(nt.Constant((64, 16)))})
         plan = IRON.plan_launch(kernel; sizes = [(64, 64), (64, 128)], grid = (4,), integers = (40,))
         @test IRON.tile_origin(plan.mappings[1], Dict(IRON.GridAxis(1) => 2)) == 64 * (16 + 40)
+        @test sprint(show, plan) == "LaunchPlan of `doubled!` on the grid (4,)"
+        @test occursin(
+            r"^tile kernel `doubled!` on the grid \(4,\):\n  load  x .*step 64x1 at \(1, 16\*nt.bid\(1\) \+ n(\d+) \+ -15\).*; with n\1 = 40\n  store y .*nt.bid\(1\)$",
+            sprint(show, MIME("text/plain"), plan),
+        )
+
+        # A loop by a power of two above 2, whose start and end are known at launch.
+        F = nt.TileArray{Float32, 2}
+        kernel = IRON.tile_kernel(TileKernels.every_fourth!, Tuple{F, F, Int, typeof(nt.Constant((32, 16)))})
+        for (n, rows) in (1 => [1, 5, 9], 3 => [3, 7], 11 => Int[])
+            plan = IRON.plan_launch(kernel; sizes = [(320, 64), (320, 64)], grid = (4,), integers = (n,))
+            @test length(plan.mappings) == (isempty(rows) ? 0 : 2) && all(m -> m.trips == [length(rows)], plan.mappings)
+            @test all(m -> [IRON.tile_origin(m, Dict(IRON.GridAxis(1) => 1, IRON.LoopCounter(only(m.counters)) => t)) ÷ 32 + 1 for t in eachindex(rows) .- 1] == rows, plan.mappings)
+        end
+        @test occursin("scf.for", string(IRON.generate_mlir(IRON.canonical_program(IRON.kernels_design([kernel])))))
     end
 
     @testset "the code of a core" begin
@@ -1883,7 +1975,7 @@ end
         # tiles are padded to them, no smaller than the smallest tile, and one
         # for a tile of another element type.
         stored(T, shape, loops) = IRON.TileAccess(
-            1, :store, 1, T, shape, shape, :Undetermined, fill(:pad, length(shape)), 0, IRON.Affine[], fill(1, loops), first(kernel.accesses).op, "",
+            1, :store, 1, T, shape, shape, :Undetermined, fill(:pad, length(shape)), 0, false, IRON.Affine[], fill(1, loops), first(kernel.accesses).op, "",
         )
         object(stores...) = IRON.out_object_bytes(IRON.TileAccess[stores...], BFloat16)
         @test object(stored(BFloat16, [128, 4], 1)) == 1024
@@ -2117,8 +2209,53 @@ end
         @test occursin("not a sum of constant multiples", message) && occursin("tile.jl:", message)
         message = kernel_error(() -> IRON.tile_kernel(TileKernels.data_index!, T2))
         @test occursin("tile.jl:", message)
+        message = kernel_error(() -> IRON.tile_kernel(TileKernels.every_other!, T2))
+        @test occursin("a launch cannot tell its iterations", message) && occursin("a power of two above 2", message)
+        message = kernel_error(() -> IRON.tile_kernel(TileKernels.counts_down!, T2))
+        @test occursin("A loop over a range must count up", message) && endswith(message, "($(@__FILE__):$(TileKernels.DOWN_LINE))")
+        message = kernel_error(() -> IRON.tile_kernel(TileKernels.untyped_tile!, T2))
+        @test occursin(r"none of its `nt\.store`s is compiled.*The first value without a type.*tile\.jl:\d+", message)
+        message = kernel_error(() -> IRON.tile_kernel(TileKernels.checked_index!, T2))
+        @test occursin("write `i % Int32` and not `Int32(i)`", message)
         shared = IRON.tile_kernel(TileKernels.shared_store!, T2)
         @test occursin("does not depend on `nt.bid(1)`", kernel_error(() -> IRON.plan_launch(shared; sizes = [(64, 16), (64, 64)], grid = (4,))))
+
+        # Two grid points that store the same element, and tiles outside their arrays.
+        planned(f, grid, columns = 640) = kernel_error() do
+            kernel = IRON.tile_kernel(f, Tuple{A(2), A(2), typeof(nt.Constant((64, 16)))})
+            IRON.plan_launch(kernel; sizes = [(64, columns), (64, 640)], grid, reach = IRON.grid_reach(grid))
+        end
+        @test occursin(
+            "the store at $(@__FILE__):$(TileKernels.SUM_LINE) writes element (1, 33) of an array both for grid point (2, 1) and for grid point (1, 2)",
+            planned(TileKernels.sum_store!, (4, 2)),
+        )
+        @test planned(TileKernels.sum_store!, (4, 1)) == ""
+        @test occursin("for grid point (1,) and for grid point (2,)", planned(TileKernels.window_store!, (4,)))
+        @test occursin("for grid point (1,) in iteration 2 of its loop and for grid point (2,) in iteration 1", planned(TileKernels.loop_store!, (4,)))
+        @test planned(TileKernels.interleaved!, (1000,), 1_600_000) == ""
+        @test occursin("(1, 16001) of an array both for grid point", planned(TileKernels.interleaved!, (1001,), 1_600_016))
+        # A store can say that grid points store the same values.
+        @test occursin("or store with `overlap = true` if both", planned(TileKernels.moved_back!, (4,), 100))
+        @test planned(TileKernels.moved_back!, (4,), 128) == planned(TileKernels.moved_groups!, (4,), 100) == ""
+        @test occursin("two stores at", planned(TileKernels.one_overlaps!, (4,)))
+        # The last tiles of `edge = :overlap` share elements that are the same in both.
+        @test planned(TileKernels.overlapping_copy!, (9,), 130) == ""
+        # The cores compute four points of a grid of two. Those past its end store what is in the
+        # columns of the others, unless all tiles of a point are past those of the one before.
+        @test occursin("The grid has 2 points along its first axis, and the four cores", planned(TileKernels.pairs_of_columns!, (2,), 128))
+        # A grid of one point with a constant index, and with one that is past the end for the others.
+        message = planned(TileKernels.first_column!, (1,), 16)
+        @test occursin("for grid point (1,) and for grid point (2,)", message) && occursin("such as `nt.bid(1)` itself", message)
+        @test planned(TileKernels.column_copy!, (1,), 16) == ""
+        @test planned(TileKernels.pairs_of_columns!, (2,), 32) == ""
+        # Tiles past the end are in the padding, as those of a grid with more points than the array has tiles.
+        @test planned(TileKernels.past_end!, (1,)) == ""
+        # Two grid points share the last tile that `loop_store!` stores, which is an error only within the array.
+        @test occursin("(1, 33) of an array", planned(TileKernels.loop_store!, (2,), 40))
+        @test planned(TileKernels.loop_store!, (2,), 32) == ""
+        # An index that its type does not hold for some grid point.
+        @test occursin("is computed as `Int8`, which does not hold its values from 100 to 400", planned(TileKernels.narrow_index!, (4,)))
+        @test occursin("the division at $(@__FILE__):$(TileKernels.DIVISION_LINE) is 64 by 0", planned(TileKernels.divides!, (4,)))
 
         # A view past the end of its tile, which a core does not check: a
         # result padded for another stage has more tiles than are held.

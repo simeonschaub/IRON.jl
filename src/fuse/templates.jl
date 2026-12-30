@@ -627,7 +627,9 @@ end
 # The tile of the result of `fused_bands_groups!` at column `c` of the tiles
 # `ys`, from the tiles `xs` of `x`, which are those of its columns. Where a tile
 # of `x` has fewer columns than the group, the tiles of it are `next` apart, and
-# every tile of the weights is multiplied with all of them.
+# every tile of the weights is multiplied with all of them. A last group that is moved
+# back to end with the array has columns in common with the one before: both compute
+# them from the same weights and columns of `x`, and may store them (`overlap`).
 @inline function group_tile!(ys, W, xs, x, i::Int, c::Int, next::Int, parts::Int, tiles, ::Type{O}, held) where {O}
     tm, tn, Kp, M = tiles
     inner = parts_edge(x)
@@ -641,7 +643,7 @@ end
             sums = muladd(nt.extract(w, (1, 1), (tm, step)), nt.extract(part, (1, 1), (step, tn)), sums)
         end
         sums = muladd(nt.load(weights, (i, parts)), nt.load(xs, (parts, c)), sums)
-        nt.store(ys, (i, c), staged(sums, O, 0, held))
+        nt.store(ys, (i, c), staged(sums, O, 0, held); overlap = true)
         return nothing
     end
     n = loaded_columns(x, tn, Kp)
@@ -654,7 +656,7 @@ end
             end
         end
         for q in 1:(tn ÷ n)
-            nt.store(ys, (i, c + next * (q - 1)), staged(sums_rows(sums, q, (tm, n)), O, 0, held))
+            nt.store(ys, (i, c + next * (q - 1)), staged(sums_rows(sums, q, (tm, n)), O, 0, held); overlap = true)
         end
         return nothing
     end
@@ -666,14 +668,14 @@ end
             p == 1 || clear_rows!(part, Kp - step)
             sums = muladd(nt.load(weights, (i, p)), part, sums)
         end
-        nt.store(ys, (i, c), staged(sums, O, 0, held))
+        nt.store(ys, (i, c), staged(sums, O, 0, held); overlap = true)
         return nothing
     end
     for p in 1:parts
         part = part_rows(decoded(nt.load(xs, (p, c))), x, Val(inner), p, parts)
         sums = muladd(decoded(nt.load(W, (i, p), (tm, Kp); edge = (:overlap, inner))), part, sums)
     end
-    nt.store(ys, (i, c), staged(sums, O, 0, held))
+    nt.store(ys, (i, c), staged(sums, O, 0, held); overlap = true)
     return nothing
 end
 
@@ -723,6 +725,7 @@ spread_tail(cols::Int) = cols == CORE_COLUMNS ? () : (cols,)
 
 # The tile of the result of `fused_spread_columns!` of the core in column `c` of
 # the array: the tiles of `x` of its row are `next` apart, from column `first` on.
+# Two groups may store the same columns, as in `group_tile!`.
 @inline function spread_tile!(ys, weights, xs, W, first::Int, next::Int, c::Int, parts::Int, tiles, ::Type{O}, held) where {O}
     tm, tn, Kp, M = tiles
     sums = zeros(sums_type(W), tm, tn)
@@ -733,7 +736,7 @@ spread_tail(cols::Int) = cols == CORE_COLUMNS ? () : (cols,)
             q == c && (sums = add_part(sums, w, part, p, parts, Val(parts_apart(tiles))))
         end
     end
-    nt.store(ys, (1, first + next * (c - 1)), staged(sums, O, 0, held))
+    nt.store(ys, (1, first + next * (c - 1)), staged(sums, O, 0, held); overlap = true)
     return nothing
 end
 @inline add_part(sums, w::Tile{A, Tuple{tm, Kp}}, part, p::Int, parts::Int, ::Val{Kp}) where {A, tm, Kp} = muladd(w, part, sums)

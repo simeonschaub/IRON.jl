@@ -23,7 +23,7 @@ Pages = ["src/tile/language.jl", "src/tile/windows.jl", "src/tile/reductions.jl"
 Modules = [IRON, IRON.NPUTile]
 Public = false
 Filter = x -> !(x isa Union{Function, Type}) || parentmodule(x) in (IRON, IRON.NPUTile)
-Pages = ["src/tile/arguments.jl", "src/tile/analysis.jl", "src/tile/motion.jl", "src/tile/fills.jl"]
+Pages = ["src/tile/arguments.jl", "src/tile/analysis.jl", "src/tile/overlaps.jl", "src/tile/motion.jl", "src/tile/fills.jl"]
 ```
 
 ## The code of a core

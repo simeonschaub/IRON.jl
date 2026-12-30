@@ -72,6 +72,17 @@ function argument_names(kernel::TileKernel, f)
     return Dict{Int, String}(arg => arg <= named ? string(names[arg]) : "arg$arg" for arg in kernel.arrays)
 end
 
+Base.show(io::IO, p::LaunchPlan) = print(io, "LaunchPlan of `", p.kernel.f, "` on the grid ", p.grid)
+function Base.show(io::IO, ::MIME"text/plain", p::LaunchPlan)
+    names = argument_names(p.kernel)
+    print(io, "tile kernel `", p.kernel.f, "` on the grid ", p.grid, ":")
+    for m in p.mappings
+        print(io, "\n  ")
+        describe_mapping(io, m, names[m.access.arg])
+    end
+    return nothing
+end
+
 """
     nt.report([io], kernel, args...; grid = nothing, program = false)
     nt.report([io], program, args...; program = false)

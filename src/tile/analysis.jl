@@ -36,26 +36,23 @@ Base.show(io::IO, v::GridAxis) = print(io, "nt.bid(", v.axis, ")")
 Base.show(io::IO, v::LoopCounter) = print(io, "t", v.loop)
 Base.show(io::IO, v::LaunchValue) = print(io, "n", v.value.id)
 
-"`constant + sum(coefficient * variable)`."
+"""
+`constant + sum(coefficient * variable)`. The kernel computes the parts of it in `computed` as
+integers of a type other than `Int`: it has this value only if the type holds them.
+"""
 struct Affine
     constant::Int
     terms::Dict{IndexVariable, Int}
+    computed::Vector{Pair{Type, Affine}}
 end
+Affine(constant::Int, terms::Dict{IndexVariable, Int}) = Affine(constant, terms, [])
 Affine(c::Integer) = Affine(Int(c), Dict{IndexVariable, Int}())
 Affine(v::IndexVariable) = Affine(0, Dict{IndexVariable, Int}(v => 1))
 
-function Base.:+(a::Affine, b::Affine)
-    terms = copy(a.terms)
-    for (v, c) in b.terms
-        s = get(terms, v, 0) + c
-        s == 0 ? delete!(terms, v) : (terms[v] = s)
-    end
-    return Affine(a.constant + b.constant, terms)
-end
-Base.:(==)(a::Affine, b::Affine) = a.constant == b.constant && a.terms == b.terms
-Base.:*(a::Affine, k::Integer) =
-    k == 0 ? Affine(0) : Affine(a.constant * k, Dict{IndexVariable, Int}(v => c * k for (v, c) in a.terms))
+Base.:+(a::Affine, b::Affine) = Affine(a.constant + b.constant, filter!(!iszero ∘ last, mergewith(+, a.terms, b.terms)), [a.computed; b.computed])
+Base.:*(a::Affine, k::Integer) = Affine(a.constant * k, filter!(!iszero ∘ last, Dict{IndexVariable, Int}(v => c * k for (v, c) in a.terms)), a.computed)
 Base.:-(a::Affine, b::Affine) = a + b * -1
+Base.:(==)(a::Affine, b::Affine) = a.constant == b.constant && a.terms == b.terms
 is_constant(a::Affine) = isempty(a.terms)
 coefficient(a::Affine, v::IndexVariable) = get(a.terms, v, 0)
 
@@ -74,6 +71,13 @@ function Base.show(io::IO, a::Affine)
 end
 
 evaluate_affine(a::Affine, values) = a.constant + sum(c * values[v] for (v, c) in a.terms; init = 0)
+
+# The least and the greatest value of `a`, where `range` gives those of a variable: it has them where
+# every variable has one of its own.
+function extremes(a::Affine, range)
+    ends = [minmax((c .* range(v))...) for (v, c) in a.terms]
+    return Tuple(a.constant + sum(side, ends; init = 0) for side in (first, last))
+end
 
 # --- what the analysis finds -----------------------------------------------------------
 
@@ -108,6 +112,7 @@ struct TileAccess
     padding::Symbol
     edge::Vector{Symbol}
     hold::Int
+    overlap::Bool               # whether grid points may store the same elements
     index::Vector{Affine}
     loops::Vector{Int}
     op::RegionIR.Op
@@ -225,7 +230,7 @@ end
 const ADDITIONS = (Base.add_int, Base.checked_sadd_int, Base.checked_uadd_int)
 const SUBTRACTIONS = (Base.sub_int, Base.checked_ssub_int, Base.checked_usub_int)
 const MULTIPLICATIONS = (Base.mul_int, Base.checked_smul_int, Base.checked_umul_int)
-const WIDENINGS = (Core.sext_int, Core.zext_int, Core.trunc_int, Core.bitcast)
+const CONVERSIONS = (Core.sext_int, Core.zext_int, Core.trunc_int, Core.bitcast)
 
 # The functions of numbers that a launch evaluates on the host, besides
 # Julia's intrinsics: the value of a call of one with known arguments is known.
@@ -277,6 +282,12 @@ is_float(ir::RegionIR.IR, o) =
 
 yielded(ir::RegionIR.IR, region::RegionIR.Region) = collect(Any, RegionIR.operands(ir, RegionIR.terminator(ir, region)))
 
+const UNCOUNTED = "the counter of a loop whose iterations a launch cannot tell"
+
+# `a`, an affine form or why there is none, as it is where the kernel computes it as a `T`: the value
+# wraps around where `T` does not hold it, which a launch checks (see `check_computed`).
+computed_as(@nospecialize(T), a) = a isa String || T === Int ? a : Affine(a.constant, a.terms, [a.computed; T => a])
+
 # The affine form of an integer operand, or a `String` that says why it has none.
 function affine(r::KernelReader, o)
     if !(o isa RegionIR.Value)
@@ -292,7 +303,7 @@ function affine_value(r::KernelReader, v::RegionIR.Value)
     c isa Integer && return Affine(c)
     if haskey(r.counter, v)
         number = r.counter[v]
-        haskey(r.lower, number) || return "the counter of a loop that does not count from a start known at launch in constant steps"
+        haskey(r.lower, number) || return UNCOUNTED
         lower, step = r.lower[number]
         return lower + Affine(LoopCounter(number)) * step
     end
@@ -314,27 +325,22 @@ function affine_value(r::KernelReader, v::RegionIR.Value)
     f = called(ir, op)
     f === nothing && return "the result of a `$k` (a value that depends on a branch or on data)"
     args = collect(Any, RegionIR.operands(ir, op, :args))
-    if f in ADDITIONS || f in SUBTRACTIONS
-        a, b = affine(r, args[1]), affine(r, args[2])
-        a isa String && return a
-        b isa String && return b
-        return f in ADDITIONS ? a + b : a - b
-    elseif f in MULTIPLICATIONS
-        a, b = affine(r, args[1]), affine(r, args[2])
-        a isa String && return a
-        b isa String && return b
-        is_constant(a) && return b * a.constant
-        is_constant(b) && return a * b.constant
-        return "a product of two values that both vary, ($a) * ($b)"
-    elseif f === Base.neg_int
-        a = affine(r, args[1])
-        return a isa String ? a : a * -1
-    elseif f in WIDENINGS
-        return affine(r, args[end])
-    elseif f === part_start
-        return affine(r, args[1])
-    end
-    return "the result of `$(latest_string(f))`"
+    f === part_start && return affine(r, args[1])
+    f === Base.neg_int && (args = Any[RegionIR.Literal(0), only(args)]; f = Base.sub_int)
+    f in ADDITIONS || f in SUBTRACTIONS || f in MULTIPLICATIONS || f in CONVERSIONS || return "the result of `$(latest_string(f))`"
+    return computed_as(T, combined(r, f, args))
+end
+
+function combined(r::KernelReader, @nospecialize(f), args::Vector{Any})
+    f in CONVERSIONS && return affine(r, args[end])
+    a, b = affine(r, args[1]), affine(r, args[2])
+    a isa String && return a
+    b isa String && return b
+    f in ADDITIONS && return a + b
+    f in SUBTRACTIONS && return a - b
+    is_constant(a) && return b * a.constant
+    is_constant(b) && return a * b.constant
+    return "a product of two values that both vary, ($a) * ($b)"
 end
 
 # The values that the index `o` of a part of a tile can take, each affine (see
@@ -359,12 +365,13 @@ function index_values(r::KernelReader, o)
     elseif f in ADDITIONS || f in SUBTRACTIONS
         x, y = index_values(r, args[1]), index_values(r, args[2])
         x isa String ? x : y isa String ? y : unique!(Affine[f in ADDITIONS ? u + v : u - v for u in x::Vector{Affine} for v in y::Vector{Affine}])
-    elseif f in WIDENINGS
+    elseif f in CONVERSIONS
         index_values(r, args[end])
     else
         a
     end
     values isa String && return values
+    values = map(x -> computed_as(RegionIR.type(r.ir, o), x), values)
     return length(values) <= MOST_INDEX_VALUES ? values : "one of more than $MOST_INDEX_VALUES values"
 end
 
@@ -397,7 +404,8 @@ function read_access!(r::KernelReader, op::RegionIR.Op, kind::Symbol, nest::Vect
     for (d, o) in enumerate(RegionIR.operands(ir, op, :index))
         a = affine(r, o)
         if a isa String
-            push!(
+            # The loop is a problem of its own.
+            a === UNCOUNTED || push!(
                 r.problems,
                 "the $kind at $line has an index along dimension $d that is not a sum of constant \
                 multiples of `nt.bid`s, loop counters and values known when the launch starts: it is $a. \
@@ -413,7 +421,12 @@ function read_access!(r::KernelReader, op::RegionIR.Op, kind::Symbol, nest::Vect
         "the load at $line has the padding mode `$padding`, which is for arrays of floats: the array is of $(eltype(A))",
     )
     number, hold = length(r.accesses) + 1, kind === :load ? Int(attributes.hold) : 0
-    push!(r.accesses, TileAccess(number, kind, root - 2, eltype(A), shape, step, padding, collect(Symbol, attributes.edge), hold, index, copy(nest), op, line))
+    push!(
+        r.accesses, TileAccess(
+            number, kind, root - 2, eltype(A), shape, step, padding, collect(Symbol, attributes.edge), hold, kind === :store && attributes.overlap,
+            index, copy(nest), op, line,
+        )
+    )
     return AccessNode(number)
 end
 
@@ -430,6 +443,19 @@ function check_edges!(r::KernelReader)
         )
     end
     return nothing
+end
+
+# Where the `for` loop `op` is in the kernel. Its operation has the line of its `end`. The check that
+# its range is not empty, a branch around it, has that of the `for`, and there is one unless the
+# range is constant. The front end makes two loops, one in the other, of some ranges.
+function loop_place(ir::RegionIR.IR, op::RegionIR.Op, constant::Bool = true)
+    constant &= all(role -> constant_operand(ir, RegionIR.operand(ir, op, role)) !== nothing, (:lower, :upper))
+    line, around = kernel_line(ir, op), RegionIR.owner(ir, parent(ir, op))
+    if around !== nothing && !constant
+        RegionIR.kind(ir, around) == k"core.if" && return "at $(kernel_line(ir, around))"
+        RegionIR.kind(ir, around) == k"scf.for" && kernel_line(ir, around) == line && return loop_place(ir, around, constant)
+    end
+    return "that ends at $line"
 end
 
 # Read the operations of `region`, inside the loops `nest`, and return the
@@ -453,8 +479,10 @@ function read_region!(r::KernelReader, region::RegionIR.Region, nest::Vector{Int
             isempty(inner) && continue
             counted || push!(
                 r.problems,
-                "the loop at $line has loads or stores, and its range is not known when the launch \
-                starts: it has to be computed from sizes, the grid and integer arguments",
+                "the loop $(loop_place(ir, op)) has loads or stores, and a launch cannot tell its iterations. It can for a range such as \
+                `1:n`, from a constant on, or `m:4:n`, with a step that is a power of two above 2, where `m` and `n` are computed \
+                from sizes, the grid and integer arguments. Instead of `i in m:n`, count `k in 1:(n - m + 1)` and compute \
+                `i = m + k - 1`, and instead of `i in 1:2:n`, count `k in 1:cld(n, 2)` and compute `i = 2k - 1`",
             )
             push!(nodes, LoopNode(number, inner))
         elseif k == k"core.loop" || k == k"scf.while"
@@ -475,8 +503,9 @@ function read_region!(r::KernelReader, region::RegionIR.Region, nest::Vector{Int
             cond = RegionIR.operand(ir, op, :cond)
             launch_known(r, cond) || push!(
                 r.problems,
-                "the condition at $(kernel_line(ir, op)) has loads or stores under it, and is not \
-                known when the launch starts: the tiles are on their way before a core computes",
+                "the condition at $(kernel_line(ir, op)) has loads or stores under it, and is not known when the launch starts, \
+                which computes with integers: the tiles are on their way before a core computes. The check of a conversion is a \
+                condition too: write `i % Int32` and not `Int32(i)`",
             )
             push!(nodes, BranchNode(cond, yes, no))
         elseif k == k"nputile.load"
@@ -506,18 +535,18 @@ for n in 0:MAX_ARGUMENTS
     @eval @inline kernel_entry(f::F, $(arguments...)) where {F} = f($((:(constant_value($a)) for a in arguments)...))
 end
 
-# The first call in `ir` whose result has no concrete type, as "the result of `f` at file:line",
-# or "" if there is none: what is computed from it is not compiled.
+# A sentence that names the first call in `ir` whose result has no concrete type, or "" if there is
+# none: what is computed from it is not compiled.
 function untyped_call(ir::RegionIR.IR)
     found = ""
     RegionIR.walk(ir) do op
-        isempty(found) || return
-        is_call(ir, op) || return
+        (isempty(found) && is_call(ir, op)) || return
         T = RegionIR.type(ir, RegionIR.result(ir, op))
         (T === Union{} || T isa Core.Const || (T isa Type && (isconcretetype(T) || T <: Type))) && return
-        callee = RegionIR.callee(ir, op)
-        name = callee === nothing ? "a call" : "the result of `$(latest_string(something(callee)))`"
-        found = "$name at $(kernel_line(ir, op))"
+        f = called(ir, op)
+        found = "The first value without a type that is known from the types of the arguments is \
+            $(f === nothing ? "that of a call" : "the result of `$(latest_string(f))`") at $(kernel_line(ir, op)): most often an \
+            index or a size that has to be a constant and is computed there"
     end
     return found
 end
@@ -619,6 +648,7 @@ function tile_kernel_ir(@nospecialize(f), @nospecialize(argtypes); splice = noth
         KernelError("the tile kernel `$(latest_string(f))` always throws$(throwing_call(ir, (ir, op) -> " at $(kernel_line(ir, op))"))")
     )
     rettype === Nothing || throw(KernelError("the tile kernel `$(latest_string(f))` must return nothing, got $rettype"))
+    count_iterations!(ir)
     RegionIR.exclusive_loops!(ir)
     RegionIR.dce!(ir)
     if splice !== nothing
@@ -629,7 +659,7 @@ function tile_kernel_ir(@nospecialize(f), @nospecialize(argtypes); splice = noth
         splice(ir)
     end
     check_try(f, ir)
-    check_region_owners(ir)
+    check_region_owners(ir, (ir, op) -> " ($(kernel_line(ir, op)))")
     RegionIR.batch!(ir) do
         convert_calls!(ir)
         count_in_steps!(ir)
@@ -764,9 +794,7 @@ function tile_kernel(@nospecialize(f), @nospecialize(argtypes); splice = nothing
             reader.problems,
             !isempty(thrown) ? "it throws before it stores anything$thrown" :
                 isempty(unknown) ? "it stores nothing: a kernel has a `nt.store` for what it computes" :
-                "none of its `nt.store`s is compiled, since the types of what they store are not known. The first value \
-                without a type that is known from the types of the arguments is $unknown: most often an index or a \
-                size that has to be a constant and is computed there",
+                "none of its `nt.store`s is compiled, since the types of what they are called with are not known. $unknown",
         )
     end
     isempty(reader.problems) || throw(KernelError(kernel_problems(f, reader.problems)))
@@ -916,8 +944,18 @@ function launch_value_of(env::LaunchValues, v::RegionIR.Value)
         regions = collect(RegionIR.regions(ir, op))
         return launch_value(env, yielded(ir, regions[cond ? 1 : 2])[d.k])
     end
-    f = called(ir, op)
-    return f(Any[launch_value(env, a) for a in RegionIR.operands(ir, op, :args)]...)
+    f, args = called(ir, op), Any[launch_value(env, a) for a in RegionIR.operands(ir, op, :args)]
+    return try
+        f(args...)
+    catch e
+        e isa DivideError || rethrow()
+        throw(
+            KernelError(
+                "a number that a launch of the tile kernel `$(env.kernel.f)` needs cannot be computed: the division at \
+                $(kernel_line(ir, op)) is $(first(args)) by $(last(args))"
+            )
+        )
+    end
 end
 
 # --- a launch ------------------------------------------------------------------------------
@@ -1149,6 +1187,7 @@ function plan_launch(kernel::TileKernel; sizes, grid, integers = (), reach = gri
         # The corners of the index space reach the extremes of an affine index.
         lows = copy(values)
         for d in eachindex(a.shape)
+            check_computed(env, a.index[d], v -> variable_range(v, reach, trips, 1), "the index along dimension $d of the $(a.kind) at $(a.line)")
             for v in variables
                 v isa LaunchValue || (lows[v] = first(variable_range(v, reach, trips, coefficient(a.index[d], v))))
             end
@@ -1179,7 +1218,19 @@ function plan_launch(kernel::TileKernel; sizes, grid, integers = (), reach = gri
             )
         )
     end
+    check_overlaps(mappings, grid, reach, trips)
     return LaunchPlan(kernel, grid, reach, mappings, trips, env)
+end
+
+# Fail if a type that the kernel computes a part of `a` in does not hold all its values. `range` gives
+# those of a grid axis or of the counter of a loop, and `what` says what `a` is.
+function check_computed(env::LaunchValues, a::Affine, range, what::String)
+    for (T, part) in a.computed
+        low, high = extremes(part, v -> v isa LaunchValue ? (n = Int(launch_value(env, v.value)); (n, n)) : range(v))
+        typemin(T) <= low && high <= typemax(T) ||
+            throw(KernelError("$what is computed as `$T`, which does not hold its values from $low to $high. Compute it as an `Int`"))
+    end
+    return nothing
 end
 
 # Check that the views of the kernel of `env` with computed offsets lie within
@@ -1191,12 +1242,13 @@ function check_views(env::LaunchValues, grid::Dims, reach::Dims, trips::Dict{Int
     trips = copy(trips)
     for view in kernel.views
         span(v, c) = v isa LaunchValue ? (n = Int(launch_value(env, v.value)); (n, n)) : variable_range(v, view.read ? grid : reach, trips, c)
-        loops = Int[v.loop for v in keys(view.offset.terms) if v isa LoopCounter]
+        loops = Int[v.loop for a in [view.offset; map(last, view.offset.computed)] for v in keys(a.terms) if v isa LoopCounter]
         for l in loops
             haskey(trips, l) || (trips[l] = loop_trips(env, kernel.loops[l]))
         end
         # A view in a loop that a launch does not run is not made.
         any(l -> trips[l] == 0, loops) && continue
+        check_computed(env, view.offset, v -> span(v, 1), "the index of the view at $(view.line)")
         terms = view.offset.terms
         low = evaluate_affine(view.offset, Dict{IndexVariable, Int}(v => first(span(v, c)) for (v, c) in terms))
         high = evaluate_affine(view.offset, Dict{IndexVariable, Int}(v => last(span(v, c)) for (v, c) in terms))

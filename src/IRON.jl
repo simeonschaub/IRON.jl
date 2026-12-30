@@ -149,6 +149,7 @@ using .NPUTile: BFP16TileArray, BFP16Factors, convert_bfp16!, converted_bfp16!, 
 include("tile/dialect.jl")
 include("tile/broadcasts.jl")
 include("tile/analysis.jl")
+include("tile/overlaps.jl")
 include("tile/fills.jl")
 include("tile/arguments.jl")
 include("tile/lower.jl")

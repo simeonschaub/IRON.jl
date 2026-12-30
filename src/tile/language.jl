@@ -99,7 +99,7 @@ kernel in tiles of `length`, and no index, loop or branch depends on it.
 @intrinsic load_tile(
     a::TileArray{T}, ::Val{Shape}, ::Val{Step}, ::Val{Padding}, ::Val{Edge}, ::Val{Hold}, index::Int...,
 )::Tile{T, Tuple{Shape...}} where {T, Shape, Step, Padding, Edge, Hold}
-@intrinsic store_tile(a::TileArray, tile::Tile, ::Val{Step}, ::Val{Edge}, index::Int...)::Nothing where {Step, Edge}
+@intrinsic store_tile(a::TileArray, tile::Tile, ::Val{Step}, ::Val{Edge}, ::Val{Overlap}, index::Int...)::Nothing where {Step, Edge, Overlap}
 @intrinsic new_tile(::Type{R})::R where {R <: Tile}
 
 """
@@ -230,7 +230,7 @@ The tiles of `shape` along `axis` of `A`: `cld(size(A, axis), shape[axis])`.
 @inline check_keywords(::@NamedTuple{}) = nothing
 @inline check_keywords(::NamedTuple) = kernel_problem(
     "`nt.load` and `nt.store` take `index`, `shape`, `tile` and `padding_mode` of cuTile.jl's keywords, `edge`, \
-    for a load `hold`, and no other: there are no hints for a transfer. The tiles of `nt.eachtile` have the \
+    for a load `hold`, for a store `overlap`, and no other: there are no hints for a transfer. The tiles of `nt.eachtile` have the \
     `padding_mode`, the `edge` and the `hold` it is given"
 )
 @inline check_view_keywords(::@NamedTuple{}) = nothing
@@ -340,16 +340,21 @@ end
 load(::IRON.NPUArray, rest...; options...) = throw(HostCall("nt.load"))
 
 """
-    nt.store(A, index, tile; edge = :pad) -> tile
-    nt.store(nt.eachtile(A, shape; step, edge), index, tile) -> tile
+    nt.store(A, index, tile; edge = :pad, overlap = false) -> tile
+    nt.store(nt.eachtile(A, shape; step, edge), index, tile; overlap = false) -> tile
     nt.store(A; index, tile) -> tile
 
 Store `tile` at tile index `index` of `A`, as [`nt.load`](@ref) reads one, and
-return what is stored, as in cuTile.jl. The index of a store depends on every
-axis of the grid that has more than one point, so that no two cores write the
-same elements. A tile of another element type than that of `A` is converted to
-it, as `convert(nt.Tile{eltype(A)}, tile)` does. `index` and `tile` can be
-keywords, as in cuTile.jl.
+return what is stored, as in cuTile.jl. A tile of another element type than that
+of `A` is converted to it, as `convert(nt.Tile{eltype(A)}, tile)` does. `index`
+and `tile` can be keywords, as in cuTile.jl.
+
+No two points of the grid store the same element. The cores compute the points
+in no order, so which value stays would not be defined, and a launch that has such
+an element is an error. One point can store an element more than once: the last
+value stays. With `overlap = true`, grid points may store the same elements; which
+one stays isn't defined, so they have to store the same values. That goes for two
+stores only if both have it.
 
 `edge` is that of [`nt.load`](@ref), and `A` is padded in spite of `:overlap`
 where it says so. With `edge = :overlap` the elements that
@@ -360,18 +365,18 @@ kernel cannot store tiles that overlap into an array that it also loads from,
 since a tile could then be loaded after its neighbor was stored; a launch of
 one is an error.
 """
-@inline function store(a::TileArray{T, N}, index, tile::Tile; edge = :pad, unsupported...) where {T, N}
+@inline function store(a::TileArray{T, N}, index, tile::Tile; edge = :pad, overlap::Bool = false, unsupported...) where {T, N}
     check_keywords(values(unsupported))
     stored = convert(Tile{T}, tile)
-    store_tile(a, stored, Val(size(typeof(stored))), Val(edges(edge, Val(N))), tile_index(index)...)
+    store_tile(a, stored, Val(size(typeof(stored))), Val(edges(edge, Val(N))), Val(overlap), tile_index(index)...)
     return stored
 end
 @inline function store(
-        v::TiledView{A, Shape, Step, Padding, Edge}, index, tile::Tile; unsupported...,
+        v::TiledView{A, Shape, Step, Padding, Edge}, index, tile::Tile; overlap::Bool = false, unsupported...,
     ) where {A, Shape, Step, Padding, Edge}
     check_keywords(values(unsupported))
     stored = convert(Tile{eltype(A)}, tile)
-    store_tile(v.parent, stored, Val(Step), Val(Edge), tile_index(index)...)
+    store_tile(v.parent, stored, Val(Step), Val(Edge), Val(overlap), tile_index(index)...)
     return stored
 end
 @inline store(a::TileArray; index, tile, unsupported...) = store(a, index, tile; unsupported...)

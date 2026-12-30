@@ -656,5 +656,6 @@ the NPU unchanged, though, because the cores have no access to the arrays.
 | the grid | up to three axes | one or two axes, dealt to 8 columns of 4 cores |
 | what blocks share | nothing: every block reads the arrays | what a load does not take from `nt.bid(1)` is sent once to a column of cores |
 | indices | any value | sums of constant multiples of `nt.bid`s, loop counters and values known at launch; no `gather`, `scatter` or atomic operations |
+| stores of two blocks into one element | undefined | an error when the launch starts, which names the element and both grid points; allowed with `overlap = true` or `edge = :overlap`, where both have to store the same value |
 | `muladd(a, b, c)`, `a * b` | any element type | `BFloat16` with a `Float32` sum, in multiples of 16 rows; `Int8` with an `Int32` sum |
 | limits | those of a GPU | 15 arrays, 64 KiB of data and 16 KiB of code in a core ([Limits of a launch](@ref)) |
