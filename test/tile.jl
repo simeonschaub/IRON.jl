@@ -446,6 +446,27 @@ module TileKernels
         return nothing
     end
 
+    # Tiles by the indices of both dealt axes, those of `w` down its columns, `R` rows apart: long columns deal the points in turn.
+    function dealt!(y, x, w, numbers)
+        (a2, a3, a0), (b2, b3), J, R = numbers
+        g, h = nt.bid(2), nt.bid(3)
+        t = nt.load(x; index = (nt.bid(1), a2 * g + a3 * h + a0), shape = (16, 1))
+        for j in 1:J
+            t = t .+ nt.load(nt.eachtile(w, (16, 1); step = (R, 16)), (b2 * g + b3 * h, j))
+        end
+        nt.store(y; index = (nt.bid(1), g, h), tile = reshape(t .+ (100h + g), (16, 1, 1)))
+        return nothing
+    end
+
+    # Remainders and choices that are not of the points of the grid.
+    function other_index!(y, x, n::Int)
+        for j in 1:8
+            nt.store(y; index = (nt.bid(1), j), tile = nt.load(x; index = (nt.bid(1), mod1(j, 3)), shape = (16, 1)))
+        end
+        nt.store(y; index = (nt.bid(1), 9), tile = nt.load(x; index = (nt.bid(1), ifelse(n > 3, nt.bid(2), 1)), shape = (16, 1)))
+        return nothing
+    end
+
     function group_store!(y, x)
         nt.store(y; index = (nt.bid(1), nt.bid(2)), tile = nt.load(x; index = (nt.bid(1), nt.bid(3)), shape = (16, 1)))
         return nothing
@@ -2286,6 +2307,50 @@ end
         @test occursin("has 4 points", kernel_error(() -> IRON.launch_shares((3, 5, 2); most = 8)))
         message = kernel_error(() -> IRON.tile_kernel(TileKernels.group_index!, Tuple{I(2), I(2), Int}))
         @test count("of the grid `(4, y, z)`", message) == 2
+        message = kernel_error(() -> IRON.tile_kernel(TileKernels.other_index!, Tuple{I(2), I(2), Int}))
+        @test occursin("not a sum of constant multiples", message) && !occursin("(4, y, z)", message)
+    end
+
+    @testset "whole launches with a third axis" begin
+        I(n) = nt.TileArray{Int32, n}
+        elements(p) = vec([p.offset + sum((i .- 1) .* reverse(last.(p.dims))) for i in Iterators.product(map(n -> 1:n, reverse(first.(p.dims)))...)])
+        # The elements of array `a` that the sequence moves on the FIFO `name`, in order.
+        moved(sequence, name, a) = Int[
+            e + again * op.steps[i] for op in sequence if op isa IRON.Transfer && op.endpoint.fifo.name == name
+                for again in 0:(op.repeat - 1) for (i, (b, p)) in enumerate(op.parts) if b == a for e in elements(p)
+        ]
+        rng, over_rows, in_turn = Xoshiro(5), 0, 0
+        for _ in 1:40
+            y, z, J, R = rand(rng, 1:6), rand(rng, 1:8), rand(rng, 1:3), rand(rng, (16, 1024))
+            (a2, a3, a0), (b2, b3) = rand(rng, ((1, y, -y), (0, 1, 0), (0, 0, 1))), rand(rng, ((0, 1), (1, 1), (2, 3)))
+            kernel = IRON.tile_kernel(TileKernels.dealt!, Tuple{I(3), I(2), I(2), typeof(nt.Constant(((a2, a3, a0), (b2, b3), J, R)))})
+            sizes = [(64, y, z), (64, a2 * y + a3 * z + a0), (R * (b2 * y + b3 * z), 16J)]
+            Y, X, W = (LinearIndices(s) .- 1 for s in sizes)
+            design = IRON.kernels_design([kernel]; options = IRON.TileOptions(; rows = true, columns = rand(rng, (3, 8))))
+            plan = IRON.plan_launch(kernel; sizes, grid = (4, y, z))
+            lengths = fill(IRON.header_layout(design, 1).length, IRON.TILE_BUFFERS)
+            lengths[1:3] = prod.(sizes)
+            shims = Dict(string(name, c) => c - 1 for name in ("own_in", "shared_in", "out_out") for c in 1:8)
+            foreach(r -> shims["row_in$r"] = IRON.row_column(r, design.cols) - 1, 1:4)
+            stage = IRON.StageLaunch(1, plan, Dict(a => a for a in 1:3), Dict(a => 0 for a in 1:3))
+            sequence = IRON.launch_program(design, [stage], lengths, Type[fill(Int32, IRON.TILE_BUFFERS)...]; shims).runtime.sequence
+            shares = IRON.launch_shares(plan; most = design.cols)
+            over_rows, in_turn = over_rows + design.rows, in_turn + any(s -> s.step > 1, shares)
+            for share in shares
+                points = [(mod1(p, y), cld(p, y)) for p in range(share.base + 1; step = share.step, length = share.rounds)]
+                @test moved(sequence, "out_out$(share.column)", 1) == [e for (g, h) in points for e in Y[:, g, h]]
+                @test moved(sequence, "shared_in$(share.column)", 3) ==
+                    [e for (g, h) in points for j in 1:J for e in W[(1:16) .+ R * (b2 * g + b3 * h - 1), 16j - 15]]
+                design.rows || @test moved(sequence, "own_in$(share.column)", 2) == [e for (g, h) in points for e in X[:, a2 * g + a3 * h + a0]]
+            end
+            # Over rows, the tiles that depend on the first axis only are sent to a row in every round.
+            rounds = maximum(share -> share.rounds, shares)
+            design.rows && @test all(r -> moved(sequence, "row_in$r", 2) == repeat((16r - 16):(16r - 1), rounds), 1:4)
+        end
+        @test over_rows > 0 && in_turn > 0
+        # The launch that a test on the NPU has for points dealt in turn.
+        kernel = IRON.tile_kernel(TileKernels.dealt!, Tuple{I(3), I(2), I(2), typeof(nt.Constant(((1, 3, -3), (1, 2), 4, 1024)))})
+        @test IRON.deals_in_turn(IRON.plan_launch(kernel; sizes = [(64, 3, 5), (64, 15), (1024 * 15, 64)], grid = (4, 3, 5)), 8)
     end
 
     @testset "tiles that a memory tile holds" begin
@@ -4448,6 +4513,12 @@ if npu_present()
                 sums = W[1:16, :] .+ W[17:32, :]
                 @test Array(out) == [X[i, g, h] + sums[mod1(i, 16), by_head ? h : g] + 100h + g for i in 1:64, g in 1:y, h in 1:z]
             end
+            # Long columns: the columns of the array take the points in turn.
+            X, W = rand(rng, Int32.(-100:100), 64, 15), rand(rng, Int32.(-100:100), 1024 * 15, 64)
+            out, x, w = NPUArray{Int32}(undef, 64, 3, 5), NPUArray(X), NPUArray(W)
+            quiet(() -> @npu grid = (4, 3, 5) TileKernels.dealt!(out, x, w, nt.Constant(((1, 3, -3), (1, 2), 4, 1024))))
+            rows(i, g, h) = 1024 * (g + 2h - 1) + mod1(i, 16)
+            @test Array(out) == [X[i, 3h - 3 + g] + sum(W[rows(i, g, h), 1:16:64]) + 100h + g for i in 1:64, g in 1:3, h in 1:5]
         end
 
         @testset "loads in another order" begin
