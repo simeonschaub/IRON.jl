@@ -75,11 +75,12 @@ written_call(k::RebuiltArguments{F, D}, argtypes) where {F, D} = written_call(k.
 # What an argument or a field is on the way to a core: an argument of the
 # kernel itself, or a struct of such.
 is_leaf(@nospecialize(T)) = T <: TileArray || T <: Integer || T === Float32
-is_plain(a) = a isa Union{NPUArray, Integer, Float32, Constant, Type} || Base.issingletontype(typeof(a))
+is_plain(a) = a isa Union{NPUArray, Int, Float32, Constant, Type} || Base.issingletontype(typeof(a))
 
-# Whether the argument `a` of a launch is taken apart. A host array and a
+# Whether the argument `a` of a launch is taken apart, as an integer of another type than
+# `Int` is: it is sent as an `Int` and is of its type in the kernel. A host array and a
 # number that no core is sent are errors of `kernel_argtype`.
-is_struct_argument(a) = !is_plain(a) && (a isa Union{PackedArray, MXArray, BFP16Array, TurnedMatrix{Int8}} || !(a isa Union{Number, AbstractArray, AbstractString, Symbol}))
+is_struct_argument(a) = !is_plain(a) && (a isa Integer || a isa Union{PackedArray, MXArray, BFP16Array, TurnedMatrix{Int8}} || !(a isa Union{Number, AbstractArray, AbstractString, Symbol}))
 
 @generated function (k::RebuiltArguments{F, D})(leaves::Vararg{Any, L}) where {F, D, L}
     next = 0
@@ -95,8 +96,8 @@ is_struct_argument(a) = !is_plain(a) && (a isa Union{PackedArray, MXArray, BFP16
     end
     arguments = Any[]
     for T in D.parameters
-        # An argument that is no struct is passed on, a constant as its value.
-        push!(arguments, (is_leaf(T) || T <: Constant || isghost(T)) ? leaf() : rebuild(T))
+        # A constant is passed on as its value.
+        push!(arguments, (T <: Constant || isghost(T)) ? leaf() : rebuild(T))
     end
     return quote
         Base.@_inline_meta
