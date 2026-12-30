@@ -50,18 +50,18 @@ end
 
 # Have loops count in steps where only `(i - 1) * L + 1` is used of their counter: `for i in 1:n` with that row
 # becomes `for row in 1:L:(n * L)`, with constants `n` and `L`. Broadcasts count so, and it is the form that
-# `is_straight` knows. The bounds of the loops are exclusive of the upper one.
+# `is_straight` knows.
 function count_in_steps!(ir::RegionIR.IR)
     loops = RegionIR.Op[]
     RegionIR.walk(op -> constant_loop(ir, op) === nothing || push!(loops, op), ir)
     changed = false
     for loop in loops
-        lower, upper, step, _ = constant_loop(ir, loop)
+        lower, upper, step, inclusive = constant_loop(ir, loop)
         counter = only(RegionIR.arguments(ir, only(RegionIR.regions(ir, loop))))
         before, numbers = only_used_in(ir, Core.Intrinsics.sub_int, [counter])
         L, starts = only_used_in(ir, Core.Intrinsics.mul_int, numbers)
         after, rows = only_used_in(ir, Core.Intrinsics.add_int, starts)
-        (lower == step == before == after == 1 && L > 1) || continue
+        (lower == step == before == after == 1 && L > 1 && !inclusive) || continue
         foreach(row -> RegionIR.replace_uses!(ir, row => counter), rows)
         RegionIR.setoperand!(ir, RegionIR.Use(ir, loop, :upper), RegionIR.Literal((upper - 1) * L + 1))
         RegionIR.setoperand!(ir, RegionIR.Use(ir, loop, :step), RegionIR.Literal(L))
