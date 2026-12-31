@@ -2745,7 +2745,8 @@ end
             end
             Y, X, W = (LinearIndices(s) .- 1 for s in sizes)
             design, plan, sequence = program(kernel, sizes, (4, points); rows = true, columns)
-            @test design.rows == alone
+            # A design over rows takes four columns.
+            @test design.rows == (alone && columns >= 4)
             pairs = [(i, k) for i in 1:M for k in range(bounds(i, K)...)]
             @test all(m -> m.padded == m.dims, plan.mappings)
             shares = IRON.launch_shares(plan; most = design.cols)
@@ -2754,10 +2755,10 @@ end
                 rows(i) = (16i - 15):16i
                 @test moved(sequence, "out_out$(share.column)", 1) == [e for p in points for i in 1:M for r in 1:4 for e in Y[rows(i), 4p - 4 + r]]
                 @test moved(sequence, "shared_in$(share.column)", 3) == [e for p in points for (i, k) in pairs for e in W[rows(i), k]]
-                alone || @test moved(sequence, "own_in$(share.column)", 2) == [e for p in points for (i, k) in pairs for r in 1:4 for e in X[rows(k), 4p - 4 + r]]
+                design.rows || @test moved(sequence, "own_in$(share.column)", 2) == [e for p in points for (i, k) in pairs for r in 1:4 for e in X[rows(k), alone ? r : 4p - 4 + r]]
             end
             rounds = maximum(share -> share.rounds, shares)
-            alone && @test all(r -> moved(sequence, "row_in$r", 2) == repeat([e for (i, k) in pairs for e in X[(16k - 15):16k, r]], rounds), 1:4)
+            design.rows && @test all(r -> moved(sequence, "row_in$r", 2) == repeat([e for (i, k) in pairs for e in X[(16k - 15):16k, r]], rounds), 1:4)
         end
         kernel = IRON.tile_kernel(TileKernels.pyramid!, Tuple{I(2), I(2), I(2)})
         for K in 2:5

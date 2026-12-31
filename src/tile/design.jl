@@ -168,6 +168,10 @@ function fitted_design(
     shared = any(p -> any(a -> access_slot(a) == SHARED_STREAM, p.kernel.accesses), plans)
     (rows && !(shared && all(p -> row_kernel(p.kernel), plans))) &&
         error("IRON: the kernels of a tile design over rows load tiles of the cores of a row and of a column (see `row_kernel`)")
+    rows && cols < CORE_ROWS && return Unfit(
+        "a tile design over rows sends the tiles of each of the $CORE_ROWS rows of cores through a column of the array \
+        of its own, so it takes at least $CORE_ROWS columns, and is given $cols"
+    )
     room = core_room(streams, pool, words; shared)
     fits(room) || return Unfit(
         "a core of this tile design needs $(needed_bytes(room)) bytes of its $CORE_MEMORY: \
@@ -275,7 +279,7 @@ What a launch of tile kernels may take, or `options` with some of it changed:
 - `columns`: the columns of the array. A design keeps those that it was made for (see
   [`TileDesign`](@ref));
 - `rows`: whether designs are made over rows where their kernels can run on one (see
-  [`row_kernel`](@ref)). `false` is for measuring one against the other;
+  [`row_kernel`](@ref)) and `columns` is at least 4. `false` is for measuring one against the other;
 - `keep`: whether memory tiles keep what a column shares and send it again: where that
   pays (`nothing`), wherever they can, or not at all.
 
@@ -422,8 +426,9 @@ function row_kernel(kernel::TileKernel)
 end
 
 # Whether the design of `kernels` is one over rows: all of them can run on one,
-# and some load tiles that the cores of a column share.
-over_rows(kernels, options::TileOptions) = options.rows && all(row_kernel, kernels) &&
+# and some load tiles that the cores of a column share. Each row's stream has a column of its own
+# (see `row_column`), so it takes as many columns as there are rows.
+over_rows(kernels, options::TileOptions) = options.rows && options.columns >= CORE_ROWS && all(row_kernel, kernels) &&
     any(k -> any(a -> access_slot(a) == SHARED_STREAM, k.accesses), kernels)
 
 # Whether a design over rows pays for a launch of stages of `grids`: if each takes up more
@@ -436,7 +441,7 @@ over_rows(kernels, options::TileOptions) = options.rows && all(row_kernel, kerne
 # a design over rows the part of one core. It waits for the longer of that and what its
 # cores share, which is `shared` times as much as the tiles of one core.
 function rows_pay(grids, bytes, shared::Real, cols::Int)
-    all(grid -> length(grid) >= 2, grids) || return false
+    cols >= CORE_ROWS && all(grid -> length(grid) >= 2, grids) || return false
     wide(grid) = 2 * column_points(grid) > cols
     all(wide, grids) && return true
     saved = 1 - min(max(1, shared), CORE_ROWS) / CORE_ROWS

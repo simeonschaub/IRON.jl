@@ -326,7 +326,8 @@ on the cores' own stream only tiles that depend on the first (`row_kernel`),
 the memory tile of one column broadcasts those tiles to the 8 cores of a row,
 and the host sends them once per row. `@fuse` makes such a design only for
 launches whose stages take up more than half the columns, or of which those
-that do save enough bytes (`rows_pay`).
+that do save enough bytes (`rows_pay`). It takes at least 4 columns of the array, one
+for the tiles of each row.
 `rows = false` in the [`IRON.TileOptions`](@ref) switches this off, for measuring.
 
 A design takes up all columns of the array, or the first few of them

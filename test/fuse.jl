@@ -718,9 +718,15 @@ end
     asked = map((true, false)) do rows
         members = first(IRON.stage_reads(whole_columns(10, 1024)))
         found = IRON.fused_launch(IRON.Planning(), members, first(IRON.localize([read.info for read in members])); rows)
-        return IRON.over_rows(IRON.TileKernel[only(stage).kernel for stage in found], IRON.TileOptions())
+        kernels = IRON.TileKernel[only(stage).kernel for stage in found]
+        # The streams of the rows are on four columns of the array: with fewer there is no such design.
+        for columns in 1:3
+            @test !IRON.over_rows(kernels, IRON.TileOptions(; columns)) && !IRON.rows_pay(((4, 8),), (1,), 1, columns)
+            rows && @test occursin("takes at least 4 columns, and is given $columns", IRON.fitted_design(IRON.core_plans(kernels); rows, cols = columns).why)
+        end
+        return map(columns -> IRON.over_rows(kernels, IRON.TileOptions(; columns)), (8, 4))
     end
-    @test asked == (true, false)
+    @test asked == ((true, true), (false, false)) && IRON.rows_pay(((4, 8),), (1,), 1, 4)
     # The estimate of a stage on all cores is that of what is sent of `x` over rows,
     # whatever its parts, and that of its transfers over columns.
     let W = host(BFloat16, 10, 512), x = host(BFloat16, 512, 4096)
