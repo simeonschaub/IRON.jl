@@ -833,6 +833,13 @@ if npu_present()
             got = only(on_lanes(((x, y) -> IRON.inverse_sqrt(x),), 16, h, h))
             @test reinterpret(UInt16, got[1]) == 0 && all(isnan, got[[2, 3, 9]])
             @test got[[4, 5, 6, 13]] == BFloat16[Inf, -Inf, Inf, -Inf]
+            # Single numbers are computed as `Float32` lanes are, and those of `BFloat16` rounded once. Lanes of
+            # `BFloat16` have a `logistic` of their own.
+            fs = ((x, y) -> IRON.inverse_sqrt(x), (x, y) -> IRON.logistic(x))
+            for numbers in (x, h)
+                lanes = on_lanes(fs, 16, Float32.(numbers), Float32.(numbers))
+                @test isequal(on_core(fs, numbers, numbers), [eltype(numbers).(l) for l in lanes])
+            end
         end
 
         @testset "reciprocals of infinite Float32 lanes" begin

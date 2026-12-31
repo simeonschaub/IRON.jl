@@ -349,7 +349,7 @@ result is within a relative $(INVERSE_SQRT_ERROR) for positive `x` that are not
 subnormal; it is infinite for a zero and for a subnormal number, which the unit
 takes as zero, with the sign of either, zero for an infinity, and a NaN for a
 negative `x`. `BFloat16` lanes are computed as
-`Float32` and rounded.
+`Float32` and rounded. A single number in a kernel is computed as a lane is.
 """
 inverse_sqrt(x::Real) = inv(sqrt(x))
 inverse_sqrt(x::Vec{N, Float32}) where {N} = vrsqrt(x)
@@ -506,7 +506,8 @@ const LOGISTIC_LEAST_ERROR = 0.01
 within a relative $(LOGISTIC_SMALL_ERROR) of it where it is small, down to `x = -$(LOGISTIC_ACCURATE)`,
 and within $(round(Int, 100 * LOGISTIC_LEAST_ERROR))% down to
 `x = -$(LOGISTIC_LIMIT)`; a smaller `x` is taken as that. A NaN gives an unspecified
-number.
+number. A single number in a kernel is computed as a `Float32` lane is, and that of a
+`BFloat16` is rounded.
 """
 logistic(x::Real) = inv(one(x) + exp(-x))
 function logistic(x::Vec{N, Float32}) where {N}

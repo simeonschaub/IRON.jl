@@ -313,9 +313,12 @@ comparisons, `abs`, `flipsign`, `count_ones`, `leading_zeros`,
 `copysign`, `max`, `min`, powers with a literal, and conversions to and from
 integers. `BFloat16` has the same except `max`, `min` and the conversion from
 an integer. `floor`, `round` and the other functions of
-[Functions of numbers on lanes](@ref) are for vectors. `sqrt` and the rows
-from `exp` on take a single `Float32` or `BFloat16` too, which is computed as
-a lane of a vector is.
+[Functions of numbers on lanes](@ref) are for vectors. `sqrt`,
+`IRON.inverse_sqrt` and the rows from `exp` on take a single `Float32` or
+`BFloat16` too, which is computed as a lane of a vector is. That is faster than
+the arithmetic of single numbers: on NPU2 (Strix), `IRON.inverse_sqrt` of a
+`Float32` takes about 15 cycles, and a division, which is a call of a library
+routine, about 280.
 
 ## Microfloats
 

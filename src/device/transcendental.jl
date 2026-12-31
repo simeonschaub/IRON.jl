@@ -756,11 +756,13 @@ for f in (:atan, :^)
 end
 for f in (:erf, :erfc)
     @eval $f(x::Vec{N, BFloat16}) where {N} = as_float32($f, x)
+end
+for f in (:erf, :erfc, :inverse_sqrt, :logistic)
     @eval Base.Experimental.@overlay IRONMethodTable $f(x::Float32) = as_lane($f, x)
 end
 
-# What BFloat16s has no method for, which computes these as a `Float32`.
-for f in (:(Base.sinpi), :(Base.cospi), :erf, :erfc)
+# What has no method for `BFloat16`, or one that rounds after each step: computed as a `Float32`.
+for f in (:(Base.sinpi), :(Base.cospi), :erf, :erfc, :inverse_sqrt, :logistic)
     @eval Base.Experimental.@overlay IRONMethodTable $f(x::BFloat16) = BFloat16($f(Float32(x)))
 end
 Base.Experimental.@overlay IRONMethodTable Base.atan(y::BFloat16, x::BFloat16) = BFloat16(atan(Float32(y), Float32(x)))
