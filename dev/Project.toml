@@ -1,0 +1,7 @@
+[deps]
+Remez = "2e7db186-766a-50e7-8928-5c30181fb135"
+SpecialFunctions = "276daf66-3868-5448-9aa4-cd146d93841b"
+
+[compat]
+Remez = "0.1.1"
+SpecialFunctions = "2"

@@ -130,11 +130,13 @@ offset_results(n) = [
 # What a core gives for each function of `fs`, which capture nothing, of the
 # elements of `a` and `b`, as elements of type `O`: one element at a time, or `N`
 # lanes.
-on_core(fs::Tuple, a, b, O::Type = eltype(a)) = split_results(OnElements{Tuple{map(typeof, fs)...}}(), fs, a, b, O)
-on_lanes(fs::Tuple, N::Int, a, b, O::Type = eltype(a)) = split_results(OnLanes{Tuple{map(typeof, fs)...}, N}(), fs, a, b, O)
-function split_results(kernel, fs::Tuple, a::Vector, b::Vector, ::Type{O}) where {O}
+on_core(fs::Tuple, a, b, O::Type = eltype(a); kwargs...) =
+    split_results(OnElements{Tuple{map(typeof, fs)...}}(), fs, a, b, O; kwargs...)
+on_lanes(fs::Tuple, N::Int, a, b, O::Type = eltype(a); kwargs...) =
+    split_results(OnLanes{Tuple{map(typeof, fs)...}, N}(), fs, a, b, O; kwargs...)
+function split_results(kernel, fs::Tuple, a::Vector, b::Vector, ::Type{O}; stack_size::Int = 4096) where {O}
     n = length(a)
-    out = run_on_npu(kernel, a, b, Tile{O, Tuple{length(fs) * n}}; stack_size = 4096)
+    out = run_on_npu(kernel, a, b, Tile{O, Tuple{length(fs) * n}}; stack_size)
     return [out[((j - 1) * n + 1):(j * n)] for j in eachindex(fs)]
 end
 
@@ -268,12 +270,269 @@ if npu_present()
             @test isapprox(got[2], Float32.(inv.(sqrt.(Float64.(x) .+ 1))); rtol = IRON.INVERSE_SQRT_ERROR)
             @test all(isnan, only(on_lanes(((x, y) -> sqrt(x),), 16, -small .- 9, small)))
             fs = ((x, y) -> exp2(x), (x, y) -> tanh(x), (x, y) -> IRON.logistic(x))
-            x = [small; -60.0f0; 60.0f0; 4 .* small[1:14]]
-            got = on_lanes(fs, 16, x, x)
+            # With three `x` at which `t / (t + 2)` is above one by its error,
+            # one at which `logistic` is small, and two tiny ones.
+            x = [small; -60.0f0; 60.0f0; 4 .* small[1:8]; 8.75f0; -15.25f0; 19.375f0; -69.72438f0; 1.0f-6; -3.0f-20]
+            got = on_lanes(fs, 16, x, x; stack_size = 8192)
             wide = Float64.(x)
             @test isapprox(got[1], Float32.(exp2.(wide)); rtol = 1.2e-5)
-            @test maximum(abs, got[2] .- tanh.(wide)) < IRON.TANH_ERROR
+            # Relative, for the small ones too, and not above one.
+            @test all(isapprox.(got[2], tanh.(wide); rtol = IRON.TANH_ERROR)) && all(abs.(got[2]) .<= 1)
             @test maximum(abs, got[3] .- IRON.logistic.(wide)) < IRON.LOGISTIC_ERROR
+            @test all(isapprox.(got[3], IRON.logistic.(wide); rtol = IRON.LOGISTIC_SMALL_ERROR))
+        end
+
+        @testset "logarithms, sines and their relatives" begin
+            # Whether what a core gives for the first function of each row is
+            # within the row's bound of what the second gives on the host in
+            # `Float64`: a bound on the relative error, or with `false` on the
+            # absolute one, or with `:large` on the relative one of values above one
+            # and the absolute one of others. The functions of a table are one design.
+            function within(rows, x, y = x; stack_size = 12288, N = 16)
+                got = on_lanes(map(first, rows), N, x, y; stack_size)
+                return all(enumerate(rows)) do (j, (_, host, bound, relative))
+                    want = host.(Float64.(x), Float64.(y))
+                    errors = abs.(Float64.(got[j]) .- want)
+                    relative == true && (errors = [e == 0 ? 0.0 : e / abs(w) for (e, w) in zip(errors, want)])
+                    relative == :large && (errors = errors ./ max.(1, abs.(want)))
+                    worst = maximum(errors)
+                    worst <= bound || @error "function $j is off by more than its bound" worst bound at = x[argmax(errors)]
+                    worst <= bound
+                end
+            end
+            # Whether every element is close to what is wanted: `isapprox` of two
+            # arrays compares their norms, which one wrong element of many passes.
+            each(got, want; kwargs...) = all(isapprox.(got, want; kwargs...))
+            # Magnitudes from 1e-27 to 1e27 and around one, where a logarithm is small.
+            positive = Float32[exp2.(range(-90.0f0, 90.0f0; length = 96)); range(0.5f0, 2.0f0; length = 96)]
+            signed = Float32[range(-20.0f0, 20.0f0; length = 128); 1.0f-20; -1.0f-20; exp2.(range(-60.0f0, 6.0f0; length = 30)); -exp2.(range(-60.0f0, 6.0f0; length = 32))]
+            @test within(
+                (
+                    ((x, y) -> log(x), (x, y) -> log(x), IRON.LOG_ERROR, true),
+                    ((x, y) -> log2(x), (x, y) -> log2(x), IRON.LOG_ERROR, true),
+                    ((x, y) -> log10(x), (x, y) -> log10(x), IRON.LOG_ERROR, true),
+                    ((x, y) -> log1p(x), (x, y) -> log1p(x), IRON.LOG_ERROR, true),
+                ), positive,
+            )
+            @test within(
+                (
+                    ((x, y) -> expm1(x), (x, y) -> expm1(x), IRON.EXPM1_ERROR, true),
+                    ((x, y) -> expm1(-abs(x)), (x, y) -> expm1(-abs(x)), IRON.EXPM1_ERROR, true),
+                ), signed,
+            )
+            # Up to the ends of the ranges.
+            far = Float32[range(60.0f0, 88.0f0; length = 128);]
+            @test within(
+                (
+                    ((x, y) -> expm1(x), (x, y) -> expm1(x), IRON.EXPM1_ERROR, true),
+                    ((x, y) -> sinh(-y), (x, y) -> sinh(-y), IRON.HYPERBOLIC_ERROR, true),
+                    ((x, y) -> cosh(y), (x, y) -> cosh(y), IRON.HYPERBOLIC_ERROR, true),
+                    ((x, y) -> IRON.logistic(-y), (x, y) -> IRON.logistic(-y), IRON.LOGISTIC_LEAST_ERROR, true),
+                ), far, min.(far, min(IRON.LOGISTIC_LIMIT, IRON.HYPERBOLIC_LIMIT)),
+            )
+            # Zeros, negative numbers, infinities and a NaN.
+            x = Float32[0, -0.0, -1, Inf, NaN, 1.0f-40, 1, -Inf, 2, 2, 2, 2, 2, 2, 2, 2]
+            got = on_lanes(((x, y) -> log(x), (x, y) -> log1p(x), (x, y) -> expm1(x)), 16, x, x; stack_size = 12288)
+            @test isequal(got[1][1:8], Float32[-Inf, -Inf, NaN, Inf, NaN, -Inf, 0, NaN])
+            @test isequal(got[2][[1, 3, 4, 5]], Float32[0, -Inf, Inf, NaN]) && got[3][[1, 8]] == [0, -1]
+            # Sines and cosines, of small arguments and of large ones up to the ends
+            # of the ranges, which are 20 times as far for `sinpi` and `cospi`.
+            large = Float32[(-1)^k * 2.0f5 * (k / 64)^2 for k in 1:64]
+            turns = Float32[range(-10.0f0, 10.0f0; length = 96); large]
+            @test within(
+                (
+                    ((x, y) -> sin(x), (x, y) -> sin(x), IRON.SIN_ERROR, false),
+                    ((x, y) -> cos(x), (x, y) -> cos(x), IRON.SIN_ERROR, false),
+                    ((x, y) -> sinpi(y), (x, y) -> sinpi(y), IRON.SIN_ERROR, false),
+                    ((x, y) -> cospi(y), (x, y) -> cospi(y), IRON.SIN_ERROR, false),
+                    ((x, y) -> +(sincos(x)...), (x, y) -> sin(x) + cos(x), 2 * IRON.SIN_ERROR, false),
+                ), turns, Float32[turns[1:96] ./ 4; 20 .* large],
+            )
+            # The floats nearest to eight zeros of the sine and to eight of the
+            # cosine, then a small number and the ends of the ranges.
+            x = Float32[
+                pi, 505.79642, 8092.7427, -16185.485, 40290.926, 96079.33, 105032.87, -192158.66,
+                pi / 2, 4.712389, 252.89821, 2238.3848, -12913.517, 48039.664, 52516.434, -153072.53,
+                1.0f-20, 2.0f5, -2.0f5, nextfloat(2.0f5), 3.0f5, Inf, -Inf, NaN,
+                4.0f6, nextfloat(4.0f6), prevfloat(1.0f0), nextfloat(-3.0f0), nextfloat(1.0f3), 0.5, prevfloat(2.5f0), nextfloat(-0.5f0),
+            ]
+            got = on_lanes(((x, y) -> sin(x), (x, y) -> cos(x), (x, y) -> tan(x), (x, y) -> sinpi(y), (x, y) -> cospi(y)), 16, x, x; stack_size = 12288)
+            for (j, f, part) in ((1, sin, 1:8), (2, cos, 9:16))
+                wide = Float64.(x[part])
+                want, errors = f.(wide), abs.(got[j][part] .- f.(wide))
+                # Next to a zero the error is that of the reduced argument, which
+                # is a relative one up to `SIN_ZERO_RANGE`.
+                @test all(errors .<= IRON.REDUCED_ERROR[1] .+ IRON.REDUCED_ERROR[2] .* abs.(wide) .+ 1.0e-6 .* abs.(want))
+                nearby = abs.(wide) .<= IRON.SIN_ZERO_RANGE
+                @test all(errors[nearby] .<= IRON.SIN_ZERO_ERROR .* abs.(want[nearby]))
+            end
+            # The tangent next to its zeros and its poles.
+            nearby = [1:4; 9:13]
+            @test each(got[3][nearby], tan.(Float64.(x[nearby])); rtol = 2 * IRON.SIN_ZERO_ERROR)
+            # A small `x` is its own sine, and beyond the ranges there is none.
+            @test got[1][17] == 1.0f-20 && all(j -> all(isfinite, got[j][17:19]), 1:3)
+            @test all(j -> all(isnan, got[j][20:26]), 1:3)
+            @test all(isfinite, got[4][[1:21; 25; 27:32]]) && all(isnan, got[4][[22, 23, 24, 26]])
+            # Next to zeros of `sinpi`, and of `cospi`.
+            @test each(got[4][[17; 27:29]], sinpi.(Float64.(x[[17; 27:29]])); rtol = IRON.SINPI_ZERO_ERROR)
+            @test each(got[5][30:32], cospi.(Float64.(x[30:32])); rtol = IRON.SINPI_ZERO_ERROR)
+            # The error function.
+            @test within(
+                (
+                    ((x, y) -> IRON.erf(x), (x, y) -> SpecialFunctions.erf(x), IRON.ERF_ERROR, false),
+                    ((x, y) -> IRON.erfc(x), (x, y) -> SpecialFunctions.erfc(x), IRON.ERF_ERROR, false),
+                    ((x, y) -> SpecialFunctions.erf(y), (x, y) -> SpecialFunctions.erf(y), IRON.ERF_ERROR, true),
+                    ((x, y) -> NNlib.gelu_erf(x), (x, y) -> NNlib.gelu_erf(x), 5.0e-6, false),
+                ), signed, signed ./ 20,
+            )
+            # Where the second polynomial is above one by its error: `erf` is not,
+            # and so its complement is not negative.
+            x = Float32[isodd(k) ? -v : v for (k, v) in enumerate(range(3.45f0, 3.6f0; length = 16))]
+            got = on_lanes(((x, y) -> IRON.erf(x), (x, y) -> IRON.erfc(x)), 16, x, x; stack_size = 12288)
+            @test all(abs.(got[1]) .<= 1) && all(0 .<= got[2] .<= 2)
+            # One with its sign for a NaN.
+            x = repeat(Float32[NaN, -NaN, Inf, -Inf], 4)
+            got = on_lanes(((x, y) -> tanh(x), (x, y) -> IRON.erf(x)), 16, x, x; stack_size = 12288)
+            @test all(==(repeat(Float32[1, -1], 8)), got)
+            @test within(
+                (
+                    ((x, y) -> NNlib.softplus(x), (x, y) -> NNlib.softplus(x), 5.0e-6, :large),
+                    ((x, y) -> NNlib.mish(x), (x, y) -> NNlib.mish(x), 5.0e-6, :large),
+                    ((x, y) -> NNlib.tanh_fast(x), (x, y) -> tanh(x), IRON.FAST_TANH_ERROR, false),
+                ), signed,
+            )
+            @test within(
+                (
+                    ((x, y) -> NNlib.gelu_tanh(x), (x, y) -> NNlib.gelu_tanh(x), 6.0e-6, :large),
+                    ((x, y) -> NNlib.swish(x) + NNlib.elu(x), (x, y) -> NNlib.swish(x) + NNlib.elu(x), 6.0e-6, :large),
+                ), signed,
+            )
+            # Powers, hyperbolic and inverse functions.
+            bases, powers = exp2.(range(-6.0f0, 6.0f0; length = 96)), Float32[range(-4.0f0, 4.0f0; length = 96);]
+            @test within(
+                (
+                    ((x, y) -> x^y, (x, y) -> x^y, IRON.POWER_ERROR, true),
+                    ((x, y) -> x^2.5f0, (x, y) -> x^2.5, IRON.POWER_ERROR, true),
+                    ((x, y) -> 2^y, (x, y) -> 2^y, IRON.POWER_ERROR, true),
+                ), bases, powers,
+            )
+            @test within(
+                (
+                    ((x, y) -> sinh(x), (x, y) -> sinh(x), IRON.HYPERBOLIC_ERROR, true),
+                    ((x, y) -> cosh(x), (x, y) -> cosh(x), IRON.HYPERBOLIC_ERROR, true),
+                    ((x, y) -> asinh(x), (x, y) -> asinh(x), IRON.INVERSE_HYPERBOLIC_ERROR, true),
+                    ((x, y) -> acosh(y), (x, y) -> acosh(y), IRON.INVERSE_HYPERBOLIC_ERROR, true),
+                ), signed, abs.(signed) .+ 1,
+            )
+            unit = Float32[range(-1.0f0, 1.0f0; length = 129)[2:128]; 1.0f-20; prevfloat(1.0f0); -prevfloat(1.0f0); fill(0.25f0, 14)]
+            @test within(
+                (
+                    ((x, y) -> atan(y), (x, y) -> atan(y), IRON.ATAN_ERROR, true),
+                    ((x, y) -> atan(y, x), (x, y) -> atan(y, x), IRON.ATAN_ERROR, false),
+                    ((x, y) -> asin(x), (x, y) -> asin(x), IRON.ATAN_ERROR, true),
+                ), unit, 9 .* reverse(unit),
+            )
+            @test within(
+                (
+                    ((x, y) -> acos(x), (x, y) -> acos(x), IRON.ATAN_ERROR, false),
+                    ((x, y) -> atanh(x), (x, y) -> atanh(x), IRON.INVERSE_HYPERBOLIC_ERROR, true),
+                ), unit,
+            )
+            x = Float32[0, -0.0, -1, 1, Inf, -Inf, 2, -2, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]
+            got = on_lanes(((x, y) -> atan(x), (x, y) -> atan(x, y), (x, y) -> asin(x)), 16, x, zero(x); stack_size = 12288)
+            append!(got, on_lanes(((x, y) -> atanh(x), (x, y) -> x^0.5f0), 16, x, x; stack_size = 12288))
+            quarter = Float32(pi / 2)
+            @test got[1][1:6] == [0, 0, -quarter / 2, quarter / 2, quarter, -quarter]
+            @test got[2][1:8] == [0, 0, -quarter, quarter, quarter, -quarter, quarter, -quarter]
+            @test got[3][1:4] == [0, 0, -quarter, quarter] && all(isnan, got[3][5:8])
+            @test got[4][1:4] == [0, 0, -Inf, Inf] && all(isnan, got[4][5:8])
+            @test all(isnan, got[5][[3, 6, 8]]) && got[5][4] == 1 && got[5][1] == floatmin(Float32)
+            # `acosh` below one, and a power with a NaN in either operand.
+            x = Float32[2, NaN, -NaN, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2]
+            y = Float32[NaN, 2, 2, -NaN, 0.5, 0, -0.0, -1, -1.0f6, -1.0f8, -1.0f20, -Inf, prevfloat(1.0f0), 1, 3, 3]
+            got = on_lanes(((x, y) -> acosh(y), (x, y) -> x^y), 16, x, y; stack_size = 12288)
+            @test all(isnan, got[1][5:13]) && got[1][14] == 0 && all(isnan, got[2][1:4]) && got[2][15] ≈ 8
+            # BFloat16 lanes, within the last place, and single numbers.
+            x = BFloat16.(positive[1:2:end])
+            fs = ((x, y) -> log(x), (x, y) -> log1p(x), (x, y) -> expm1(-y), (x, y) -> exp(-y))
+            got = on_lanes(fs, 16, x, BFloat16.(positive[97:192]); stack_size = 12288)
+            for (j, f) in enumerate((x -> log(x), x -> log1p(x), x -> expm1(-x), x -> exp(-x)))
+                want = f.(Float64.(j > 2 ? BFloat16.(positive[97:192]) : x))
+                @test all(abs.(Float64.(got[j]) .- want) .<= Float64.(eps.(BFloat16.(want))))
+            end
+            # 32 lanes that are computed in halves, each of its own numbers.
+            x = BFloat16.(positive[97:192][1:3:end])
+            got = on_lanes(((x, y) -> log2(x), (x, y) -> inv(x)), 32, x, x; stack_size = 12288)
+            for (j, f) in enumerate((log2, inv))
+                want = f.(Float64.(x))
+                @test all(abs.(Float64.(got[j]) .- want) .<= Float64.(eps.(BFloat16.(want))))
+            end
+            x, y = positive[81:96], signed[57:72]
+            fs = ((x, y) -> log(x), (x, y) -> expm1(y), (x, y) -> log2(x) + log10(x), (x, y) -> log1p(x))
+            got = on_core(fs, x, y; stack_size = 12288)
+            @test each(got[1], log.(Float64.(x)); rtol = IRON.LOG_ERROR) && each(got[2], expm1.(Float64.(y)); rtol = IRON.EXPM1_ERROR)
+            @test each(got[3], log2.(Float64.(x)) .+ log10.(Float64.(x)); rtol = 2 * IRON.LOG_ERROR) && each(got[4], log1p.(Float64.(x)); rtol = IRON.LOG_ERROR)
+            # Single numbers of the other functions.
+            x = bases[41:56]
+            got = on_core(((x, y) -> sin(y), (x, y) -> IRON.erf(y), (x, y) -> x^y), x, y; stack_size = 12288)
+            append!(got, on_core(((x, y) -> atan(y, x), (x, y) -> NNlib.swish(y)), x, y; stack_size = 12288))
+            wide = (Float64.(x), Float64.(y))
+            @test each(got[1], sin.(wide[2]); atol = IRON.SIN_ERROR) && each(got[2], SpecialFunctions.erf.(wide[2]); atol = IRON.ERF_ERROR)
+            @test each(got[3], wide[1] .^ wide[2]; rtol = 5 * IRON.POWER_ERROR) && each(got[4], atan.(wide[2], wide[1]); atol = IRON.ATAN_ERROR)
+            @test each(got[5], NNlib.swish.(wide[2]); atol = 5.0e-6)
+        end
+
+        @testset "functions of BFloat16 lanes, of every number" begin
+            # Within a unit in the last place, for the `x` between `low` and `high` with a
+            # normal result.
+            function places(got, f, x, low, high)
+                worst = 0.0
+                for (g, v) in zip(got, x)
+                    want = f(big(v))
+                    (low <= v <= high && floatmin(Float32) <= abs(want) <= floatmax(BFloat16)) || continue
+                    worst = max(worst, Float64(abs(g - want) / exp2(exponent(want) - 7)))
+                end
+                return worst
+            end
+            normal = filter(v -> isfinite(v) && !issubnormal(v), reinterpret(BFloat16, UInt16.(0:65535)))
+            logistic(x) = 1 / (1 + exp(-x))
+            gelu(x) = x * logistic(sqrt(8 / big(pi)) * (x + big"0.044715" * x^3))
+            fs = (
+                (exp, exp, -87, 88), (exp2, exp2, -126, 127), (exp10, exp10, -37.75, 38), (log, x -> x > 0 ? log(x) : x * 0, 0, Inf), (tanh, tanh, -Inf, Inf),
+                (sinpi, sinpi, -Inf, Inf), (cospi, cospi, -Inf, Inf), (IRON.logistic, logistic, -87, Inf), (NNlib.swish, x -> x * logistic(x), -87, Inf), (NNlib.gelu_tanh, gelu, -10, Inf),
+            )
+            # 1024 numbers a launch: all that are up to 128 in magnitude and more than 2^-10.
+            x = filter(v -> 2.0f0^-10 < abs(v) <= 128, normal)
+            append!(x, filter(v -> !(2.0f0^-10 < abs(v) <= 128), normal)[1:97:end])
+            append!(x, zeros(BFloat16, mod(-length(x), 1024)))
+            for N in (16, 32), (f, exact, low, high) in fs
+                got = reduce(vcat, only(on_lanes(((x, y) -> f(x),), N, part, part)) for part in map(collect, Iterators.partition(x, 1024)))
+                @test places(got, exact, x, low, high) < 1
+            end
+            x = BFloat16[0, -0.0, Inf, -Inf, NaN, 1.0f-39, -1.0f-39, -1, 1, 200, -200, 2, 2, 2, 2, 2]
+            fs = ((x, y) -> log(x), (x, y) -> tanh(x), (x, y) -> IRON.logistic(x), (x, y) -> exp(x))
+            got = on_lanes(fs, 16, x, x; stack_size = 12288)
+            @test isequal(got[1][[1:5; 8:9]], BFloat16[-Inf, -Inf, Inf, NaN, NaN, NaN, 0])
+            @test got[2][[1:4; 10:11]] == [0, 0, 1, -1, 1, -1]
+            @test got[3][[1:3; 10]] == [0.5, 0.5, 1, 1] && 0 < got[3][4] < 1.0e-36
+            @test got[4][1:2] == [1, 1] && 0 < got[4][4] < 1.0e-36 && isfinite(got[4][3])
+            # The zeros of the sines, and numbers above 128, which are all integers.
+            x = repeat(BFloat16[0, -0.0, 0.5, -0.5, 1, -1, 1.5, 2.5, 127, 129, -129, 200, 255, 256, 1000, 1.0f30], 2)
+            for N in (16, 32)
+                got = on_lanes(((x, y) -> sinpi(x), (x, y) -> cospi(x)), N, x, x)
+                @test got[1] == sinpi.(Float64.(x)) && got[2] == cospi.(Float64.(x))
+            end
+            # A NaN gives a NaN, and an infinity the limit or the value at the end of the range.
+            x = repeat(BFloat16[NaN, -NaN, Inf, -Inf], 8)
+            for N in (16, 32), (f, above, below) in (
+                        (exp, >(1.6f38), <(1.0f-36)), (exp2, >(1.6f38), <(1.0f-36)), (exp10, >(0.9f38), <(1.0f-36)),
+                        (sinpi, isnan, isnan), (cospi, isnan, isnan), (log, ==(Inf), isnan), (tanh, ==(1), ==(-1)),
+                        (IRON.logistic, ==(1), <(1.0f-36)), (NNlib.swish, ==(Inf), v -> -1.0f-35 < v < 0),
+                        (NNlib.gelu_tanh, ==(Inf), v -> -1.0f-36 < v < 0), (sqrt, ==(Inf), isnan),
+                    )
+                got = reshape(only(on_lanes(((x, y) -> f(x),), N, x, x)), 4, :)
+                @test all(isnan, got[1:2, :]) && all(above, got[3, :]) && all(below, got[4, :])
+            end
         end
 
         @testset "errors of Float32 lanes over the range of the guide's table" begin
@@ -286,7 +545,9 @@ if npu_present()
             @test relative(got[1], sqrt, w) < 5.0e-7 && relative(got[2], x -> 1 / sqrt(x), w) < 2.0e-7
             e = Float32[[254 * rand(r, Float32) - 126.5f0 for _ in 1:500]; -126; 127; 0; 1; -1; 0.5; -0.5; 126.99; -125.99; 10; 64; -64]
             e = clamp.(e, -126, 127)
-            @test relative(only(on_lanes(((x, y) -> exp2(x),), 16, e, e)), exp2, e) < 1.2e-5
+            t = clamp.(0.3f0 .* e, -37.75f0, 38.0f0)
+            got = on_lanes(((x, y) -> exp2(x), (x, y) -> exp10(y)), 16, e, t)
+            @test relative(got[1], exp2, e) < 1.2e-5 && relative(got[2], exp10, t) < 1.2e-5
             p = Float32[10.0f0^(28 * rand(r) - 14) * rand(r, (-1, 1)) for _ in 1:512]
             q = reverse(p)
             got = on_lanes(((x, y) -> x * y, (x, y) -> x^2, (x, y) -> inv(x), (x, y) -> x / y), 16, p, q)
@@ -413,11 +674,11 @@ if npu_present()
             got = on_lanes(fs, 16, x, reverse(x))
             @test agrees(got, fs, x, reverse(x))
             fs = ((x, y) -> sqrt(x), (x, y) -> x / y, (x, y) -> tanh(x), (x, y) -> inv(y))
-            x, y = h(abs.(small)), h(small .+ 9)
+            x, y = h([abs.(small[1:(end - 2)]); 1.0f-6; 3.0f-20]), h(small .+ 9)
             got = on_lanes(fs, 16, x, y)
             wanted = [f.(Float64.(x), Float64.(y)) for f in fs]
-            # Within one place of a `BFloat16`.
-            @test all(isapprox(Float64.(got[j]), wanted[j]; rtol = 2.0^-7) for j in eachindex(fs))
+            # Within one place of a `BFloat16`, the small ones too.
+            @test all(all(isapprox.(Float64.(got[j]), wanted[j]; rtol = 2.0^-7)) for j in eachindex(fs))
             # Integer lanes of the same width, 32 at a time. `x + x` has two
             # operands of one exponent, which the adder adds exactly.
             x = h(quarters)
@@ -560,10 +821,11 @@ if npu_present()
             end
         end
 
-        @testset "roots of BFloat16 lanes at zeros, infinities and below floatmin" begin
+        @testset "BFloat16 lanes at zeros, infinities and below floatmin" begin
             tiny = reinterpret.(BFloat16, UInt16[0x0001, 0x007f, 0x8001])
             x = BFloat16[0, -0.0, Inf, -Inf, NaN, tiny..., floatmin(BFloat16), floatmax(BFloat16), -floatmax(BFloat16), 1, -1, 0.5, 2, 4]
-            root = only(on_lanes(((x, y) -> sqrt(x),), 16, x, x))
+            fs = ((x, y) -> sqrt(x), (x, y) -> log(x), (x, y) -> tanh(x), (x, y) -> atan(x), (x, y) -> log1p(x))
+            root, logarithm, tangent, angle, shifted = on_lanes(fs, 16, x, x; stack_size = 12288)
             bits(v) = reinterpret.(UInt16, v)
             host(f, lanes) = BFloat16.(f.(Float32.(x[lanes])))
             normal = [9, 10, 12, 14, 15, 16]
@@ -572,6 +834,12 @@ if npu_present()
             @test bits(root[same]) == bits(x[same])
             @test all(isnan, root[[4, 5, 11, 13]])
             @test root[normal] == host(sqrt, normal)
+            @test logarithm[1:3] == BFloat16[-Inf, -Inf, Inf] && all(isnan, logarithm[[4, 5, 11, 13]])
+            @test logarithm[normal] == host(log, normal)
+            # Up to `floatmin` the hyperbolic tangent is a zero, of either sign.
+            @test tangent[[3; 4; 10:16]] == host(tanh, [3; 4; 10:16]) && all(iszero, tangent[[1; 2; 6:9]])
+            @test angle[[3; 4; 9:16]] == host(atan, [3; 4; 9:16]) && all(iszero, angle[[1, 2]])
+            @test shifted[3] == Inf && shifted[13] == -Inf && isnan(shifted[4]) && all(iszero, shifted[[1, 2]])
         end
 
         # The core compiler converts no fewer than 16 lanes of 8 bits.

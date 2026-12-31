@@ -174,6 +174,13 @@ take the window.
 """
 @intrinsic vwindow(a::Vec{N, T}, b::Vec{N, T}, r::Int)::Vec{N, T} where {N, T}
 
+# vjoined(a, b) -> Vec, vhalf(v, Val(half)) -> Vec
+#
+# The lanes of two vectors of 16 `BFloat16`s one after the other, and the first
+# (`half = 1`) or the second (`half = 2`) 16 lanes of a vector of 32: one instruction each.
+@intrinsic vjoined(a::Vec{16, BFloat16}, b::Vec{16, BFloat16})::Vec{32, BFloat16}
+@intrinsic vhalf(v::Vec{32, BFloat16}, ::Val{Half})::Vec{16, BFloat16} where {Half}
+
 # `&`, `|`, `xor`, `<<` and `>>` on integer vectors. The vector unit has them for
 # some lane widths and counts only; see `INTEGER_VECTORS`.
 for op in (:vand, :vor, :vxor, :vshl, :vshr)
@@ -391,29 +398,20 @@ end
 # not accurate enough, whose products with the limbs of the other factor add up
 # to the product in `Float32`.
 
-# `a * b + acc` for `BFloat16` lanes, in `Float32`.
-bf16_muladd(a::Vec{N, BFloat16}, b::Vec{N, BFloat16}, acc::Vec{N, Float32}) where {N} =
-    muladd(Vec{N, Float32}(a), Vec{N, Float32}(b), acc)
-
 # The two limbs of `x`.
 function bf16_limbs(x::Vec{N, Float32}) where {N}
     high = Vec{N, BFloat16}(x)
     return high, Vec{N, BFloat16}(x - Vec{N, Float32}(high))
 end
 
-# The constant with the bits `u` in every lane, made from a `Float32` vector so
-# that it is a `BFloat16` operand of a multiply like any other.
-bf16_constant(x::Vec{N, Float32}, u::UInt16) where {N} =
-    Vec{N, BFloat16}(zero(x) + reinterpret(Float32, UInt32(u) << 16))
-
 # The limits of `exp` on `Float32` lanes, between which its result is finite and
 # not subnormal.
 const EXP_RANGE = (-87.0f0, 88.0f0)
 
-# One step of Horner's rule: `p * f + c`, with `p` and `f` in limbs.
-function exp_step(p::Vec{N, Float32}, fhigh, flow, c::Vec{N, Float32}) where {N}
+# One step of Horner's rule: `p * f + c`, with `p` and `f` in two limbs.
+function two_limb_step(p::Vec{N, Float32}, fhigh, flow, c::Vec{N, Float32}) where {N}
     phigh, plow = bf16_limbs(p)
-    return bf16_muladd(plow, fhigh, bf16_muladd(phigh, flow, bf16_muladd(phigh, fhigh, c)))
+    return muladd(plow, fhigh, muladd(phigh, flow, muladd(phigh, fhigh, c)))
 end
 
 """
@@ -430,31 +428,43 @@ with every product made of `BFloat16` limbs. `k` comes from adding
 `1.5 * 2^23`, which rounds a `Float32` to an integer and leaves that integer in
 its low bits, where a shift moves it onto the exponent of `p(f)`.
 """
-function Base.exp(x::Vec{N, Float32}) where {N}
+Base.exp(x::Vec{N, Float32}) where {N} = scaled_exp(clamp(x, EXP_RANGE...), LOG2_E)
+
+# `b^x` with the three limbs of `log2(b)`, for a result that is finite and not
+# subnormal, which the caller has seen to: any other `x`, a NaN among them, gives an
+# unspecified number.
+function scaled_exp(x::Vec{N, Float32}, limbs::NTuple{3, Float32}) where {N}
     none = zero(x)
-    x = min(max(x, EXP_RANGE[1]), EXP_RANGE[2])
-    # x * log2(e), with both in three limbs.
-    high, middle, low = bf16_limbs3(x)
-    e1, e2, e3 = bf16_constant(x, 0x3fb9), bf16_constant(x, 0xbb2c), bf16_constant(x, 0x36ec)
-    y = bf16_muladd(high, e3, none)
-    y = bf16_muladd(low, e1, y)
-    y = bf16_muladd(middle, e2, y)
-    y = bf16_muladd(high, e2, y)
-    y = bf16_muladd(middle, e1, y)
-    y = bf16_muladd(high, e1, y)
-    return exp2_scaled(none, y)
+    return exp2_scaled(none, six_product_muladd(bf16_limbs3(x), vector_limbs(x, limbs), none))
 end
+
+# `x * c + acc` for the three limbs of each, without the products of the two smallest
+# pairs that `limbs_muladd` has.
+function six_product_muladd(x::NTuple{3}, c::NTuple{3}, acc::Vec{N, Float32}) where {N}
+    acc = muladd(x[1], c[3], acc)
+    acc = muladd(x[3], c[1], acc)
+    acc = muladd(x[2], c[2], acc)
+    acc = muladd(x[1], c[2], acc)
+    acc = muladd(x[2], c[1], acc)
+    return muladd(x[1], c[1], acc)
+end
+
+# `1.5 * 2^23`: added to a `Float32` it gives a sum whose low bits are the number
+# rounded to an integer, and taking it away again leaves that integer.
+const ROUNDER = 12582912.0f0
+
+# The polynomial for `2^f` on `|f| <= 1/2`, with a `BFloat16` as its highest coefficient.
+const EXP2_POLY = (1.0f0, 0.693124175f0, 0.240241051f0, 0.0559063815f0, 0.0095825195f0)
 
 # `2^y` for `y` between the limits of `EXP2_RANGE`, and `none`, a vector of zeros.
 function exp2_scaled(none::Vec{N, Float32}, y::Vec{N, Float32}) where {N}
-    rounded = y + 12582912.0f0
-    k = Vec{N, BFloat16}(rounded - 12582912.0f0)
+    rounded = y + ROUNDER
+    k = Vec{N, BFloat16}(rounded - ROUNDER)
     fhigh, flow = bf16_limbs(y - Vec{N, Float32}(k))
-    # Horner's rule; the leading coefficient is a `BFloat16`.
-    p = bf16_muladd(fhigh, bf16_constant(y, 0x3c1d), none + 0.0559063815f0)
-    p = exp_step(p, fhigh, flow, none + 0.240241051f0)
-    p = exp_step(p, fhigh, flow, none + 0.693124175f0)
-    p = exp_step(p, fhigh, flow, none + 1.0f0)
+    p = muladd(fhigh, typeof(fhigh)(EXP2_POLY[5]), Vec{N, Float32}(EXP2_POLY[4]))
+    p = two_limb_step(p, fhigh, flow, Vec{N, Float32}(EXP2_POLY[3]))
+    p = two_limb_step(p, fhigh, flow, Vec{N, Float32}(EXP2_POLY[2]))
+    p = two_limb_step(p, fhigh, flow, Vec{N, Float32}(EXP2_POLY[1]))
     bits = vreinterpret(Vec{N, Int32}, p) + (vreinterpret(Vec{N, Int32}, rounded) << 23)
     return vreinterpret(Vec{N, Float32}, bits)
 end
@@ -483,40 +493,50 @@ end
 # `a * b + acc` with the factors in three limbs each, the smallest products
 # first. The product of the two lowest limbs is below the last bit and left out.
 function limbs_muladd(a::NTuple{3}, b::NTuple{3}, acc::Vec{N, Float32}) where {N}
-    acc = bf16_muladd(a[1], b[1], acc)
-    acc = bf16_muladd(a[1], b[2], acc)
-    acc = bf16_muladd(a[2], b[1], acc)
-    acc = bf16_muladd(a[2], b[2], acc)
-    acc = bf16_muladd(a[1], b[3], acc)
-    acc = bf16_muladd(a[3], b[1], acc)
-    acc = bf16_muladd(a[2], b[3], acc)
-    return bf16_muladd(a[3], b[2], acc)
+    acc = muladd(a[1], b[1], acc)
+    acc = muladd(a[1], b[2], acc)
+    acc = muladd(a[2], b[1], acc)
+    acc = muladd(a[2], b[2], acc)
+    acc = muladd(a[1], b[3], acc)
+    acc = muladd(a[3], b[1], acc)
+    acc = muladd(a[2], b[3], acc)
+    return muladd(a[3], b[2], acc)
 end
 
 """
-    a * b
-    a / b
-    inv(a)
+    a::Vec{N,Float32} * b::Vec{N,Float32}
 
-for `Float32` lanes. The vector unit has neither a product nor a quotient of
-`Float32` vectors, so the product is the sum of the products of the factors'
-`BFloat16` limbs, eight multiply-accumulates, and the reciprocal two steps of
-Newton's iteration on an estimate taken from the bits of `a`. A product is within
-a relative $(FLOAT_PRODUCT_ERROR) of the exact one, a reciprocal within $(FLOAT_INVERSE_ERROR) and a quotient,
-which is `a * inv(b)`, within their sum. This holds while operands and results
-are between 1e-30 and 1e30 in magnitude. The reciprocal of a zero is an infinity
-of its sign; that of a number below `floatmin` is one, too, or a NaN if the number is
-negative. The reciprocal of a magnitude from 2^126 on, about 8.5e37, and of an
-infinity is a zero of its sign, so that `a / Inf` is a zero; that of a NaN is a zero.
+The product of each lane, within a relative $(FLOAT_PRODUCT_ERROR) of the exact one while
+operands and results are between 1e-30 and 1e30 in magnitude. The vector unit has no product
+of `Float32` vectors, so it is the sum of the products of the factors' `BFloat16` limbs,
+eight multiply-accumulates.
 """
 Base.:*(a::Vec{N, Float32}, b::Vec{N, Float32}) where {N} =
     limbs_muladd(bf16_limbs3(a), bf16_limbs3(b), zero(a))
+
+"""
+    a::Vec{N,Float32} / b::Vec{N,Float32}
+
+`a * inv(b)`, within the sum of the errors of the product and of
+[`inv`](@ref Base.inv(::Vec{N, Float32}) where {N}). `a / Inf` is a zero.
+"""
 Base.:/(a::Vec{N, Float32}, b::Vec{N, Float32}) where {N} = a * inv(b)
 
 # The bit pattern that the bits of a positive `Float32` are subtracted from for
 # an estimate of its reciprocal, which is then within 5.3 %.
 const INVERSE_ESTIMATE = 0x7ef2fc00 % Int32
 
+"""
+    inv(x::Vec{N,Float32})
+
+The reciprocal of each lane, within a relative $(FLOAT_INVERSE_ERROR) of the exact one while
+`x` is between 1e-30 and 1e30 in magnitude: two steps of Newton's iteration on an estimate
+taken from the bits of `x`.
+
+That of a zero is an infinity of its sign; that of a number below `floatmin` is one, too, or
+a NaN if the number is negative. That of a magnitude from 2^126 on, about 8.5e37, and of an
+infinity is a zero of its sign, and that of a NaN a zero.
+"""
 function Base.inv(x::Vec{N, Float32}) where {N}
     positive, negative = float_parts(x)
     magnitude = positive + negative
@@ -528,15 +548,15 @@ function Base.inv(x::Vec{N, Float32}) where {N}
     estimate = vreinterpret(Vec{N, Float32}, INVERSE_ESTIMATE - magnitude)
     # A Newton step, y + y * e with e = 1 - |x| * y, squares the error: to 0.3 %.
     y0 = Vec{N, BFloat16}(estimate)
-    e = bf16_muladd(a[2], y0, bf16_muladd(a[1], y0, unit))
-    y = bf16_muladd(y0, Vec{N, BFloat16}(e), Vec{N, Float32}(y0))
+    e = muladd(a[2], y0, muladd(a[1], y0, unit))
+    y = muladd(y0, Vec{N, BFloat16}(e), Vec{N, Float32}(y0))
     # The next, y + y * (e + e^2), cubes it. Here e is computed in full; the
     # correction is small and needs less.
     ylimbs = bf16_limbs3(y)
     e = limbs_muladd(a, ylimbs, unit)
     ehigh = Vec{N, BFloat16}(e)
-    thigh, tlow = bf16_limbs(bf16_muladd(ehigh, ehigh, e))
-    y = bf16_muladd(ylimbs[1], tlow, bf16_muladd(ylimbs[2], thigh, bf16_muladd(ylimbs[1], thigh, y)))
+    thigh, tlow = bf16_limbs(muladd(ehigh, ehigh, e))
+    y = muladd(ylimbs[1], tlow, muladd(ylimbs[2], thigh, muladd(ylimbs[1], thigh, y)))
     # The iteration gives a NaN for an infinity and the largest numbers, whose
     # reciprocals are zero or below `floatmin`: `small` has all bits set for a
     # magnitude up to 2^126, where `y` is zero already, and none above. The vector

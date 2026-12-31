@@ -95,6 +95,9 @@ include("compiler/mlir/aie.jl")
 include("compiler/mlir/access.jl")
 include("compiler/mlir/dataflow.jl")
 include("compiler/interpreter.jl")
+# After the interpreter, whose method table it adds to.
+include("device/transcendental.jl")
+include("device/transcendental_bf16.jl")
 include("compiler/compiler.jl")
 include("compiler/intrinsics.jl")
 include("compiler/aiecc.jl")
@@ -132,6 +135,6 @@ export QuantizedMatrix
 
 public compile, run!, instructions, close_design!, CompiledProgram, Sequence
 public on_host, aligned_array
-public inverse_sqrt, logistic
+public inverse_sqrt, logistic, erf, erfc
 
 end # module

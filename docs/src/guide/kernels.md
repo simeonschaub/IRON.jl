@@ -218,34 +218,49 @@ except for the sign of a zero.
 | `max`, `min`, `clamp` | integer `max` and `min` of the same integers; do not propagate a NaN | the unit's, 16 or 32 lanes |
 | `x * y`, `x^2`, `abs2`, `x^p` | eight `BFloat16` multiply-accumulates a product, within a relative 3e-7 | one multiplication, rounded to `BFloat16`, 16 or 32 lanes |
 | `muladd`, `fma`, `evalpoly` | a product that starts from the third operand | one multiply-accumulate |
-| `inv`, `x / y` | Newton's iteration and a product, 3e-7; a quotient by a number is one product | as `Float32`, 16 lanes |
-| `inverse_sqrt` | the core's instruction for one number, lane after lane; 2e-7 | as `Float32`, 16 lanes |
-| `sqrt` | `x * inverse_sqrt(x)`, 5e-7; a NaN for a negative `x` | two multiply-accumulates with it, 16 lanes |
-| `round`, `floor`, `ceil`, `trunc` | the rounding of the unit's adder, `(abs(x) + 2^23) - 2^23`, corrected by one; exact | as `Float32`, 16 lanes |
+| `inv`, `x / y` | Newton's iteration and a product, 3e-7; a quotient by a number is one product | as `Float32` |
+| `inverse_sqrt` | the core's instruction for one number, lane after lane; 2e-7 | as `Float32` |
+| `sqrt` | `x * inverse_sqrt(x)`, 5e-7; a NaN for a negative `x` | two multiply-accumulates with it |
+| `round`, `floor`, `ceil`, `trunc` | the rounding of the unit's adder, `(abs(x) + 2^23) - 2^23`, corrected by one; exact | as `Float32` |
 | `round(Int32, x)` and the like, `Vec{16,Int32}(x)`, `Vec{16,Float32}(n)` | the core compiler's conversion, lane after lane; exact | to and from `Int16`, 16 or 32 lanes |
-| `exp`, `exp2` | a polynomial and a power of two from the bits, 1.2e-5 | as `Float32`, 16 lanes |
-| `tanh`, `logistic` | from `exp` and `inv`, within 1e-5 and 5e-6 of the value | as `Float32`, 16 lanes |
+| `exp`, `exp2`, `exp10` | 1.2e-5 | one unit in the last place |
+| `tanh`, `expm1` | 3e-6, 8e-6; `@fastmath tanh` within 5e-6 of the value | one unit in the last place |
+| `logistic` | within 5e-6 of the value, 1.5e-5 where it is small | one unit in the last place |
+| `log`, `log2`, `log10`, `log1p` | 3e-6 | one unit in the last place |
+| `sin`, `cos`, `sincos`, `tan` | within 2.5e-6 of the sine or cosine, for `x` up to 2e5 in magnitude | as `Float32` |
+| `sinpi`, `cospi` | within 2.5e-6 of the value, for `x` up to 4e6 in magnitude | one unit in the last place, for every finite `x` |
+| `IRON.erf`, `IRON.erfc` | within 3e-6 of the value | as `Float32` |
+| `x^y` with a float | 1.2e-5 for `y` up to 4 in magnitude | as `Float32` |
+| `sinh`, `cosh`; `asinh`, `acosh`, `atanh` | 1.2e-5; 3e-6 | as `Float32` |
+| `atan`, `atan(y, x)`, `asin`, `acos` | within 3e-6 of the value | as `Float32` |
 
-Powers take an integer that is known when the kernel is compiled, and are
-products: `x^8` is three. `IRON.inverse_sqrt(x)` is `1 / sqrt(x)` and
-`IRON.logistic(x)` is `1 / (1 + exp(-x))`, of numbers on the host too. With
-NNlib loaded, `NNlib.sigmoid` and `NNlib.tanh_fast` of a vector are `logistic`
-and `tanh`. A function of `BFloat16` lanes that is computed as `Float32` works
-for 16 lanes, and is rejected by name at 32.
+An error that is not said to be "of the value" is relative. The relative ones
+hold for operands and results from 1e-30 in magnitude: below that the products
+lose the last places.
+
+Powers with an integer that is known when the kernel is compiled are products:
+`x^8` is three. Other powers go through a logarithm, so `x^2.0` of a negative
+lane is a NaN, where `x^2` is not. `IRON.inverse_sqrt(x)` is `1 / sqrt(x)` and
+`IRON.logistic(x)` is `1 / (1 + exp(-x))`; these two, `IRON.erf` and `IRON.erfc`
+are functions of numbers on the host too. With NNlib loaded its activations take
+a vector, and with SpecialFunctions its `erf` and `erfc`. A function of
+`BFloat16` lanes that is computed as `Float32` takes 32 lanes in two halves. The
+docstrings give the ranges of the functions, and their results at zeros,
+infinities and NaNs.
 
 Four things differ from the host:
 
 - The negation of a zero is a positive zero, so nothing here gives a negative
   zero, where the host's `round(-0.2f0)` or `copysign(0.0f0, -1.0f0)` does.
-- The unit's arithmetic takes a subnormal number as zero.
+- The unit's arithmetic takes a subnormal number as zero, and a function of
+  `BFloat16` lanes may give zero where its value is near `floatmin`.
 - An infinity does not stay one through a product of `Float32` lanes, which
   gives a NaN.
 - Nothing is an error: `sqrt` of a negative lane is a NaN, and a float that an
   integer type cannot hold converts to an unspecified integer.
 
-There is no `log`, `sin` or `cos`, and no power with a float. A function of
-numbers that has no method for a `Vec` stops the compilation with
-```kernel ... always throws: `log` has no method for (Vec{16, Float32})```.
+A function of numbers that has no method for a `Vec` stops the compilation with
+```kernel ... always throws: `cbrt` has no method for (Vec{16, Float32})```.
 
 A long function needs stack for the vectors it keeps. The `stack_size` of a
 `Worker` is 1024 bytes unless it says otherwise, and `compile` names the size
@@ -261,8 +276,12 @@ comparisons, `cmp`, `abs`, `sign`, `flipsign`, `count_ones`, `leading_zeros`,
 `isinf`, `isfinite`, `abs`, `sign`, `copysign`, `max`, `min`, powers with a
 literal integer from -2 to 3, and conversions to and from integers of 32 bits
 or fewer. `BFloat16` has the same except `max` and `min`. Of `Float64` it has
-the comparisons, `-x` and `abs`, but not `max`, `min` or `copysign`. `sqrt`,
-`exp` and the rounding functions are for vectors.
+the comparisons, `-x` and `abs`, but not `max`, `min` or `copysign`.
+
+`sqrt` and the functions from `exp` on in the
+[table for lanes](@ref "Functions of numbers on lanes") take a single `Float32`
+or `BFloat16` too, in the time that a vector takes. The rounding functions are for
+vectors.
 
 ## Microfloats
 

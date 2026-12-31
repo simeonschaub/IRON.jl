@@ -20,6 +20,7 @@ xrt_jll = "bb401bc5-fb22-5674-bf0e-333823e8805f"
 DLFP8Types = "f4c16678-4a16-415b-82ef-ed337c5d6c7c"
 Microfloats = "31c70f10-a750-4521-b13c-797315ae2933"
 NNlib = "872c559c-99b0-510c-b3b7-b6c96a88d5cd"
+SpecialFunctions = "276daf66-3868-5448-9aa4-cd146d93841b"
 
 [sources]
 RegionIR = {url = "https://github.com/JuliaCompilers/RegionIR.jl", rev = "666627a47d25ec185e58f9fb8755ee889e9612ba"}
@@ -28,6 +29,7 @@ RegionIR = {url = "https://github.com/JuliaCompilers/RegionIR.jl", rev = "666627
 IRONDLFP8TypesExt = "DLFP8Types"
 IRONMicrofloatsExt = "Microfloats"
 IRONNNlibExt = "NNlib"
+IRONSpecialFunctionsExt = "SpecialFunctions"
 
 [compat]
 AIE_LLVM_Toolchain_jll = "~22.0"
@@ -39,8 +41,9 @@ GPUArraysCore = "0.2"
 LinearAlgebra = "1"
 MLIR = "0.4"
 Microfloats = "0.2"
-NNlib = "0.9"
+NNlib = "0.9.53"
 RegionIR = "0.1"
+SpecialFunctions = "2"
 XRT = "0.2, 0.3"
 julia = "1.13"
 mlir_aie_jll = "~1.5"
