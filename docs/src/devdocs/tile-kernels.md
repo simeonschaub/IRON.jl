@@ -396,10 +396,12 @@ are four shapes of sequence:
   parts in pieces (`round_script`). The columns take turns to start the
   transfers of a round, so that the cores of all columns compute at the same
   time. Where the descriptors run out, it waits for what it sends before it waits
-  for results, so that a round is queued while the last one is computed. Rounds that have the same parts, each moved on by the same number of
-  elements from one round to the next, are one transfer that the shim tile runs
-  up to 64 times (`rounds_together`): so an array that a tile is stored to in
-  pieces takes few transfers for thousands of grid points.
+  for results, so that a round is queued while the last one is computed. Rounds
+  that have the same parts, each moved on by the same number of elements from one
+  round to the next, are one transfer that the shim tile runs up to 64 times
+  (`rounds_together`): so an array that a tile is stored to in pieces takes few
+  transfers for thousands of grid points. Rounds that go on where the last one ends
+  on the other two streams, or the same step further, are one transfer there.
 - In a design over rows, what the columns are sent and store in a round is
   started at once, two rounds at a time, and the tiles of the rows follow a few
   parts at a time (`rows_ahead!`). The weights of a product are the same for

@@ -551,7 +551,7 @@ function launch_transfers(planning, calls::Vector{Vector{FusedStage}}, enough::I
             # The first round can have parts of its own: what follows its tile in an object may be from the array itself.
             for alone in 0:1
                 merged = rounds_together(design, column, alone; all_checked = false)
-                merged === nothing || (turns = alone + cld(turns - alone, merged.count); break)
+                merged === nothing || (turns = alone + cld(turns - alone, merged.rounds); break)
             end
         end
         # Over rows, each row is sent its tiles once for all columns. Those of a stage

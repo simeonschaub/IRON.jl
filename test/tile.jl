@@ -822,6 +822,13 @@ module TileKernels
         nt.store(y, (1, j), s)
         return nothing
     end
+    # A tile on each stream in a round, of which each has places of its own.
+    function placed!(y, x, w, places)
+        g, G = nt.bid(2), nt.num_blocks(2)
+        to, from, shared = map(place -> place(g, G), places)
+        nt.store(y, (1, 4 * (to - 1) + nt.bid(1)), nt.load(x, (1, 4 * (from - 1) + nt.bid(1)), (16, 1)) .+ nt.load(w, (1, shared), (16, 1)))
+        return nothing
+    end
     # The second stage loads what the first one stores.
     function rounds_apart_twice!(z, y, x, w, v, place, rounds)
         @tile grid = (4, rounds) rounds_apart!(y, x, w, v, place)
@@ -2629,12 +2636,12 @@ end
             while t < share.rounds
                 together = IRON.rounds_together(design, column, t)
                 together === nothing && (t += 1; continue)
-                push!(found, together.count)
-                for again in 0:(together.count - 1), (slot, parts, _, steps) in together.transfers
+                push!(found, together.rounds)
+                for again in 0:(together.rounds - 1), (slot, parts, _, steps) in together.transfers
                     moved = [b => (p.offset + again * step, p.dims) for ((b, p), step) in zip(parts, steps)]
                     @test moved == [b => (p.offset, p.dims) for (b, p) in IRON.stream_parts(column.context(slot); round = t + again)]
                 end
-                t += together.count
+                t += together.rounds
             end
             @test found == counts
         end
@@ -2679,8 +2686,8 @@ end
     @testset "rounds that are queued apart" begin
         A, rounds = nt.TileArray{Int32, 2}, 20
         shims = Dict("$name$c" => c - 1 for name in ("own_in", "shared_in", "out_out") for c in 1:8)
-        # The transfers of the results of a column, and how often the sequence waits for one while nothing that the cores
-        # share is queued of the round after it.
+        # The transfers of the results of a column, and how often the sequence waits for one with no shared tiles started
+        # since the last of them.
         function results_of(place)
             kernel = IRON.tile_kernel(TileKernels.rounds_apart!, Tuple{A, A, A, A, typeof(place)})
             design = IRON.kernels_design([kernel])
@@ -2703,9 +2710,11 @@ end
                 (; transfers, waits)
             end
         end
-        apart = results_of(last(TileKernels.ROUND_PLACES))
-        # A few rounds share nothing, and none comes after the last.
-        @test all(c -> c.transfers == rounds && c.waits <= rounds ÷ 4, apart)
+        adjacent, gaps, apart = map(results_of, TileKernels.ROUND_PLACES)
+        # 5 waits for a column at most, and 7 to 10 where a round waits for the results of the one before it.
+        @test all(c -> c.transfers == rounds && c.waits <= 6, apart)
+        # Rounds next to each other are one transfer, but where one that shares nothing comes first.
+        @test all(c -> c.transfers <= 2, adjacent) && all(c -> rounds ÷ 5 <= c.transfers < rounds ÷ 2, gaps)
     end
 
     @testset "several axes past the first" begin
@@ -3028,6 +3037,13 @@ end
             end
         end
         @test rowed > 0
+        # Rounds are joined whichever of the streams, which have equally many parts, does not go on where the last round ends.
+        next, back = first(TileKernels.ROUND_PLACES), last(TileKernels.ROUND_PLACES)
+        for places in ((next, next, next), (back, next, next), (next, back, next), (next, next, back)), G in (37, 8 * 37)
+            kernel = IRON.tile_kernel(TileKernels.placed!, Tuple{I(2), I(2), I(2), typeof(places)})
+            _, _, sequence = program(kernel, [(16, 4G), (16, 4G), (16, G)], (4, G); columns = G == 37 ? 1 : 8)
+            @test count(op -> op isa IRON.Transfer && endswith(op.endpoint.fifo.name, r"(own_in|shared_in|out_out)1"), sequence) <= 14
+        end
         # The columns get to tiles after such a loop at different times, so a design does not send them to a row at once.
         kernel, n, m = IRON.tile_kernel(TileKernels.row_tiles_last!, Tuple{I(2), I(2), I(2), I(2), Int, Int}), 6, 48
         design, plan, sequence = program(kernel, [(16, 40), (16m, 4), (160n, 1), (160n, 1)], (4, 10); integers = (n, m), rows = true)
