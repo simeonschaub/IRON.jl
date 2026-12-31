@@ -68,7 +68,7 @@ outside_plan(f) = sprint(io -> IRON.@device_code_npu io = io f())
     text = outside_plan(() -> outside_alone!(y, x, b))
     @test count("launch ", text) == 1 && occursin("`pair_means!` for tiles (16, 16) on a grid of 2", text)
     # Of several choices, the one with the least seconds.
-    @test_broken occursin("`pair_means!` for tiles (16, 16) on a grid of 2", outside_plan(() -> outside_chosen!(y, x)))
+    @test occursin("`pair_means!` for tiles (16, 16) on a grid of 2", outside_plan(() -> outside_chosen!(y, x)))
     # The function inside of the operation is computed by its kernel.
     @test_broken count(r"^    `"m, outside_plan(() -> outside_inner!(y, x, host_array(BFloat16, 64, 32)))) == 1
 end
