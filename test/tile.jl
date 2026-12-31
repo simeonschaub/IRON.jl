@@ -766,7 +766,49 @@ module TileKernels
         nt.store(y, (1, nt.bid(1)), s)
         return nothing
     end
-    # Rounds with 12 transfers of what a column shares, so that a launch of many has each round's queued apart.
+    # Loops from and to what `bounds` gives for the point `(g, h)` past the first axis, and a load that only some points make.
+    # `x` is loaded in the loop or, with `once`, before it. With `same`, the tiles of `w` are those of the other points too.
+    # There are `G` points `g`, and where they are not an axis of their own both are computed from `nt.bid(2)`, `divided`.
+    function lengths_by_point!(y, x, w, bounds, once::Bool, same::Bool, G::Int, divided::Bool)
+        n, d = nt.bid(2) % Int32, G % Int32       # a core divides in 32 bits
+        g, h = divided ? (Int(mod1(n, d)), Int(cld(n, d))) : (nt.bid(2), nt.bid(3))
+        s = once ? nt.load(x, (1, nt.bid(1)), (16, 1)) : zeros(Int32, (16, 1))
+        for i in 1:2, k in UnitRange(bounds(g, h, i, nt.num_tiles(w, 1, (16, 1)))...)
+            t = nt.load(w, (k, same ? i : g + h + i), (16, 1))
+            s = s .+ (once ? t : t .* nt.load(x, (k, nt.bid(1)), (16, 1)))
+        end
+        if (g + h) % Int32 % Int32(2) == 1        # `isodd` divides by an `Int`
+            s = s .- nt.load(w, (1, g), (16, 1))
+        end
+        nt.store(y, (1, 4 * (G * (h - 1) + g - 1) + nt.bid(1)), s)
+        return nothing
+    end
+    # With no iteration at some points, starts and ends of their own, and both axes and the loop around in one.
+    const POINT_BOUNDS = (
+        (g, h, i, K) -> (1, g), (g, h, i, K) -> (g + 1, K - 1), (g, h, i, K) -> (h, min(K, g + h)), (g, h, i, K) -> (i, cld(g - 1, 2) * h),
+        (g, h, i, K) -> (1, h > 1 ? K : 0), (g, h, i, K) -> (1, mod1(g % Int32, Int32(2)) + 1),
+    )
+    # Tiles that the cores of a row share, after a loop that is longer at every point.
+    function row_tiles_last!(y, x, w, v, n::Int, m::Int)
+        g, s = nt.bid(2), zeros(Int32, (16, 1))
+        for k in 1:(n * g)
+            s = s .+ nt.load(w, (k, 1), (16, 1)) .- nt.load(v, (k, 1), (16, 1))
+        end
+        for i in 1:m
+            s = s .+ nt.load(x, (i, nt.bid(1)), (16, 1))
+        end
+        nt.store(y, (1, 4 * (g - 1) + nt.bid(1)), s)
+        return nothing
+    end
+    # A transfer for every tile, as they go down the array, in as many iterations as the point says.
+    function last_rows!(y, x, w, n::Int)
+        for k in 1:(n * (nt.bid(2) - 1))
+            row, j = nt.num_tiles(y, 1, (16, 1)) + 1 - k, 4 * (nt.bid(2) - 1) + nt.bid(1)
+            nt.store(y, (row, j), nt.load(x, (row, j), (16, 1)) .+ nt.load(w, (row, nt.bid(2)), (16, 1)))
+        end
+        return nothing
+    end
+    # Rounds with 0 to 12 transfers of what a column shares, so that a launch of many has each round's queued apart.
     # A round's own tiles are at `place(g, G)` of the `G` that the arrays have room for: next to those of the last
     # round, with a gap after every 5, or before them.
     const ROUND_PLACES = ((g, G) -> g, (g, G) -> g + cld(g, 5) - 1, (g, G) -> G + 1 - g)
@@ -774,7 +816,7 @@ module TileKernels
         g = nt.bid(2)
         j = 4 * (place(g, size(x, 2) ÷ 4) - 1) + nt.bid(1)
         s = nt.load(x, (1, j), (16, 1))
-        for k in 1:6
+        for k in 1:(mod1(g % Int32, Int32(7)) - 1)       # a core divides in 32 bits
             s = s .+ nt.load(w, (k, 1), (16, 1)) .- 2 .* nt.load(v, (k, 1), (16, 1))
         end
         nt.store(y, (1, j), s)
@@ -784,6 +826,13 @@ module TileKernels
     function rounds_apart_twice!(z, y, x, w, v, place, rounds)
         @tile grid = (4, rounds) rounds_apart!(y, x, w, v, place)
         @tile grid = (4, rounds) rounds_apart!(z, y, w, v, place)
+        return nothing
+    end
+    # Points that share a column only in iterations that there are not.
+    function stored_by_point!(y, x, last)
+        for k in 1:(last - nt.bid(2))
+            nt.store(y, (nt.bid(1), k + 2 * (nt.bid(2) - 1)), nt.load(x, (1, nt.bid(1)), (16, 1)))
+        end
         return nothing
     end
     # Stores that share an element only in iterations that there are not.
@@ -2655,7 +2704,7 @@ end
             end
         end
         apart = results_of(last(TileKernels.ROUND_PLACES))
-        # No round comes after the last.
+        # A few rounds share nothing, and none comes after the last.
         @test all(c -> c.transfers == rounds && c.waits <= rounds ÷ 4, apart)
     end
 
@@ -2955,6 +3004,56 @@ end
             _, _, sequence = program(IRON.tile_kernel(TileKernels.shared_backward!, Tuple{I(2), I(2)}), [(16, 32rounds), (16, 8rounds)], (4, 8rounds); rows = false)
             @test all(c -> !isempty(moved(sequence, "own_in$c", IRON.TILE_HEADER_BUFFER)), 1:8)
         end
+        # Loops that run a different number of times at every point past the first axis.
+        rowed = 0
+        for bounds in TileKernels.POINT_BOUNDS, (G, H) in ((3, 2), (2, 5), (1, 1)), once in (false, true), same in (false, true), divided in (false, true)
+            K, constants = 6, map(x -> typeof(nt.Constant(x)), (once, same, G, divided))
+            grid = divided ? (4, G * H) : (4, G, H)
+            kernel = IRON.tile_kernel(TileKernels.lengths_by_point!, Tuple{I(2), I(2), I(2), typeof(bounds), constants...})
+            sizes = [(16, 4 * G * H), (16K, 4), (16K, G + H + 2)]
+            design, _, sequence = program(kernel, sizes, grid; rows = true)
+            # The rows of a design over rows are sent the same tiles for all points, so none that a loop of a point's own loads.
+            @test design.rows == once
+            rowed += design.rows
+            X, W = LinearIndices(sizes[2]) .- 1, LinearIndices(sizes[3]) .- 1
+            tile(A, k, j) = A[(16k - 15):16k, j]
+            pairs(g, h) = [(i, k) for i in 1:2 for k in UnitRange(bounds(g, h, i, K)...)]
+            shares = IRON.launch_shares(IRON.plan_launch(kernel; sizes, grid); most = design.cols)
+            design.rows && @test all(r -> moved(sequence, "row_in$r", 2) == repeat(tile(X, 1, r), maximum(share -> share.rounds, shares)), 1:4)
+            for share in shares
+                points = [(mod1(p, G), cld(p, G)) for p in range(share.base + 1; step = share.step, length = share.rounds)]
+                sent(g, h) = [[e for (i, k) in pairs(g, h) for e in tile(W, k, same ? i : g + h + i)]; isodd(g + h) ? tile(W, 1, g) : Int[]]
+                @test moved(sequence, "shared_in$(share.column)", 3) == [e for (g, h) in points for e in sent(g, h)]
+                once || @test moved(sequence, "own_in$(share.column)", 2) == [e for (g, h) in points for (i, k) in pairs(g, h) for r in 1:4 for e in tile(X, k, r)]
+            end
+        end
+        @test rowed > 0
+        # The columns get to tiles after such a loop at different times, so a design does not send them to a row at once.
+        kernel, n, m = IRON.tile_kernel(TileKernels.row_tiles_last!, Tuple{I(2), I(2), I(2), I(2), Int, Int}), 6, 48
+        design, plan, sequence = program(kernel, [(16, 40), (16m, 4), (160n, 1), (160n, 1)], (4, 10); integers = (n, m), rows = true)
+        @test !design.rows
+        for share in IRON.launch_shares(plan; most = 8)
+            points = range(share.base + 1; step = share.step, length = share.rounds)
+            @test moved(sequence, "own_in$(share.column)", 2) == [e for _ in points for i in 1:m for r in 0:3 for e in (16m * r + 16i - 16):(16m * r + 16i - 1)]
+            @test moved(sequence, "shared_in$(share.column)", 3) == moved(sequence, "shared_in$(share.column)", 4) == [e for g in points for e in 0:(16n * g - 1)]
+        end
+        by_row = IRON.tile_kernel(TileKernels.last_rows!, Int32s)
+        for n in (1, 4, 6), G in (3, 10)
+            sizes = [(16 * 60, 4G), (16 * 60, 4G), (16 * 60, G)]
+            Y, W = LinearIndices(sizes[1]) .- 1, LinearIndices(sizes[3]) .- 1
+            _, plan, sequence = program(by_row, sizes, (4, G); integers = (n,))
+            for share in IRON.launch_shares(plan; most = 8)
+                points = range(share.base + 1; step = share.step, length = share.rounds)
+                each = [(p, 16 * (60 - k) .+ (1:16)) for p in points for k in 1:(n * (p - 1))]
+                @test moved(sequence, "out_out$(share.column)", 1) == moved(sequence, "own_in$(share.column)", 2) == [e for (p, rows) in each for r in 1:4 for e in Y[rows, 4p - 4 + r]]
+                @test moved(sequence, "shared_in$(share.column)", 3) == [e for (p, rows) in each for e in W[rows, p]]
+            end
+        end
+        apart(last) = IRON.plan_launch(IRON.tile_kernel(TileKernels.stored_by_point!, Tuple{I(2), I(2), typeof(nt.Constant(last))}); sizes = [(64, 4), (16, 4)], grid = (4, 2))
+        @test apart(3) isa IRON.LaunchPlan
+        @test occursin(r"for grid point \(1, [12]\) in iteration [13] of its loop and for grid point \(1, [12]\) in iteration [13]", kernel_error(() -> apart(4)))
+        by_axes = IRON.tile_kernel(TileKernels.lengths_by_point!, Tuple{I(2), I(2), I(2), typeof(first(TileKernels.POINT_BOUNDS)), map(x -> typeof(nt.Constant(x)), (true, true, 2, false))...})
+        @test occursin("uses axis 3 of the grid", kernel_error(() -> IRON.plan_launch(by_axes; sizes = [(16, 8), (96, 4), (96, 6)], grid = (4, 2))))
         parts = IRON.tile_kernel(TileKernels.parts_of_triangle!, Tuple{I(2), I(2), Int})
         @test IRON.plan_launch(parts; sizes = [(16, 4), (64, 4)], grid = (4,), integers = (6,)) isa IRON.LaunchPlan
         stored(last) = IRON.plan_launch(IRON.tile_kernel(TileKernels.stored_triangle!, Tuple{I(2), I(2), typeof(nt.Constant(last))}); sizes = [(16, 32), (16, 4)], grid = (4,))
@@ -3055,7 +3154,7 @@ end
         message = kernel_error(() -> IRON.tile_kernel(TileKernels.data_index!, T2))
         @test occursin("tile.jl:", message)
         message = kernel_error(() -> IRON.tile_kernel(TileKernels.up_to_point!, T2))
-        @test occursin(r"the loop at \S+tile\.jl:\d+ has loads or stores, and its bounds depend on `nt\.bid\(1\)`.*Run the iterations of the longest loop", message)
+        @test occursin(r"the loop at \S+tile\.jl:\d+ has loads or stores, and its bounds depend on `nt\.bid\(1\)`.*Run the iterations of the longest of their loops", message)
         @test !occursin("the condition at", message)
         message = kernel_error(() -> IRON.tile_kernel(TileKernels.half_start!, T2))
         @test occursin("a launch cannot tell its iterations", message) && occursin("such as `m:n` or `m:2:n`", message)
@@ -3655,6 +3754,8 @@ end
         # The core compiler needs a routine that there is not for some, and knows itself for which.
         message = kernel_error(() -> built(n -> n ÷ 3 % Int32))
         @test occursin(r"a core has no division of 64-bit integers, and one of those at \S+\.jl:\d+, \S+\.jl:\d+ needs it", message)
+        # `isodd`, `%` and `rem` need one even for a power of two, which `mod` and `mod1` do not.
+        @test occursin("a core has no division of 64-bit integers", kernel_error(() -> built(n -> isodd(n) % Int32)))
         # That of the end of a loop, which divides by a number of the launch.
         message = kernel_error(() -> IRON.compiled_tile_design([IRON.tile_kernel(TileKernels.divided_bound!, Tuple{A, A, Int, Int})]; options = IRON.TileOptions(; columns = 1)))
         @test occursin("a core has no division of 64-bit integers", message) && occursin("$(@__FILE__):$(TileKernels.BOUND_LINE)", message)
@@ -5160,7 +5261,7 @@ if npu_present()
                 function once(x)
                     y = zero(x)
                     for g in 1:rounds, j in (4 * place(g, G) - 3):(4 * place(g, G))
-                        y[:, j] = x[:, j] .+ reduce(+, (part(W, k, 1) .- 2 .* part(V, k, 1) for k in 1:6); init = zeros(Int32, 16))
+                        y[:, j] = x[:, j] .+ reduce(+, (part(W, k, 1) .- 2 .* part(V, k, 1) for k in 1:(mod1(g, 7) - 1)); init = zeros(Int32, 16))
                     end
                     return y
                 end
@@ -5194,6 +5295,29 @@ if npu_present()
                 quiet(() -> @npu grid = (8,) TileKernels.narrow_triangle!(out, NPUArray(X), NPUArray(W), n))
                 each(i, k, j) = iseven(i + k) ? part(W, k, i) : -part(X, i, j)
                 @test Array(out) == reduce(hcat, [reduce(+, (each(i, k, j) for i in 1:n for k in 1:i); init = zeros(Int32, 16)) for j in 1:8])
+            end
+            # Lengths that depend on the point, on the axes or divided, and points without an iteration.
+            A, B = rand(rng, Int32.(-9:9), 96, 4), rand(rng, Int32.(-9:9), 96, 9)
+            for bounds in TileKernels.POINT_BOUNDS, once in (false, true), same in (false, true), (G, H) in ((3, 2), (2, 5)), divided in (false, once == same)
+                once && same && H == 5 && continue
+                out = NPUArray{Int32}(undef, 16, 4 * G * H)
+                grid = divided ? (4, G * H) : (4, G, H)
+                quiet(() -> @npu grid = grid TileKernels.lengths_by_point!(out, NPUArray(A), NPUArray(B), bounds, map(nt.Constant, (once, same, G, divided))...))
+                term(g, h, i, k, r) = part(B, k, same ? i : g + h + i) .* (once ? 1 : part(A, k, r))
+                sums(g, h, r) = reduce(+, (term(g, h, i, k, r) for i in 1:2 for k in UnitRange(bounds(g, h, i, 6)...)); init = once ? part(A, 1, r) : zeros(Int32, 16))
+                @test Array(out) == reduce(hcat, [sums(g, h, r) .- isodd(g + h) .* part(B, 1, g) for r in 1:4, g in 1:G, h in 1:H])
+            end
+            for n in (1, 4), G in (3, 10)
+                A, B = rand(rng, Int32.(-9:9), 16 * 60, 4G), rand(rng, Int32.(-9:9), 16 * 60, G)
+                out = NPUArray(zeros(Int32, 16 * 60, 4G))
+                quiet(() -> @npu grid = (4, G) TileKernels.last_rows!(out, NPUArray(A), NPUArray(B), n))
+                @test Array(out) == [i > 16 * (60 - n * (cld(j, 4) - 1)) ? A[i, j] + B[i, cld(j, 4)] : Int32(0) for i in 1:(16 * 60), j in 1:4G]
+            end
+            let n = 6, m = 48, G = 10
+                A, B, C = rand(rng, Int32.(-9:9), 16m, 4), rand(rng, Int32.(-9:9), 16 * n * G, 1), rand(rng, Int32.(-9:9), 16 * n * G, 1)
+                out = NPUArray{Int32}(undef, 16, 4G)
+                quiet(() -> @npu grid = (4, G) TileKernels.row_tiles_last!(out, NPUArray(A), NPUArray(B), NPUArray(C), n, m))
+                @test Array(out) == reduce(hcat, [sum(k -> part(B, k, 1) .- part(C, k, 1), 1:(n * g)) .+ sum(i -> part(A, i, r), 1:m) for r in 1:4, g in 1:G])
             end
             # A core counts as the host does.
             counts = NPUArray{Int32}(undef, 16, length(TileKernels.RANGES), 4)

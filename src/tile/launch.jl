@@ -898,9 +898,9 @@ function launch_parts(design::CompiledTileDesign, kinds, stages::Vector{TileStag
 end
 
 # Whether the store `m` of `plan` is into every element of its array. All cores run all accesses of a
-# plan: one under a condition or in a loop that is not the same for all of them is refused, and one that
-# this launch does not run is not in the plan. So that is so if the index along every dimension takes all values from 1 to that of the last tile, and
-# no two of them depend on one variable.
+# plan: one under a condition or in a loop that depends on `nt.bid(1)` is refused, and `m.runs` has what
+# later axes change. So that is so if the index along every dimension takes all values from 1 to
+# that of the last tile, and no two of them depend on one variable.
 function covers_array(plan::LaunchPlan, m::TileMapping)
     a, used = m.access, IndexVariable[]
     a.kind === :store || return false

@@ -94,11 +94,12 @@ The accesses are kept in the order the kernel makes them, as a tree of
 objects on a stream.
 
 The bounds of a loop and a condition may also be computed from the counters of the
-loops around them: `KernelLoop` and `Condition` have those in `along`. A launch then
-evaluates them for every iteration of these loops (`loop_runs`), and an access has the
-least and the greatest index of all of them. `trips` of a plan has the most iterations of
-each loop, and the transfers ask `loop_trips` for those in one iteration of the loops
-around it. Both sides count from the same operands of the kernel's code, the host for the
+loops around them and from the grid axes past the first: `KernelLoop` and `Condition` have
+those in `along`. A launch then evaluates them for every iteration of these loops at every
+point of these axes (`loop_runs`), and an access has the least and the greatest index of all
+of them. `trips` of a plan has the most iterations of each loop, and the transfers ask
+`loop_trips` for those at one point, in one iteration of the loops around it. Both sides
+count from the same operands of the kernel's code, the host for the
 transfers and a core for its loop: a core that counted otherwise would wait forever.
 
 For a launch, `plan_launch` evaluates the launch values and the trip counts of

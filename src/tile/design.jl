@@ -419,10 +419,22 @@ column (see `column_part`).
 """
 function row_kernel(kernel::TileKernel)
     kernel.axes >= 2 || return false
-    return all(kernel.accesses) do a
-        access_slot(a) == OWN_STREAM || return true
-        return !any(v -> (v isa GridAxis || v isa PointValue) && v.axis >= 2, Iterators.flatten(keys(i.terms) for i in a.index))
+    # Whether some points take or store more before this than others. The columns then get to the tiles of a row at
+    # different times, and the sequence would wait for those before it has sent what the last column takes first.
+    uneven = false
+    function fits(node)
+        # Twice, as what an iteration takes comes before the next.
+        node isa LoopNode && return all(fits, node.body) && all(fits, node.body)
+        node isa AccessNode || return all(fits, node.yes) && all(fits, node.no)
+        a = kernel.accesses[node.access]
+        by_point = differs_by_point(kernel, a)
+        if access_slot(a) != OWN_STREAM
+            uneven |= by_point
+            return true
+        end
+        return !uneven && !by_point && !any(v -> (v isa GridAxis || v isa PointValue) && v.axis >= 2, Iterators.flatten(keys(i.terms) for i in a.index))
     end
+    return all(fits, kernel.order)
 end
 
 # Whether the design of `kernels` is one over rows: all of them can run on one,
@@ -787,7 +799,7 @@ end
 function loop_chain(kernel::TileKernel, node)
     loops = Int[]
     while node isa LoopNode
-        node.loop == ROUND || isdisjoint(kernel.loops[node.loop].along, loops) || return nothing
+        node.loop == ROUND || !any(v -> (v isa GridAxis ? ROUND : v.loop) in loops, kernel.loops[node.loop].along) || return nothing
         push!(loops, node.loop)
         length(node.body) == 1 || return nothing
         node = only(node.body)
@@ -1254,7 +1266,7 @@ function round_script(design::TileDesign, stage::StageLaunch, column, round::Int
     parts = [stream_parts(column.context(slot); round) for slot in 1:3]
     long = argmax(map(length, parts))
     if any(slot -> slot != long && length(parts[slot]) > ROUND_PARTS, 1:3)
-        ordered = @something iteration_parts(column.context, stage, round) ordered_parts(column.context, stage, column.share, round)
+        ordered = @something iteration_parts(column.context, stage, column.share, round) ordered_parts(column.context, stage, column.share, round)
         return (; ordered = true, transfers = Any[(slot, some, true, zeros(Int, length(some))) for (slot, some) in ordered], count = 1)
     end
     transfers = Any[(slot, parts[slot], false, zeros(Int, length(parts[slot]))) for slot in 1:3 if slot != long && !isempty(parts[slot])]
@@ -1274,9 +1286,9 @@ end
 const ITERATION_BATCH = 3
 
 """
-    iteration_parts(context, stage, round) -> Union{Nothing, Vector{Pair{Int, Vector}}}
+    iteration_parts(context, stage, share, round) -> Union{Nothing, Vector{Pair{Int, Vector}}}
 
-The parts of round `round` (from 0) of a kernel that is a loop around all of its loads
+The parts of round `round` (from 0) of the column of `share`, of a kernel that is a loop around all of its loads
 and stores, in the order of the loop's iterations: for a few iterations at a time
 (`ITERATION_BATCH`, or fewer where those are too many parts) a transfer on every stream,
 of all that these iterations move there, that of the results first. The sequence may
@@ -1288,7 +1300,7 @@ with it. The sequence cannot get there: `aiecc` lowers it with a poll of the cha
 queue before every start that could find it full (`enforce-queue-depth`), which the
 decoded sequence of 96 iterations a core shows before each start after the fourth.
 """
-function iteration_parts(context, stage::StageLaunch, round::Int)
+function iteration_parts(context, stage::StageLaunch, share, round::Int)
     nodes = filter!(!isempty, [stream_nodes(stage, slot, stage.plan.kernel.order) for slot in 1:3])
     all(some -> length(some) == 1 && only(some) isa LoopNode, nodes) || return nothing
     loops = unique(only(some).loop for some in nodes)
@@ -1296,7 +1308,7 @@ function iteration_parts(context, stage::StageLaunch, round::Int)
     moved = [
         filter!(
             !isempty ∘ last, [slot => stream_parts(context(slot); round, iteration) for slot in (OUT_STREAM, OWN_STREAM, SHARED_STREAM)],
-        ) for iteration in 0:(stage.plan.trips[only(loops)] - 1)
+        ) for iteration in 0:(loop_trips(stage.plan.values, only(loops), share_point(stage.plan.reach, share, 1, round)) - 1)
     ]
     for batch in ITERATION_BATCH:-1:1
         transfers = batched_iterations(moved, batch)
@@ -1349,9 +1361,9 @@ function ordered_parts(context, stage::StageLaunch, share, round::Int)
 end
 
 # Whether a column is sent the same tiles on stream `slot` in every round of
-# `stage`: those that its cores share, where they depend on no grid axis.
+# `stage`: those that its cores share, where neither they nor how many they are depend on a grid axis.
 same_rounds(stage::StageLaunch, slot::Int) = slot == SHARED_STREAM &&
-    !any(m -> access_slot(m.access) == slot && !isempty(m.axes), stage.plan.mappings)
+    !any(m -> access_slot(m.access) == slot && (!isempty(m.axes) || differs_by_point(stage.plan.kernel, m.access)), stage.plan.mappings)
 
 # How many times a column is sent its parts of `stage` on the shared stream:
 # once for all its rounds, or for every round where they are the same.

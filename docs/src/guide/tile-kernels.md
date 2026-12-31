@@ -146,9 +146,9 @@ every step of the compiler.
   points, which are `mod1(n, y)` and `cld(n, y)` of a point `n` of the latter.
   An index that counts both in a row is `(nt.bid(3) - 1) * Y + nt.bid(2)`, where the
   constant `Y` is the extent `y` of the second axis: with a smaller one, several
-  points have the same tile. A kernel may also compute its indices from `nt.bid(2)`
-  alone, as `examples/tile_fmha.jl` does with the heads and the batches: the
-  transfers are the same.
+  points have the same tile. A kernel may also compute two indices from one axis,
+  as `examples/tile_fmha.jl` does with the heads and the batches: the transfers are
+  the same.
 - **Tiles must fit.** A core holds two buffers for each of its streams, each
   as large as the largest tile on the stream, and the tiles the kernel keeps.
   The report shows the total, and a launch that needs more than 64 KiB is an
@@ -203,8 +203,9 @@ IRON: the tile kernel `squared_index!` cannot be compiled:
 ```
 
 A `for j in a:b` with loads or stores may start and end at values that are known when
-the launch starts, and at values computed from the counters of such loops around it, so a
-product with a lower triangular `L` loads no tile above the diagonal:
+the launch starts, and at values computed from these, from the counters of such loops around
+it, and from `nt.bid(2)` and the later axes of the grid, so a product with a lower triangular
+`L` loads no tile above the diagonal:
 
 ```julia
 j = 4 * (nt.bid(2) - 1) + nt.bid(1)            # the columns of `B` and `C`
@@ -217,14 +218,15 @@ for i in 1:nt.num_tiles(L, 1, (32, 32))
 end
 ```
 
-The start has to be a sum of multiples of the counters, as in `i:K`; the end may be any
-number that is computed with integers from the same values, such as `min(K, 2i)`. An `if` with
-loads or stores may depend on them, too. The cores compute an end that depends on a counter, and
-can divide by a number of the launch only in 32 bits: `cld(i % Int32, d % Int32)`.
+The start has to be a sum of multiples of the counters and `nt.bid`s, as in `i:K`; the end may be
+any number that is computed with integers from the same values, such as `min(K, 2i)`. An `if` with
+loads or stores may depend on them, too. The cores compute an end that depends on a counter or an
+`nt.bid`, and can divide by a number of the launch only in 32 bits: `cld(i % Int32, d % Int32)`.
 
-The bounds of such a loop must not depend on an `nt.bid`, as the cores of a column take their
-tiles together. Run the iterations of the longest loop at every point, and leave out after the
-load what a point does not need. An end of `typemax(Int)` is an error as well.
+The bounds of such a loop must not depend on `nt.bid(1)`: the points along the first axis are
+those of the four cores of a column, which take their tiles together. Run the iterations of the
+longest of their four loops, and leave out after the load what a point does not need. An end of
+`typemax(Int)` is an error as well.
 
 `nt.eachtile(A, shape; step)` gives tiles whose origins are `step` apart
 instead of `shape`, for tiles that overlap or that start at any column:
