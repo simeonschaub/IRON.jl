@@ -305,7 +305,8 @@ comparing forms. A tile takes the copies of parts of the image, the product and 
 function, or what the streams of a core move, if that takes longer. The host reads the
 results in runs of what is in one piece, and copies the arrays that it has to pad: all
 with more rows in a tile where the stage is not `alone` in its launch, as memory tiles add
-and cut the same rows for all stages.
+and cut the same rows for all stages, and where the cores of a column share the channels, whose
+design has no memory tiles that pad.
 """
 function conv_time(planning, info::StageInfo, form::ConvForm; alone::Bool = true)
     (; image, loaded, strips, G, kernel, positions, stored, together, blocks, parts) = form.tiles
@@ -334,18 +335,18 @@ function conv_time(planning, info::StageInfo, form::ConvForm; alone::Bool = true
     weights = parts > 1 ? loads * K * Co : split ? K * Co : 0
     moved = max(loads * prod(loaded) * Cp * G, weights, results) / STREAM_RATE
     rounds = cld(prod(form.grid), CORE_ROWS * tile_columns(planning))
-    # The arrays that the host copies: a memory tile adds and cuts whole words of rows, and no columns.
-    pads_images = form.images[2] > H || (form.images[1] > W && !(alone && iseven(W)))
-    pads_results = form.results[2] > h || (form.results[1] > w && !(alone && w * bytes % 4 == 0))
+    # The arrays that the host copies: a memory tile adds and cuts whole words of rows, and no columns,
+    # and nothing where the cores of a column share the channels, with the default options (see `asks_borders`).
+    resizes = alone && !split
+    pads_images = form.images[2] > H || (form.images[1] > W && !(resizes && iseven(W)))
+    pads_results = form.results[2] > h || (form.results[1] > w && !(resizes && w * bytes % 4 == 0))
     copies = (pads_images + pads_results) * PAD_TIME +
         (pads_images * W * H * Cin * sizeof(BFloat16) + pads_results * w * h * C * bytes) * N / CONV_PAD_BYTE_RATE
     # The runs of results that a shim tile writes: columns where the cores of a column share the
     # channels, with all channels of a core in one where the images have one position (4x4x16 to 120
-    # with 4x4), or the rows of a block in each channel. Those of several images, and those whose
-    # rows a memory tile cuts while it joins channels (14x14x64 to 64 with 3x3), are slower.
+    # with 4x4), or the rows of a block in each channel. Those of several images are slower.
     runs = (split ? (w * h == 1 ? CORE_ROWS : h * C) : stores > 1 ? stores * C : 0) * N / tile_columns(planning)
-    slow = G > 1 || (split && !pads_results && first(stored) > w)
-    read = runs * (slow ? CONV_SLOW_RUN_TIME : CONV_RUN_TIME)
+    read = runs * (G > 1 ? CONV_SLOW_RUN_TIME : CONV_RUN_TIME)
     return max(rounds * max(computed, moved), read) + copies
 end
 # Fitted to 160 launches of 19 layers on NPU2 (Strix) at 1810 MHz. Cycles of a column of a part
@@ -363,10 +364,11 @@ const CONV_RESULT_CYCLES = 1.4
 const CONV_TRANSPOSED_CYCLES = 1.5
 const CONV_MOVED_CYCLES = 5
 # The bytes that the host copies in a second, which are fewer than those of a matrix
-# (`PAD_BYTE_RATE`), as the rows of an image are short, and the seconds of a run of results,
-# also of a slower one.
+# (`PAD_BYTE_RATE`), as the rows of an image are short, and the seconds of a run of results, of one
+# image (`CONV_RUN_TIME`) and of several (`CONV_SLOW_RUN_TIME`). Few launches wait for their runs: 67 forms
+# of 18 layers on NPU2 (Strix) at 1810 MHz fit any time of a run of one image up to 12.5 ns equally well.
 const CONV_PAD_BYTE_RATE = 8.5e9
-const CONV_RUN_TIME = 2.0e-8
+const CONV_RUN_TIME = 1.0e-8
 const CONV_SLOW_RUN_TIME = 5.0e-8
 
 # The types of the arguments of `fused_conv_tiles!` for the convolution `info` as `form`, where the

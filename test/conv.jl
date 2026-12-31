@@ -321,6 +321,13 @@ end
             @test compiles(kind)
         end
     end
+    # The host copies images that are loaded with more rows than they have where the cores of a column share the
+    # channels, as no memory tile pads there: tiles with the rows of the image come before those.
+    let found = first(forms((28, 28, 1), (3, 3), 32, 2, relu; N = 2048))
+        split = filter(form -> !form.tiles.all && !form.tiles.strips && form.tiles.positions == (32, 26) && form.tiles.stored == (13, 13), found)
+        @test map(form -> form.tiles.loaded, split) == [(28, 28), (64, 28)]
+        @test first(found) == first(split)
+    end
     # Nor are the tiles smaller than what is loaded into them, of any layer.
     function fitting(image, kernel, C, p; N)
         found, call, planning, read = forms(image, kernel, C, p, relu; N)
