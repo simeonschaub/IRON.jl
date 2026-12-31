@@ -103,6 +103,10 @@ struct Condition
     along::Vector{Int}
 end
 
+# The iterations of loops that run together, from 0: a single one for each loop on which the length of another
+# or a condition depends.
+const LoopRun = Dict{IndexVariable, UnitRange{Int}}
+
 """
     TileAccess
 
@@ -241,6 +245,10 @@ mutable struct KernelReader
     const problems::Vector{String}
     axes::Int
 end
+KernelReader(ir::RegionIR.IR) = KernelReader(
+    ir, KernelLoop[], Dict{RegionIR.Value, Int}(), Dict{Int, Tuple{Affine, Int}}(), Dict{RegionIR.Value, Any}(),
+    Dict{RegionIR.Value, Union{Nothing, Vector{IndexVariable}}}(), TileAccess[], String[], 0,
+)
 
 const ADDITIONS = (Base.add_int, Base.checked_sadd_int, Base.checked_uadd_int)
 const SUBTRACTIONS = (Base.sub_int, Base.checked_ssub_int, Base.checked_usub_int)
@@ -259,7 +267,10 @@ the kernel that is a number, a size, an extent of the grid, or integer
 arithmetic on those. A `Float32` argument is sent to the cores as it is, and
 what is computed from one is computed by them.
 """
-launch_known(r::KernelReader, o) = known_along(r, o) == IndexVariable[]
+function launch_known(r::KernelReader, o)
+    along = known_along(r, o)
+    return along !== nothing && isempty(along)
+end
 
 # The loops whose counters `operands` are computed from, with those that their own iterations depend on, the
 # outermost first: `nothing` if they are computed from anything else that is not known when a launch starts.
@@ -515,6 +526,12 @@ function loop_place(ir::RegionIR.IR, op::RegionIR.Op, constant::Bool = true)
     return "that ends at $line"
 end
 
+# The grid axes whose `nt.bid`s the bounds of the loop `op` are computed from.
+function bounds_from_points(r::KernelReader, op::RegionIR.Op)
+    from = (known_along(r, RegionIR.operand(r.ir, op, bound)) for bound in (:lower, :upper))
+    return sort!(unique!(Int[v.axis for along in from if along !== nothing for v in along if v isa GridAxis]))
+end
+
 # Read the operations of `region`, inside the loops `nest`, and return the
 # loads and stores among them as nodes.
 function read_region!(r::KernelReader, region::RegionIR.Region, nest::Vector{Int})
@@ -535,9 +552,14 @@ function read_region!(r::KernelReader, region::RegionIR.Region, nest::Vector{Int
             counted && (r.lower[number] = (affine(r, lower)::Affine, Int(step)))
             inner = read_region!(r, body, push!(copy(nest), number))
             isempty(inner) && continue
+            points = bounds_from_points(r, op)
             counted || push!(
-                r.problems,
-                "the loop $(loop_place(ir, op)) has loads or stores, and a launch cannot tell its iterations. It can for a \
+                r.problems, !isempty(points) ?
+                    "the loop at $line has loads or stores, and its bounds depend on $(join(("`nt.bid($axis)`" for axis in points), " and ")). \
+                    The cores of a column take their tiles together, so all points load and store in the same iterations. Run the \
+                    iterations of the longest loop at every point, and leave out after the load what a point does not need, with an \
+                    `ifelse` or an `if`; or go over those points in a loop around this one" :
+                    "the loop $(loop_place(ir, op)) has loads or stores, and a launch cannot tell its iterations. It can for a \
                 range that counts up in constant steps, such as `m:n` or `m:2:n`, where `m` and `n` are `Int`s that are computed from \
                 sizes, the grid, integer arguments and the counters of such loops around it, and `m` is a sum of multiples of those",
             )
@@ -553,17 +575,20 @@ function read_region!(r::KernelReader, region::RegionIR.Region, nest::Vector{Int
                 a range: the number of its iterations is not known when the launch starts",
             )
         elseif k == k"core.if"
-            regions = collect(RegionIR.regions(ir, op))
+            regions, before = collect(RegionIR.regions(ir, op)), length(r.loops)
             yes = read_region!(r, regions[1], nest)
             no = length(regions) > 1 ? read_region!(r, regions[2], nest) : Any[]
             (isempty(yes) && isempty(no)) && continue
             cond = RegionIR.operand(ir, op, :cond)
             along = loops_along(r, cond)
-            along === nothing && push!(
+            # Around a loop that depends on the points, which has its own message, is a check that it has any iterations.
+            checks_loop = any(l -> !isempty(bounds_from_points(r, l.op)), @view r.loops[(before + 1):end])
+            along === nothing && !checks_loop && push!(
                 r.problems,
-                "the condition at $(kernel_line(ir, op)) has loads or stores under it, and is not known when the launch starts, \
-                which computes with integers: the tiles are on their way before a core computes. The check of a conversion is a \
-                condition too: write `i % Int32` and not `Int32(i)`",
+                "the condition at $(kernel_line(ir, op)) has loads or stores under it, and is not known when the launch starts: the tiles are on \
+                their way before a core computes. A launch knows what is computed with integers from sizes, the grid, integer \
+                arguments and the counters of such loops around it. The check of a conversion is a condition too: write \
+                `i % Int32` and not `Int32(i)`",
             )
             push!(nodes, BranchNode(Condition(cond, something(along, Int[])), yes, no))
         elseif k == k"nputile.load"
@@ -784,10 +809,7 @@ kernel_problems(@nospecialize(f), problems) =
 
 # Read the loads, stores and loops of the kernel `ir` where they are.
 function read_kernel(ir::RegionIR.IR)
-    reader = KernelReader(
-        ir, KernelLoop[], Dict{RegionIR.Value, Int}(), Dict{Int, Tuple{Affine, Int}}(),
-        Dict{RegionIR.Value, Any}(), Dict{RegionIR.Value, Union{Nothing, Vector{Int}}}(), TileAccess[], String[], 0,
-    )
+    reader = KernelReader(ir)
     return reader, read_region!(reader, RegionIR.ROOT, Int[])
 end
 
@@ -1019,7 +1041,7 @@ function launch_value_of(env::LaunchValues, v::RegionIR.Value)
         around = RegionIR.owner(ir, d.region)
         loop = only(filter(l -> l.op == around, env.kernel.loops))
         lower, step = (launch_value(env, RegionIR.operand(ir, around, o)) for o in (:lower, :step))
-        return lower + env.point[LoopCounter(loop.number)] * step
+        return (lower + env.point[LoopCounter(loop.number)] * step) % RegionIR.type(ir, v)
     end
     op = d.op
     k = RegionIR.kind(ir, op)
@@ -1162,6 +1184,7 @@ struct TileMapping
     shared::Vector{Int}         # the grid axes it does not: one transfer serves the points along them
     counters::Vector{Int}       # the loops it steps along
     trips::Vector{Int}          # the most iterations of the loops around it, the outermost first
+    runs::Vector{LoopRun}       # the iterations that there are
     values::Dict{IndexVariable, Int}
     farthest::Vector{Int}
     last::Vector{Int}
@@ -1172,7 +1195,7 @@ end
 
 What a launch of a [`TileKernel`](@ref) on arrays of given sizes and a grid
 moves: a [`TileMapping`](@ref) for every load and store, and the most iterations of
-every loop that has any (see `trips_at`). `reach` is the grid of the points that the cores
+every loop with a load or a store in it (see `loop_trips`). `reach` is the grid of the points that the cores
 compute, which may be more than those of `grid`. Where an index divides an
 `nt.bid`, `grid` has the parts of that axis as axes (see [`split_points`](@ref)),
 and `values.grid` is the grid of the launch. See [`plan_launch`](@ref).
@@ -1186,9 +1209,9 @@ struct LaunchPlan
     values::LaunchValues
 end
 
-# How often `loop` runs, for `values` of the counters of the loops that this depends on.
-function loop_trips(env::LaunchValues, loop::KernelLoop, values::Dict{IndexVariable, Int} = Dict{IndexVariable, Int}())
-    ir = env.kernel.ir
+# How often loop number `l` runs, for `values` of the counters of the loops that this depends on.
+function loop_trips(env::LaunchValues, l::Int, values::Dict{IndexVariable, Int})
+    ir, loop = env.kernel.ir, env.kernel.loops[l]
     isempty(loop.along) || (env = LaunchValues(env, values))
     lower = launch_value(env, RegionIR.operand(ir, loop.op, :lower))
     upper = launch_value(env, RegionIR.operand(ir, loop.op, :upper))
@@ -1198,31 +1221,26 @@ function loop_trips(env::LaunchValues, loop::KernelLoop, values::Dict{IndexVaria
     return max(0, cld(upper - lower, step))
 end
 
-# The same, where `trips` has the most iterations of every loop that runs, which are all of one that depends on no other.
-trips_at(env::LaunchValues, trips::Dict{Int, Int}, l::Int, values::Dict{IndexVariable, Int}) =
-    isempty(env.kernel.loops[l].along) ? get(trips, l, 0) : loop_trips(env, env.kernel.loops[l], values)
-trips_at(plan, l::Int, values::Dict{IndexVariable, Int}) = trips_at(plan.values, plan.trips, l, values)
-
 holds(env::LaunchValues, c::Condition, values::Dict{IndexVariable, Int} = Dict{IndexVariable, Int}()) =
     launch_value(isempty(c.along) ? env : LaunchValues(env, values), c.operand)::Bool
 
-# Loops that run together: how often each does while others, on which the lengths of loops or conditions depend,
-# are in the iterations that `counters` says.
-struct LoopRun
-    counters::Dict{IndexVariable, Int}
-    trips::Dict{Int, Int}
-end
-
 # The runs of `loops` together under the conditions `under`: one of loops and conditions that depend on no counter.
 function loop_runs(env::LaunchValues, loops::Vector{Int}, under::Vector{Pair{Condition, Bool}})
-    kernel, found = env.kernel, [Dict{IndexVariable, Int}()]
     all(((c, yes),) -> !isempty(c.along) || holds(env, c) == yes, under) || return LoopRun[]
-    along = Int[x for of in ((kernel.loops[l].along for l in loops), (c.along for (c, _) in under)) for some in of for x in some]
-    for l in sort!(unique!(along))
-        found = [merge(at, Dict{IndexVariable, Int}(LoopCounter(l) => n)) for at in found for n in 0:(loop_trips(env, kernel.loops[l], at) - 1)]
+    along = Int[]
+    foreach(l -> union!(along, env.kernel.loops[l].along), loops)
+    foreach(((c, _),) -> union!(along, c.along), under)
+    found = [Dict{IndexVariable, Int}()]
+    for l in sort!(along)
+        found = [merge(at, Dict{IndexVariable, Int}(LoopCounter(l) => n)) for at in found for n in 0:(loop_trips(env, l, at) - 1)]
     end
-    runs = LoopRun[LoopRun(at, Dict{Int, Int}(l => loop_trips(env, kernel.loops[l], at) for l in loops)) for at in found]
-    return filter!(run -> all(>(0), values(run.trips)) && all(((c, yes),) -> holds(env, c, run.counters) == yes, under), runs)
+    runs = LoopRun[]
+    for at in found
+        run = LoopRun(LoopCounter(l) => 0:(loop_trips(env, l, at) - 1) for l in loops)
+        merge!(run, LoopRun(v => n:n for (v, n) in at))
+        all(!isempty, values(run)) && all(((c, yes),) -> holds(env, c, at) == yes, under) && push!(runs, run)
+    end
+    return runs
 end
 
 # The least and the greatest value of the index `a` in all of `runs`, at the points of `reach`.
@@ -1234,8 +1252,9 @@ end
 # The least and the greatest value of a variable of an index in `run`, at the points of `reach`.
 function variable_range(env::LaunchValues, run::LoopRun, reach::Dims, v::IndexVariable)
     v isa GridAxis && return 1, reach[v.axis]
-    n = v isa LaunchValue ? Int(launch_value(env, v.value)) : get(run.counters, v, nothing)
-    return n === nothing ? (0, run.trips[v.loop] - 1) : (n, n)
+    v isa LoopCounter && return extrema(run[v])
+    n = Int(launch_value(env, v.value))
+    return n, n
 end
 
 # Why the tiles of `a` along dimension `d` of an array of `size` elements are
@@ -1364,11 +1383,11 @@ function plan_launch(kernel::TileKernel; sizes, grid, integers = (), reach = gri
     runs = Dict{Int, Vector{LoopRun}}(a.number => loop_runs(env, a.loops, a.under) for a in kernel.accesses)
     made = TileAccess[a for a in kernel.accesses if !isempty(runs[a.number])]
     trips = Dict{Int, Int}()
-    for a in made, run in runs[a.number]
-        mergewith!(max, trips, run.trips)
+    for a in made, run in runs[a.number], l in a.loops
+        trips[l] = max(get(trips, l, 0), last(run[LoopCounter(l)]) + 1)
     end
     mappings = TileMapping[]
-    # What a launch does not run may divide by zero.
+    # What a launch does not run may divide by zero. Of the others, a loop may depend on `nt.tile_overlap`, which is not known yet.
     views = filter(view -> !any(v -> v isa PointValue, keys(view.offset.terms)) || !isempty(view_runs(env, view)), kernel.views)
     indices = Affine[(i for a in made for i in a.index)..., (view.offset for view in views)...]
     grid, sums = split_points(env, grid, unique!(PointValue[v for i in indices for v in keys(i.terms) if v isa PointValue]))
@@ -1410,7 +1429,7 @@ function plan_launch(kernel::TileKernel; sizes, grid, integers = (), reach = gri
         push!(
             mappings,
             TileMapping(
-                a, dims, Dims(padded), axes, shared, counters, Int[trips[l] for l in a.loops], values, farthest[a.number], lasts[a.number],
+                a, dims, Dims(padded), axes, shared, counters, Int[trips[l] for l in a.loops], runs[a.number], values, farthest[a.number], lasts[a.number],
             )
         )
     end
@@ -1427,12 +1446,12 @@ function plan_launch(kernel::TileKernel; sizes, grid, integers = (), reach = gri
             )
         )
     end
-    check_overlaps(env, mappings, grid, reach, trips)
+    check_overlaps(mappings, grid, reach, trips; own = env.grid)
     return LaunchPlan(kernel, grid, reach, mappings, trips, env)
 end
 
-# Fail if a type that the kernel computes a part of `a` in does not hold all its values. `range` gives
-# those of a grid axis or of the counter of a loop, and `what` says what `a` is.
+# Fail if a type that the kernel computes a part of `a` in does not hold all its values in `runs`, at the
+# points of `reach`. `what` says what `a` is.
 function check_computed(env::LaunchValues, a::Affine, runs::Vector{LoopRun}, reach::Dims, what::String)
     for (T, part) in a.computed
         low, high = extremes(env, part, runs, reach)
@@ -1571,11 +1590,12 @@ function describe_mapping(io::IO, kernel::TileKernel, m::TileMapping, name, padd
     print(io, " at (", join((string(i) for i in a.index), ", "), ")")
     print(io, "; depends on ", isempty(m.axes) ? "no grid axis" : join(("nt.bid($x)" for x in m.axes), ", "))
     isempty(m.shared) || print(io, "; shared along ", join(("axis $x" for x in m.shared), ", "))
-    for (l, n) in zip(a.loops, m.trips)
-        l in m.counters && print(io, "; ", isempty(kernel.loops[l].along) ? "" : "up to ", n, " tiles along loop ", l)
+    counts = [(l, isempty(kernel.loops[l].along) ? "$n" : "up to $n") for (l, n) in zip(a.loops, m.trips)]
+    for (l, n) in counts
+        l in m.counters && print(io, "; ", n, " tiles along loop ", l)
     end
-    for (l, n) in zip(a.loops, m.trips)
-        l in m.counters || print(io, "; the same tile ", isempty(kernel.loops[l].along) ? "" : "up to ", n, " times in loop ", l)
+    for (l, n) in counts
+        l in m.counters || print(io, "; the same tile ", n, " times in loop ", l)
     end
     isempty(m.values) || print(io, "; with ", join(("$v = $x" for (v, x) in sort!(collect(m.values); by = p -> variable_order(p.first))), ", "))
     padded == m.dims || print(io, "; array padded ", m.dims, " -> ", padded)

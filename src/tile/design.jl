@@ -644,6 +644,7 @@ function deals_in_turn(plan::LaunchPlan, cols::Int)
     for m in plan.mappings
         a = m.access
         any(in(m.axes), dealt) || continue
+        # More than are moved, where the iterations of a loop differ in number: this chooses between two orders that are both right.
         bytes = tile_bytes(a) * prod(m.trips; init = 1) * (1 in m.axes ? CORE_ROWS : 1)
         all += bytes
         down = any(axis -> coefficient(a.index[1], GridAxis(axis)) != 0, dealt)
@@ -854,7 +855,7 @@ cores_of(ctx::StreamContext) = per_core(ctx) && ctx.core == 0 ? CORE_ROWS : 1
 core_rows(ctx::StreamContext) = ctx.core > 0 ? (ctx.core:ctx.core) : (1:cores_of(ctx))
 # The iterations of loop `l` of a column, for `values` of the counters of the loops around it.
 iterations(ctx::StreamContext, l::Int, values::Dict{IndexVariable, Int}) =
-    l == ROUND ? ctx.share.rounds : trips_at(ctx.stage.plan, l, values) ÷ (goes_over_held(ctx, l) ? tiles_held(ctx) : 1)
+    l == ROUND ? ctx.share.rounds : loop_trips(ctx.stage.plan.values, l, values) ÷ (goes_over_held(ctx, l) ? tiles_held(ctx) : 1)
 # Whether loop `l` goes over the tiles that a memory tile holds on the stream of `ctx`.
 goes_over_held(ctx::StreamContext, l::Int) =
     tiles_held(ctx) > 1 && any(a -> access_slot(a) == OWN_STREAM && last(a.loops) == l, ctx.stage.plan.kernel.accesses)
@@ -1313,33 +1314,16 @@ load or store of many more is several transfers (see `cut_parts`).
 `context` gives the `StreamContext` of a stream.
 """
 function ordered_parts(context, stage::StageLaunch, share, round::Int)
-    transfers = Pair{Int, Vector{Pair{Int, Any}}}[]
-    ordered_parts!(transfers, context, stage, stage.plan.kernel.order, share_point(stage.plan.reach, share, 1, round))
-    return transfers
-end
-
-function ordered_parts!(transfers, context, stage::StageLaunch, nodes, values::Dict{IndexVariable, Int})
-    kernel = stage.plan.kernel
-    for node in nodes
-        if node isa AccessNode
-            slot = access_slot(kernel.accesses[node.access])
-            ctx = context(slot)
-            ctx.core < 0 && continue
-            parts = access_parts(ctx, mapping_of(ctx, node.access), values)::Vector
-            if !isempty(transfers) && first(last(transfers)) == slot && length(last(last(transfers))) + length(parts) <= ROUND_PARTS
-                append!(last(last(transfers)), parts)
-            else
-                append!(transfers, [slot => some for some in cut_parts(Pair{Int, Any}[parts...])])
-            end
-        elseif node isa LoopNode
-            for iteration in 0:(trips_at(stage.plan, node.loop, values) - 1)
-                inner = copy(values)
-                inner[LoopCounter(node.loop)] = iteration
-                ordered_parts!(transfers, context, stage, node.body, inner)
-            end
+    transfers, kernel = Pair{Int, Vector{Pair{Int, Any}}}[], stage.plan.kernel
+    each_access(stage, kernel.order, share_point(stage.plan.reach, share, 1, round)) do access, values
+        slot = access_slot(kernel.accesses[access])
+        ctx = context(slot)
+        ctx.core < 0 && return
+        parts = access_parts(ctx, mapping_of(ctx, access), values)::Vector
+        if !isempty(transfers) && first(last(transfers)) == slot && length(last(last(transfers))) + length(parts) <= ROUND_PARTS
+            append!(last(last(transfers)), parts)
         else
-            taken = holds(stage.plan.values, node.condition, values) ? node.yes : node.no
-            ordered_parts!(transfers, context, stage, taken, values)
+            append!(transfers, [slot => some for some in cut_parts(Pair{Int, Any}[parts...])])
         end
     end
     return transfers
@@ -1580,7 +1564,7 @@ function each_access(f, stage::StageLaunch, nodes, values::Dict{IndexVariable, I
         if node isa AccessNode
             f(node.access, values)
         elseif node isa LoopNode
-            for iteration in 0:(trips_at(stage.plan, node.loop, values) - 1)
+            for iteration in 0:(loop_trips(stage.plan.values, node.loop, values) - 1)
                 inner = copy(values)
                 inner[LoopCounter(node.loop)] = iteration
                 each_access(f, stage, node.body, inner)

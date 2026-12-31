@@ -118,7 +118,7 @@ end
             q, k = (64, queries, 8, 1), (64, keys, 8, 1)
             plan = IRON.plan_launch(kernel; sizes = [q, k, k, q], grid = (4, 8), integers = (input_pos,))
             blocks, (rounds,) = only((l.number, l.along) for l in kernel.loops if !isempty(l.along))
-            counts = [IRON.trips_at(plan, blocks, Dict{IRON.IndexVariable, Int}(IRON.LoopCounter(rounds) => n - 1)) for n in 1:cld(queries, 128)]
+            counts = [IRON.loop_trips(plan.values, blocks, Dict{IRON.IndexVariable, Int}(IRON.LoopCounter(rounds) => n - 1)) for n in 1:cld(queries, 128)]
             @test counts == [cld(min(keys, input_pos + 128n), 32) for n in 1:cld(queries, 128)] && plan.trips[blocks] == maximum(counts)
         end
     end

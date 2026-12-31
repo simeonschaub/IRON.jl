@@ -284,10 +284,7 @@ end
 # The values of `ir` that are known when a launch starts and that the code of a
 # core uses, and the operations that compute them, which are the host's.
 function launch_values(ir::RegionIR.IR, dead::Set{RegionIR.Op})
-    reader = KernelReader(
-        ir, KernelLoop[], Dict{RegionIR.Value, Int}(), Dict{Int, Tuple{Affine, Int}}(),
-        Dict{RegionIR.Value, Any}(), Dict{RegionIR.Value, Union{Nothing, Vector{Int}}}(), TileAccess[], String[], 0,
-    )
+    reader = KernelReader(ir)
     known(v) = launch_known(reader, v) && constant_operand(ir, v) === nothing
     host = Set{RegionIR.Op}()
     # Whether `op` is arithmetic that the host does: its results are known at

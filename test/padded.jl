@@ -245,7 +245,7 @@ end
         @test !covers(odd_rows!, (190, 60), tiles)
         # Neither a condition nor the count of a loop around a store may differ from core to core.
         @test_throws "is not known when the launch starts" covers(some_cores!, (60, 60), tiles)
-        @test_throws "is not known when the launch starts" covers(rows_by_core!, (60, 60), tiles)
+        @test_throws "its bounds depend on `nt.bid(1)`" covers(rows_by_core!, (60, 60), tiles)
         # Those that are the same for all count as the launch has them.
         @test covers(first_rows!, (250, 60), 4, tiles) && !covers(first_rows!, (250, 60), 3, tiles) && !covers(first_rows!, (250, 60), 0, tiles)
         @test covers(if_positive!, (60, 60), 1, tiles) && !covers(if_positive!, (60, 60), 0, tiles)
