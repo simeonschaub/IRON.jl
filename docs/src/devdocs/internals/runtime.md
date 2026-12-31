@@ -22,8 +22,8 @@ Pages = ["src/array.jl", "src/runtime.jl"]
 ```@autodocs
 Modules = [IRON]
 Public = false
-Filter = Main.internal
-Pages = Main.sources("stream.jl")
+Filter = x -> !(x isa Union{Function, Type}) || parentmodule(x) === IRON
+Pages = ["src/stream.jl"]
 ```
 
 ## The `aiecc` driver
