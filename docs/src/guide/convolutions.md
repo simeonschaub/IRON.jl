@@ -63,9 +63,16 @@ and of hundreds, for example.
 - The convolution must have stride 1, no padding, dilation 1 and one group.
 - The pooling window must be square, with its stride equal to its size and no
   padding.
-- What a few rows of the result need of an image must fit a core's memory twice,
-  next to the weights for it. That depends on the rows of an image, not on its
-  columns: with 3 channels and 8 kernels of 3 x 3, pooled, they can be 336.
+- What a part of the result needs must fit the 64 KiB of a core: the part of the
+  images for it and the weights, both twice, and the matrix of the product, which has
+  2 bytes for each position of the part times each element of a kernel in the
+  channels that are loaded. That matrix is what refuses most layers. A part has at
+  least one line of the result along the first dimension (two or three with a
+  pooling), so the first dimension of an image is limited and the second is not:
+  with 3 channels and 8 kernels of 3 x 3, pooled, the first can be 336.
+- With a bias or another argument for each channel, the four cores of a column share
+  the channels only if each has an even number of them. Other layers take another
+  of the ways above, which can be slower.
 
 `conv` and `maxpool` name what they get otherwise, and the error says so when
 an image does not fit.

@@ -610,7 +610,7 @@ function fused_convolution(planning, info::StageInfo, types, limit::Int; alone::
         calls === nothing || return calls
         append!(forms, strips)
     end
-    return @refused planning conv_problem(planning, info, sort!(forms; by = seconds, alg = MergeSort), types)
+    return @refused planning conv_problem(planning, info, forms, types)
 end
 
 # The calls of the kernels that compute the function `f` of the columns of a

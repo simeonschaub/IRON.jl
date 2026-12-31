@@ -15,6 +15,7 @@ function conv_size(x::Dims{4}, w::Dims{4})
             with kernels of size $w (width, height, channels, output channels)"
         )
     )
+    all(>(0), (x..., w...)) || throw(ArgumentError("a convolution of images of size $x with kernels of size $w has no elements to compute"))
     return (x[1] - w[1] + 1, x[2] - w[2] + 1, w[4], x[4])
 end
 
@@ -52,9 +53,8 @@ pooling windows are square, side by side (`maxpool`'s `stride` is the window),
 without padding. Consecutive convolutions of an `@fuse` expression run as stages
 of one launch.
 
-Each core takes a share of the images and computes all channels of their
-result: an image, the kernels and the results of a few images have to fit its
-memory.
+How much of an image a core computes at a time is chosen from what fits its
+memory (see [`conv_forms`](@ref)).
 
 `copy`, `NPUArray` and `Array` compute it, and `similar` allocates an `NPUArray`
 of its size without computing anything.

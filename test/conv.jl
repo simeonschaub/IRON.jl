@@ -41,6 +41,7 @@ const NNlibExt = Base.get_extension(IRON, :IRONNNlibExt)
 
     @test_throws "BFloat16 images" Conv(host_array(Float32, 28, 28, 1, 8), K)
     @test_throws DimensionMismatch Conv(X, host_array(BFloat16, 5, 5, 2, 6))
+    @test_throws "no elements to compute" Conv(X, host_array(BFloat16, 5, 5, 1, 0))
     @test_throws "no elements until" Conv(X, K)[1]
     @test Broadcast.BroadcastStyle(typeof(Conv(X, K))) === ConvStyle()
 
@@ -320,12 +321,39 @@ end
             @test compiles(kind)
         end
     end
+    # Nor are the tiles smaller than what is loaded into them, of any layer.
+    function fitting(image, kernel, C, p; N)
+        found, call, planning, read = forms(image, kernel, C, p, relu; N)
+        append!(found, IRON.conv_forms(read.info, typemax(Int); strips = true))
+        return found, form -> call(form) !== nothing || occursin("has no room", IRON.conv_problem(planning, read.info, [form], read.types)), call
+    end
+    inside(form) = all(form.tiles.loaded .<= form.tiles.image) && all(form.tiles.stored .<= form.tiles.positions .* form.tiles.blocks)
+    # A pooling leaves out the last row, which is the first of another register.
+    for (image, C, N) in (((33, 2, 1), 1, 1), ((65, 4, 1), 2, 3))
+        found, compiles, call = fitting(image, (1, 1), C, 2; N)
+        @test all(inside, found) && all(compiles, found) && any(form -> call(form) !== nothing, found)
+    end
+    rng = Xoshiro(20)
+    for _ in 1:20
+        image = (rand(rng, 1:70), rand(rng, 1:40), rand(rng, (1, 2, 3, 4, 8)))
+        p = rand(rng, 1:min(3, image[1], image[2]))
+        kernel = (rand(rng, 1:min(5, image[1] - p + 1)), rand(rng, 1:min(5, image[2] - p + 1)))
+        found, compiles, _ = fitting(image, kernel, rand(rng, (1, 3, 4, 8)), p; N = rand(rng, (1, 5, 64)))
+        @test all(inside, found)
+        # One of each kind.
+        kind((; loaded, image, strips, G, stored, positions, together, blocks, parts)) =
+            (loaded != image, stored != positions .÷ p, strips, G, together, blocks > 1, parts > 1)
+        @test all(compiles, unique(form -> kind(form.tiles), found))
+    end
+    # The step from one strip to the next is whole words.
+    found, = fitting((21, 262, 8), (1, 4), 4, 1; N = 5)
+    @test !isempty(found) && all(form -> !form.tiles.strips || iseven(form.images[1] * last(form.tiles.positions)), found)
     # Why there is no call: no tiles fit a core, or no kernel compiles.
     found, _, planning, read = forms((384, 384, 3), (3, 3), 8, 2, relu)
     @test isempty(found) && isempty(IRON.conv_forms(read.info, typemax(Int); strips = true))
     @test occursin("no such parts fit the 65536 bytes", IRON.conv_problem(planning, read.info, found, read.types))
     found, call, planning, read = forms((8, 8, 1), (3, 3), 4, 1, relu)
-    wrong = IRON.ConvForm(merge(first(found).tiles, (; flipped = nothing)), first(found).grid)
+    wrong = IRON.ConvForm(merge(first(found).tiles, (; flipped = nothing)), (getfield(first(found), n) for n in 2:fieldcount(IRON.ConvForm))...)
     @test call(wrong) === nothing && occursin("with its function compiles: IRON: ", IRON.conv_problem(planning, read.info, [wrong], read.types))
 end
 

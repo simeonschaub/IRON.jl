@@ -1945,8 +1945,7 @@ if npu_present()
                 plain = quiet(() -> conv(NPUArray(x), on_npu[1]))
                 @test Array(plain) == conv(exact(x), exact(weights[1]))
             end
-            # A core takes two images at a time where one is not whole 32-bit
-            # words.
+            # An image of 25 elements is no whole number of 32-bit words.
             odd, kernels = ints(5, 5, 1, 10), ints(2, 2, 1, 3)
             @test Array(quiet(() -> conv(NPUArray(odd), NPUArray(kernels)))) == conv(exact(odd), exact(kernels))
             few = odd[:, :, :, 1:3]
@@ -1962,6 +1961,7 @@ if npu_present()
             for (image, kernel, C, p, N) in (
                     ((13, 13, 1), (4, 4), 6, 2, 64), ((14, 14, 1), (4, 4), 6, 2, 64), ((7, 10, 3), (3, 3), 20, 3, 31), ((9, 11, 3), (3, 3), 5, 1, 33),
                     ((13, 13, 2), (3, 3), 8, 2, 64), ((5, 5, 1), (5, 5), 3, 1, 64), ((5, 5, 1), (5, 5), 3, 1, 1000), ((5, 5, 1), (5, 5), 3, 1, 33), ((1, 1, 64), (1, 1), 10, 1, 1000),
+                    ((33, 2, 1), (1, 1), 1, 2, 1), ((65, 4, 1), (1, 1), 2, 2, 3),
                 )
                 x, w, b = ints(image..., N), ints(kernel..., image[3], C), ints(1, 1, C)
                 y = quiet(() -> layer(NPUArray(x), NPUArray(w), NPUArray(b), Val(p)))
@@ -1972,7 +1972,7 @@ if npu_present()
             x, w, b = ints(7, 7, 2, 33), ints(3, 3, 2, 5), ints(1, 1, 5)
             @test Array(quiet(() -> single(NPUArray(x), NPUArray(w), NPUArray(b)))) == BFloat16.(.-(abs.(conv(exact(x), exact(w)) .+ exact(b))))
             # Images that a core has no room for, in strips.
-            for (image, kernel, C, p, N) in (((64, 64, 3), (3, 3), 8, 2, 33), ((65, 63, 3), (3, 3), 8, 1, 4), ((67, 70, 2), (4, 5), 5, 3, 5), ((32, 32, 16), (3, 3), 32, 2, 32), ((336, 336, 3), (3, 3), 8, 2, 2))
+            for (image, kernel, C, p, N) in (((64, 64, 3), (3, 3), 8, 2, 33), ((65, 63, 3), (3, 3), 8, 1, 4), ((67, 70, 2), (4, 5), 5, 3, 5), ((32, 32, 16), (3, 3), 32, 2, 32), ((336, 336, 3), (3, 3), 8, 2, 2), ((21, 262, 8), (1, 4), 4, 1, 5))
                 x, w, b = ints(image..., N), ints(kernel..., image[3], C), ints(1, 1, C)
                 y = quiet(() -> layer(NPUArray(x), NPUArray(w), NPUArray(b), Val(p)))
                 @test Array(y) == BFloat16.(layer(exact(x), exact(w), exact(b), Val(p)))

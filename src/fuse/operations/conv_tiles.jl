@@ -167,22 +167,27 @@ nt.memory_tile_padding(::typeof(fused_conv_short_copies!)) = true
 
 # --- forms ------------------------------------------------------------------------------
 
-# How a core computes a convolution: the `tiles` and the `grid` of `fused_conv_tiles!`.
+# How a core computes a convolution: the `tiles` and the `grid` of `fused_conv_tiles!`, the sizes of
+# the `images` and `results` that a launch moves, padded to whole tiles, and about how many `bytes`
+# of a core's memory it takes.
 struct ConvForm
     tiles::NamedTuple
     grid::Dims
+    images::Dims{4}
+    results::Dims{4}
+    bytes::Int
 end
 
 # Whether the innermost loop of the copies of `image_patches` as `form` is short. A copy goes over the columns
 # of a part, and over the vectors of a column where that has several. A loop of few iterations is hardly
-# overlapped by the core, and starts anew for each element of a kernel. With four vectors in an iteration
-# no loop is left of up to four, while most longer loops get slower. On NPU2 (Strix) 3 of 50 layers take over 5%
-# longer with what this chooses than with the other template.
+# overlapped by the core, and starts anew for each element of a kernel. Counted are the columns, or the registers
+# of 32 elements in a column of several. Some widths are copied in vectors of 16, but the limit of four was measured
+# with this count: of 50 layers on NPU2 (Strix) 3 take over 5% longer than with the other template.
 function copies_in_short_loops(form::ConvForm)
     (; G, positions) = form.tiles
     rows, columns = G > 1 ? (G, first(positions)) : positions
-    vectors = cld(rows, 32)
-    return (vectors > 1 ? vectors : columns) <= 4
+    registers = cld(rows, 32)
+    return (registers > 1 ? registers : columns) <= 4
 end
 
 # The template that computes a convolution as `form`.
@@ -234,37 +239,42 @@ function conv_forms(info::StageInfo, limit::Int; strips::Bool = false)
         # The arrays, padded to whole tiles.
         images(loaded) = (max(W, loaded[1]), max(H, strips ? blocks * last(positions) + KH - 1 : loaded[2]), Cin, max(N, G))
         results(stored) = (max(width ÷ window, stored[1]), max(height ÷ window, cld(height ÷ window, stored[2]) * stored[2]), C, max(N, G))
-        moves(stored) = whole_words(info.out, (stored..., Co, G), results(stored))
-        loaded = pads && whole_words(BFloat16, (needed..., Cp, G), images(needed)) ? needed : image
-        together = cuts && blocks > 1 && !moves(cut) && moves(whole_cut)
-        stored = together ? whole_cut : cuts && moves(cut) ? cut : computed
+        # The step from one strip to the next is that of the rows of a block.
+        loads_images(loaded) = whole_words(BFloat16, (loaded..., Cp, G), images(loaded)) &&
+            (!strips || iseven(first(images(loaded)) * last(positions)))
+        stores(stored) = whole_words(info.out, (stored..., Co, G), results(stored))
+        loaded = pads && loads_images(needed) ? needed : image
+        together = cuts && blocks > 1 && !stores(cut) && stores(whole_cut)
+        stored = together ? whole_cut : cuts && stores(cut) ? cut : computed
         (pads, cuts) == (loaded != image, stored != computed) || return nothing
-        whole_words(BFloat16, (loaded..., Cp, G), images(loaded)) && moves(stored) || return nothing
         # All kernels in one tile are loaded with a word more, and so are the arguments of all channels.
         whole = Cp == Cin && Co == C
-        whole || whole_words(BFloat16, (KW, KH, Cp, Co), info.size[2]) || return nothing
-        Co == C || iseven(Co) || isempty(info.arguments) || return nothing
         read = whole && isodd(K * C) ? C + 1 : Co
+        loads = loads_images(loaded) && (whole || whole_words(BFloat16, (KW, KH, Cp, Co), info.size[2])) &&
+            (Co == C || iseven(Co) || isempty(info.arguments))
         image_bytes, weights, result = prod(loaded) * Cp * G * 2, K * read * 2, G * prod(stored) * Co * sizeof(info.out)
-        max(image_bytes, weights, result) <= limit || return nothing
         # Two objects of what comes in and one of the results, and the patches and their sums.
         bytes = 2 * (image_bytes + weights) + result + M * (K * 2 + Co * 4)
         # The images with their zeros, or in the other order, and the results that are cut, or in the other order.
         (G > 1 || loaded != image) && (bytes += prod(image) * Cp * G * 2)
         (G > 1 || cuts) && (bytes += (together ? 1 + blocks : 1) * M ÷ window^2 * Co * sizeof(info.out))
-        bytes <= CORE_MEMORY || return nothing
+        transfers_move = loads && stores(stored)
+        streams_take = max(image_bytes, weights, result) <= limit
+        core_holds = bytes <= CORE_MEMORY
+        transfers_move && streams_take && core_holds || return nothing
         tiles = (;
             image, loaded, strips, G, kernel = (KW, KH, Cp, Co), read, positions, stored, together, blocks, parts = Cin ÷ Cp, all = Co == C,
             pooling = (window, apart), flipped,
         )
-        push!(forms, ConvForm(tiles, Co == C ? (cld(N, G),) : (C ÷ Co, cld(N, G))))
+        push!(forms, ConvForm(tiles, Co == C ? (cld(N, G),) : (C ÷ Co, cld(N, G)), images(loaded), results(stored), bytes))
         return nothing
     end
     # The channels of the result are those of a core, or the share of each in a column.
     for Co in (C, C ÷ CORE_ROWS)
         (Co == C || C % CORE_ROWS == 0) || continue
         for wide in unique((width, unit * cld(width, unit))), pads in (false, true), cuts in (false, true)
-            image(rows) = (32 * cld(wide + KW - 1, 32), rows + KH - 1)
+            # The core pads what is loaded, which has the rows that a pooling leaves out too.
+            image(rows) = (32 * cld(max(wide + KW - 1, pads ? W : 0), 32), rows + KH - 1)
             for rows in window:window:(unit * cld(height, unit))
                 blocks = cld(height, rows)
                 strips && blocks == 1 && continue
@@ -301,8 +311,7 @@ function conv_time(planning, info::StageInfo, form::ConvForm; alone::Bool = true
     (KW, KH, Cp, Co), (width, rows) = kernel, positions
     (W, H, Cin, N), _, _ = info.size
     window, bytes = pool_window(info.fused), sizeof(info.out)
-    # How often the parts of an image and the weights for them are loaded, and the columns of all strips.
-    loads, columns = strips ? (blocks * parts, blocks * rows + KH - 1) : (parts, last(loaded))
+    loads = strips ? blocks * parts : parts     # of images, and of the weights for several parts
     w, h, C, _ = pooled_size(conv_size(info.size[1], info.size[2]), window)
     M, K, split = G * width * rows, KW * KH * Cp, length(form.grid) > 1
     # What a core computes in a tile.
@@ -325,8 +334,8 @@ function conv_time(planning, info::StageInfo, form::ConvForm; alone::Bool = true
     moved = max(loads * prod(loaded) * Cp * G, weights, results) / STREAM_RATE
     rounds = cld(prod(form.grid), CORE_ROWS * tile_columns(planning))
     # The arrays that the host copies: a memory tile adds and cuts whole words of rows, and no columns.
-    pads_images = columns > H || (first(loaded) > W && !(alone && iseven(W)))
-    pads_results = stores * last(stored) > h || (first(stored) > w && !(alone && w * bytes % 4 == 0))
+    pads_images = form.images[2] > H || (form.images[1] > W && !(alone && iseven(W)))
+    pads_results = form.results[2] > h || (form.results[1] > w && !(alone && w * bytes % 4 == 0))
     copies = (pads_images + pads_results) * PAD_TIME +
         (pads_images * W * H * Cin * sizeof(BFloat16) + pads_results * w * h * C * bytes) * N / CONV_PAD_BYTE_RATE
     # The runs of results that a shim tile writes: columns where the cores of a column share the
@@ -382,19 +391,21 @@ function conv_call(planning, info::StageInfo, form::ConvForm, types; alone::Bool
     return FusedStage(kernel, form.grid, Any[:dest, :b, :a, eachindex(types.arguments)...], sizes; seconds = (seconds, seconds))
 end
 
-# Why the convolution `info` has no such call for the first of its `forms`.
+# Why the convolution `info` has no such call for any of its `forms`: what is wrong with the one that takes the least memory.
 function conv_problem(planning, info::StageInfo, forms::Vector{ConvForm}, types)
     (W, H, Cin, _), (KW, KH, _, C) = info.size
     layer = "images of $W x $H x $Cin and weights of $KW x $KH x $Cin x $C"
     isempty(forms) && return "a core holds as much of an image as some rows of the result need, two times on its way in, with two times \
         the weights for it, these results on their way out and the parts of the image that its kernel multiplies. \
         For $layer no such parts fit the $CORE_MEMORY bytes of a core"
+    smallest = argmin(form -> form.bytes, forms)
+    tried = length(forms) == 1 ? "" : ", in $(length(forms)) sizes of its tiles"
     kernel = try
-        tile_kernel(conv_template(first(forms)), conv_argtypes(info, first(forms), types); splice = ir -> splice_stage!(ir, info.fused), distinct = false)
+        tile_kernel(conv_template(smallest), conv_argtypes(info, smallest, types); splice = ir -> splice_stage!(ir, info.fused), distinct = false)
     catch e
         e isa KernelError || rethrow()
-        return "no tile kernel for $layer with its function compiles: $(sprint(showerror, e))"
+        return "no tile kernel for $layer with its function compiles$tried: $(sprint(showerror, e))"
     end
     problem = planning.shared === nothing ? fit_problem(planning, kernel) : nothing
-    return "a core has no room for the tile kernel of $layer with its function$(problem === nothing ? "" : ": $(problem.why)")"
+    return "a core has no room for the tile kernel of $layer with its function$tried$(problem === nothing ? "" : ". The smallest: $(problem.why)")"
 end

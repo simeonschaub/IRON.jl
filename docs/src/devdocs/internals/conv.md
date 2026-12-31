@@ -33,7 +33,7 @@ The planner makes the kernel in three steps (`fused_convolution` in `src/fuse/ch
 3. The first by that estimate whose kernel compiles, with the function of the stage, and
    whose code fits a core is the call.
 
-Where the copies of the parts of an image are short loops, the kernel is the same with several
+Where the copies of the parts of an image are in short loops, the kernel is the same with several
 vectors in an iteration (`fused_conv_short_copies!`, chosen by `copies_in_short_loops`).
 
 The rows of a product are whole vectors, 16 positions, so a tile often has more rows and columns
