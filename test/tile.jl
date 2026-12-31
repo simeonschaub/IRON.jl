@@ -1433,6 +1433,15 @@ module TileKernels
         nt.store(y, (1, j), ifelse.(rows .> columns, t .+ halves, Float32.(columns)))
         return nothing
     end
+    # Adds `f` of the point, which is an `Int`, and divisions that need no routine: of an index and of a short loop.
+    function divided_number!(y, x, f)
+        n, t = nt.bid(1), Int32(0)
+        for j in 1:6
+            t += (j ÷ 3) % Int32
+        end
+        nt.store(y, (1, n), nt.load(x, (1, n + nt.num_blocks(1) ÷ 7), (32, 16)) .+ (f(n) + t))
+        return nothing
+    end
     # A tile filled with an element of another one.
     function filled_with!(y, x, tiles)
         j = nt.bid(1)
@@ -3104,6 +3113,15 @@ end
         @test_throws r"the tile made at .*tile\.jl:\d+ is kept for the next iteration of the loop at .*tile\.jl:\d+" code_of(
             IRON.tile_kernel(TileKernels.made_in_branch!, Tuple{A, A, Int, C})
         )
+    end
+
+    @testset "divisions of 64-bit integers" begin
+        A = nt.TileArray{Int32, 2}
+        built(f) = IRON.compiled_tile_design([IRON.tile_kernel(TileKernels.divided_number!, Tuple{A, A, typeof(f)})]; options = IRON.TileOptions(; columns = 1))
+        # The core compiler needs a routine that there is not for some, and knows itself for which.
+        message = kernel_error(() -> built(n -> n ÷ 3 % Int32))
+        @test occursin(r"a core has no division of 64-bit integers, and one of those at \S+\.jl:\d+, \S+\.jl:\d+ needs it", message)
+        @test built(n -> cld(n, 4) % Int32) isa IRON.CompiledTileDesign && built(n -> cld(n % Int32, Int32(3))) isa IRON.CompiledTileDesign
     end
 
     @testset "lanes of a broadcast" begin

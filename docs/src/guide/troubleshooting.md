@@ -28,6 +28,7 @@ the part is still read; either is such an error.
 |---|---|---|
 | `the load at ... has an index along dimension 2 that is not a sum of constant multiples of ...` | the index of a load or a store is computed from data, or is a product of two values that vary | compute the index from `nt.bid`, loop counters, integer arguments and sizes only (see [What a kernel may contain](@ref)) |
 | `a core of this tile design needs ... bytes of its 65536` | the tiles are too large: a core holds two buffers for each stream and the tiles the kernel keeps | choose smaller tiles; [`nt.candidates`](@ref) lists what fits |
+| `a core has no division of 64-bit integers` | `÷`, `%`, `cld` or `mod1` of `Int`s that the core computes, such as `nt.bid(1) ÷ 3`; a division by 4 or of the counter of a short loop compiles, and one for the index of a load or store is not the core's | convert both sides: `cld(n % Int32, d % Int32)` |
 | `the code of the tile kernels ... does not fit the program memory of a core` | the kernels of a design are more than 16 KiB of code together | fewer kernels in one program or one [`nt.design`](@ref) |
 | `... has no method for a tile of Float32: a function of tiles is applied to ...` | a broadcast applies a function that the vector unit does not have | use the functions that [Functions of numbers on lanes](@ref) lists |
 | `this launch has ... arrays, and a launch has 15 host buffers besides ...` | a launch has 16 host buffers, one of which IRON uses | split the program into two launches |

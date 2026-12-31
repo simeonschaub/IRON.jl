@@ -245,10 +245,38 @@ function compiled_tile_design(kernels::Vector{TileKernel}; options::TileOptions,
     return try
         built_tile_design(kernels; options, held, kept, borders, small = true)
     catch e
+        divisions = e isa ToolFailure && occursin(LONG_DIVISION, e.message) ? unique!(reduce(vcat, map(long_divisions, kernels))) : String[]
+        isempty(divisions) || throw(
+            KernelError(
+                "a core has no division of 64-bit integers, and one of those at $(join(divisions, ", ")) needs it. Convert \
+                both sides, as in `cld(n % Int32, d % Int32)`"
+            )
+        )
         e isa Union{ProgramOverflow, StackShortfall} || rethrow()
         throw(unfit_error(kernels, e))
     end
 end
+
+# What the tools say of a division of 64-bit integers: the routine for it that the toolchain lacks, or the
+# product of 128 bits that one by a constant becomes. Many need neither, such as those by 4 and of small loop
+# counters, which only the core compiler knows.
+const LONG_DIVISION = r"undefined symbol: __u?divmoddi4|unable to legalize instruction: .*\(s128\) = G_MUL"
+
+# The lines of the divisions of 64-bit integers that the cores compute for `kernel`.
+function long_divisions(kernel::TileKernel)
+    ir, lines = kernel.ir, String[]
+    indices = index_only_ops(ir)
+    skipped = union(indices, last(launch_values(ir, indices)))
+    RegionIR.walk(ir) do op
+        (op in skipped || !(called(ir, op) in INTEGER_DIVISIONS)) && return
+        any(v -> RegionIR.type(ir, v) in (Int64, UInt64), RegionIR.results(ir, op)) && push!(lines, kernel_line(ir, op))
+    end
+    return lines
+end
+const INTEGER_DIVISIONS = (
+    Base.sdiv_int, Base.srem_int, Base.udiv_int, Base.urem_int,
+    Base.checked_sdiv_int, Base.checked_srem_int, Base.checked_udiv_int, Base.checked_urem_int,
+)
 
 # The error that says what of `kernels` does not fit a core, where a build of them threw `e`.
 function unfit_error(kernels::Vector{TileKernel}, e)
