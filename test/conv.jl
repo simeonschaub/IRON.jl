@@ -345,6 +345,9 @@ end
             (loaded != image, stored != positions .÷ p, strips, G, together, blocks > 1, parts > 1)
         @test all(compiles, unique(form -> kind(form.tiles), found))
     end
+    # In strips of three columns of such an image the core can't pad, as they are no whole words, but the host can.
+    found, _, call = fitting((33, 647, 3), (1, 2), 4, 2; N = 2)
+    @test !isempty(found) && all(inside, found) && any(form -> form.tiles.strips && call(form) !== nothing, found)
     # The step from one strip to the next is whole words.
     found, = fitting((21, 262, 8), (1, 4), 4, 1; N = 5)
     @test !isempty(found) && all(form -> !form.tiles.strips || iseven(form.images[1] * last(form.tiles.positions)), found)

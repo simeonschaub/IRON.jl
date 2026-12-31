@@ -273,8 +273,9 @@ function conv_forms(info::StageInfo, limit::Int; strips::Bool = false)
     for Co in (C, C ÷ CORE_ROWS)
         (Co == C || C % CORE_ROWS == 0) || continue
         for wide in unique((width, unit * cld(width, unit))), pads in (false, true), cuts in (false, true)
-            # The core pads what is loaded, which has the rows that a pooling leaves out too.
-            image(rows) = (32 * cld(max(wide + KW - 1, pads ? W : 0), 32), rows + KH - 1)
+            # A pooling can leave out the last row of an image. A tile has it too where the core pads what is
+            # loaded, and where the image has an odd number of rows, which no transfer cuts.
+            image(rows) = (32 * cld(max(wide + KW - 1, pads || isodd(W) ? W : 0), 32), rows + KH - 1)
             for rows in window:window:(unit * cld(height, unit))
                 blocks = cld(height, rows)
                 strips && blocks == 1 && continue
