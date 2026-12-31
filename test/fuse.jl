@@ -740,15 +740,14 @@ end
         @test seconds(64, true) < 1.1 * seconds(128, true)
         @test seconds(64, false) > 1.5 * seconds(128, false) > 1.5 * seconds(128, true)
     end
-    # Over rows, the rounds of a layer with a bias are one transfer on each stream, and count once. Of the 8 of 4096
-    # rows the first is alone, as the tile of the bias is a whole object with what follows it, and the 16 of 8192 are not.
+    # Over rows, the rounds of a layer with a bias are one transfer on each stream, and count once.
     parts = map((4096, 8192)) do M
         members = first(IRON.stage_reads([layer(host(BFloat16, M, 64), host(BFloat16, M, 128), host(BFloat16, 128, 64), biased(host(BFloat16, M)))]))
         found = IRON.fused_launch(IRON.Planning(), members, first(IRON.localize([read.info for read in members])))
         @test IRON.over_rows(IRON.TileKernel[only(only(found)).kernel], IRON.TileOptions())
         IRON.launch_transfers(IRON.Planning(), found).parts
     end
-    @test parts == (2 * 28, 28)
+    @test parts == (28, 28)
     # Where no stage has parts that suit the others, they are of a width that
     # does: 112 columns of 784, 300 and, with the columns of the last stage in
     # one part, 100. As `Int8`, parts of any width end

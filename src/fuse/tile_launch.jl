@@ -547,8 +547,9 @@ function launch_transfers(planning, calls::Vector{Vector{FusedStage}}, enough::I
         turns = share.rounds
         together = !rows || (taken - own <= COLUMN_ALONE_PARTS && joins_rounds(design.kept > 0, cld(own, ROUND_PARTS), runs))
         if together && turns > 1 && taken <= WHOLE_STAGE_PARTS < 1 + taken * turns
-            column = (; share, context = slot -> StreamContext(design, stage, slot, share, lengths, layout.filler))
-            # The first round can have parts of its own: what follows its tile in an object may be from the array itself.
+            column = (; share, context = slot -> StreamContext(design, stage, slot, share, lengths, layout.filler; filled = rows))
+            # The first round can have parts of its own: over columns, what follows its tile in an object may be from the
+            # array itself.
             for alone in 0:1
                 merged = rounds_together(design, column, alone; all_checked = false)
                 merged === nothing || (turns = alone + cld(turns - alone, merged.rounds); break)

@@ -412,7 +412,9 @@ are four shapes of sequence:
   Rounds whose parts only move on by the same number of elements are one
   transfer on each stream here too, up to 64 of them (results that the cores of
   a column store block by block, or a bias next to the weights), unless a part is
-  sent more than once in a round.
+  sent more than once in a round. A tile that is less than an object of its
+  stream is followed by filler for that, where otherwise only some of the rounds
+  had filler after it and the others what follows the tile in the array.
 - Where a round has many parts on two streams, the transfers are made in the
   order in which the kernel loads and stores (`ordered_parts`). A transfer
   that is started needs only what was started before it, so the sequence can

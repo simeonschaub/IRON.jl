@@ -480,7 +480,16 @@ module TileKernels
         return nothing
     end
 
-    # The same with the tile of `w` in the column `place(p)`, which is loaded `again` times, and the `tiles` of a row.
+    # A tile of weights and one of a bias that is a quarter of it, which is `before` tiles of its size into `w`.
+    function with_bias!(y, x, w, before::Int)
+        r, p = nt.bid(1), nt.bid(2)
+        weights = nt.load(w; index = (p,), shape = (64,))
+        t = nt.extract(weights, (1,), (16,)) .+ nt.load(w; index = (before + p,), shape = (16,))
+        nt.store(y; index = (r, p), tile = nt.load(x; index = (r, 1), shape = (16, 1)) .+ reshape(t, (16, 1)))
+        return nothing
+    end
+
+    # As `in_blocks!` with the tile of `w` in the column `place(p)`, which is loaded `again` times, and the `tiles` of a row.
     function by_places!(y, x, w, place, again::Int, tiles::Tuple)
         r, p = nt.bid(1), nt.bid(2)
         t = nt.load(w; index = (1, place(p)), shape = (16, 1))
@@ -2926,6 +2935,19 @@ end
             # The last round is alone where only some columns have it.
             @test count(op -> op isa IRON.Transfer && op.endpoint.fifo.name == "out_out1", sequence) == transfers
         end
+        # The tile of a bias is less than an object. The elements after it fill that where `w` has them, but not in the last
+        # rounds: filler is sent in all of them then, and one transfer moves them.
+        let points = 400
+            kernel = IRON.tile_kernel(TileKernels.with_bias!, Tuple{I(2), I(2), I(1), typeof(nt.Constant(4points))})
+            design, plan, sequence = program(kernel, [(64, points), (64, 1), (80points,)], (4, points); rows = true)
+            @test design.rows
+            for share in IRON.launch_shares(plan; most = design.cols)
+                own = range(share.base; step = share.step, length = share.rounds)
+                @test moved(sequence, "shared_in$(share.column)", 3) == [e for p in own for e in [64p .+ (0:63); 64points + 16p .+ (0:15)]]
+                sent = [op for op in sequence if op isa IRON.Transfer && op.endpoint.fifo.name == "shared_in$(share.column)"]
+                @test [(op.repeat, length(op.parts)) for op in sent] == [(1, 1), (share.rounds, 3)] # the headers first
+            end
+        end
         # Rounds are joined with nothing on the streams of the rows, and not where a tile is sent again in a round, where the
         # tiles of a row are several transfers or where a round is before the one that it follows. A shim DMA steps by up to
         # 2^20 words of 4 bytes, here from a column of `w` to the next.
@@ -4720,6 +4742,12 @@ if npu_present()
                 y, x, w = NPUArray(fill(Int32(99), 32, 4, points)), NPUArray(X), NPUArray(W)
                 quiet(() -> @npu grid = (4, points) TileKernels.in_blocks!(y, x, w))
                 @test Array(y) == [X[16r - 16 + mod1(e, 16), 1] * W[16 + mod1(e, 16), p] + W[mod1(e, 16), p] + cld(e, 16) for e in 1:32, r in 1:4, p in 1:points]
+            end
+            # Filler after the tile of a bias in every round, as the last ones have no more of `w` after it.
+            let points = 400, X = Int32.(rand(rng, -4:4, 64, 1)), W = Int32.(rand(rng, -4:4, 80points))
+                y, x, w = NPUArray(fill(Int32(99), 64, points)), NPUArray(X), NPUArray(W)
+                quiet(() -> @npu grid = (4, points) TileKernels.with_bias!(y, x, w, nt.Constant(4points)))
+                @test Array(y) == [X[e, 1] + W[64p - 64 + mod1(e, 16)] + W[64points + 16p - 16 + mod1(e, 16)] for e in 1:64, p in 1:points]
             end
             # Nothing on the streams of the rows, a tile of weights that is sent again, tiles of a row in several transfers,
             # and rounds that are the most words apart that a shim DMA steps by.

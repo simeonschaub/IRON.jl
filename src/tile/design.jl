@@ -816,8 +816,9 @@ struct StreamContext
     lengths::Vector{Int}        # the elements of the host buffers
     filler::Int                 # the element of the header buffer that the padding starts at
     core::Int                   # over rows, the row of a core's own stream (0: the cores of a column; -1: none)
+    filled::Bool                # whether filler follows a tile that is a part of an object, even where the array goes on
 end
-StreamContext(design, stage, slot, share, lengths, filler) = StreamContext(design, stage, slot, share, lengths, filler, 0)
+StreamContext(design, stage, slot, share, lengths, filler, core = 0; filled = false) = StreamContext(design, stage, slot, share, lengths, filler, core, filled)
 
 # The round of a column, as a loop around the kernel.
 const ROUND = 0
@@ -1027,7 +1028,7 @@ function access_parts(
     # array takes the elements after it for the rest of the object, where the
     # buffer has them.
     reach = origin + sum(((extent, stride),) -> (extent - 1) * stride, [outer; core_dims]; init = 0) + X
-    if a.kind === :load && contiguous && together && reach <= ctx.lengths[buffer]
+    if a.kind === :load && contiguous && together && reach <= ctx.lengths[buffer] && !ctx.filled
         p = part(origin, [outer; core_dims; Tuple{Int, Int}[(X, 1)]])
         shim_walks(p.second, T) && return Pair{Int, Any}[p]
     end
@@ -1737,10 +1738,10 @@ end
 
 # For every round of `stage`, the transfers of the active columns: the parts that the cores of
 # a column share, each with how often they run, and those of the results.
-function round_transfers(design::TileDesign, stage::StageLaunch, shares, lengths::Vector{Int}, filler::Int)
+function round_transfers(design::TileDesign, stage::StageLaunch, shares, lengths::Vector{Int}, filler::Int; filled::Bool = false)
     return map(0:(maximum(share -> share.rounds, shares) - 1)) do t
         map(filter(share -> t < share.rounds, shares)) do share
-            shared, out = (stream_parts(StreamContext(design, stage, slot, share, lengths, filler); round = t) for slot in (SHARED_STREAM, OUT_STREAM))
+            shared, out = (stream_parts(StreamContext(design, stage, slot, share, lengths, filler; filled); round = t) for slot in (SHARED_STREAM, OUT_STREAM))
             (; share.column, shared = repeated_parts(shared), out)
         end
     end
@@ -1879,6 +1880,12 @@ tiles keep what a column shares (see `joins_rounds`).
 """
 function rows_ahead!(issue, descriptors, issued, design::TileDesign, stage::StageLaunch, f, shares, lengths::Vector{Int}, filler::Int, rt::Runtime)
     columns = round_transfers(design, stage, shares, lengths, filler)
+    # A tile that is less than an object is sent with what follows it in the array, and near the end of that with filler. With
+    # filler everywhere the rounds are alike, and one transfer can move many of them.
+    if design.kept == 0 && !allequal(c -> map(length ∘ first, c.shared), Iterators.flatten(columns))
+        filled = round_transfers(design, stage, shares, lengths, filler; filled = true)
+        rounds_ahead(filled) == COLUMN_ROUNDS && (columns = filled)
+    end
     ahead = rounds_ahead(columns)
     design.kept > 0 && (ahead = min(ahead, kept_schedule(design, stage, columns)))
     ahead > 0 || return false
