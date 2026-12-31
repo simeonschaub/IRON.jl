@@ -203,7 +203,23 @@ IRON: the tile kernel `squared_index!` cannot be compiled:
 ```
 
 A `for j in a:b` with loads or stores may start and end at values that are known when
-the launch starts. Only an end of `typemax(Int)` is an error.
+the launch starts, and at values computed from the counters of such loops around it, so a
+product with a lower triangular `L` loads no tile above the diagonal:
+
+```julia
+for i in 1:nt.num_tiles(L, 1, (32, 32))
+    sums = zeros(Float32, 32, 16)
+    for k in 1:i
+        sums = muladd(nt.load(L, (i, k), (32, 32)), nt.load(B, (k, j), (32, 16)), sums)
+    end
+    nt.store(C, (i, j), sums)
+end
+```
+
+The start has to be a sum of multiples of the counters, as in `i:K`; the end may be any
+number, such as `min(K, 2i)`. An `if` with loads or stores may depend on the same values.
+The length of a loop does not depend on an `nt.bid`: the cores of a column share tiles, and
+take them together. Only an end of `typemax(Int)` is an error.
 
 `nt.eachtile(A, shape; step)` gives tiles whose origins are `step` apart
 instead of `shape`, for tiles that overlap or that start at any column:

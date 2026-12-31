@@ -243,12 +243,12 @@ end
             @test only(designs[1].plans).loads[x.op].hold == 0
             sizes = [(96, 64), (96, K), (K, 64)]
             plans = [IRON.plan_launch(k; sizes, grid = (4,)) for k in (moved, by_hand)]
-            told(plan) = [sprint(IRON.describe_mapping, m, "a") for m in plan.mappings]
-            @test told(plans[1]) == told(plans[2]) && !any(contains("the same tile"), told(plans[1]))
+            told(kernel, plan) = [sprint(IRON.describe_mapping, kernel, m, "a") for m in plan.mappings]
+            @test told(moved, plans[1]) == told(by_hand, plans[2]) && !any(contains("the same tile"), told(moved, plans[1]))
             # As it is written, the tile is sent for every iteration, and kept in a buffer.
             written = IRON.tile_kernel(MovedLoads.naive!, types; distinct = false)
             @test isempty(written.moved) && first(written.accesses).loops == [1]
-            @test any(contains("the same tile 3 times in loop 1"), told(IRON.plan_launch(written; sizes, grid = (4,))))
+            @test any(contains("the same tile 3 times in loop 1"), told(written, IRON.plan_launch(written; sizes, grid = (4,))))
             @test sum(sizeof, IRON.kernels_design([written]).pool; init = 0) >= sum(sizeof, designs[1].pool; init = 0)
         end
         # A copy of the tile, a part of it, and what a broadcast computes from it.
@@ -271,7 +271,7 @@ end
             w = first(low.accesses)
             @test w.eltype === T && isempty(w.loops) && low.moved[w.op] == [1] && IRON.access_slot(w) == IRON.SHARED_STREAM
             plan = IRON.plan_launch(low; sizes = map(size, IRON.array_arguments(call)), grid = (10,), integers = IRON.integer_values(call))
-            @test plan.trips == Dict(1 => 3) && !occursin("the same tile", sprint(IRON.describe_mapping, first(plan.mappings), "W"))
+            @test plan.trips == Dict(1 => 3) && !occursin("the same tile", sprint(IRON.describe_mapping, low, first(plan.mappings), "W"))
         end
     end
 

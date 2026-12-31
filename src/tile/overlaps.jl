@@ -104,15 +104,17 @@ function tighten!(low::Vector{Int}, high::Vector{Int}, bounds::Vector{Bound})
 end
 
 # Values of the unknowns of `t` within `low` and `high` for which its tiles share an element and its
-# points are two, or `nothing` if there are none. The bounds leave few values to try for most kernels.
-function shared_element(t::PairOfTiles, low::Vector{Int}, high::Vector{Int})
+# points are two and for which `runs` is true, or `nothing` if there are none. The bounds leave few values to
+# try for most kernels.
+shared_element(t::PairOfTiles, low::Vector{Int}, high::Vector{Int}) = shared_element(Returns(true), t, low, high)
+function shared_element(runs, t::PairOfTiles, low::Vector{Int}, high::Vector{Int})
     tighten!(low, high, t.bounds) || return nothing
     same_point(t, low, high) && return nothing
     open = findall(low .< high)
-    isempty(open) && return low
+    isempty(open) && return runs(low) ? low : nothing
     i = argmin(i -> high[i] - low[i], open)
     for x in low[i]:high[i]
-        found = shared_element(t, setindex!(copy(low), x, i), setindex!(copy(high), x, i))
+        found = shared_element(runs, t, setindex!(copy(low), x, i), setindex!(copy(high), x, i))
         found === nothing || return found
     end
     return nothing
@@ -130,16 +132,16 @@ function same_point(t::PairOfTiles, low::Vector{Int}, high::Vector{Int})
 end
 
 """
-    check_overlaps(mappings, grid, reach, trips; own = grid)
+    check_overlaps(env, mappings, grid, reach, trips)
 
 Fail if two points of `grid` store the same element of an array: which of the values stays is not
-defined. `trips` are the iterations of the loops of the kernel. The cores also compute the points of
+defined. `trips` are the most iterations of the loops of the kernel. The cores also compute the points of
 `reach` past the end of a small grid (see `grid_reach`), which fail if they store an element of the
 array that a point of the grid does, unless that is the same for all of them.
-`own` is the grid of the kernel, whose points a message names: `grid` may have more axes (see
+A message names the points of `env.grid`: `grid` may have more axes (see
 [`split_points`](@ref)). Points of `grid` may, where both stores have `overlap = true` (see [`nt.store`](@ref)).
 """
-function check_overlaps(mappings::Vector{TileMapping}, grid::Dims, reach::Dims, trips::Dict{Int, Int}; own::Dims = grid)
+function check_overlaps(env::LaunchValues, mappings::Vector{TileMapping}, grid::Dims, reach::Dims, trips::Dict{Int, Int})
     stores = filter(m -> m.access.kind === :store, mappings)
     points = UnitRange{Int}[1:n for n in grid]
     past = UnitRange{Int}[(grid[1] + 1):reach[1], points[2:end]...]
@@ -149,29 +151,40 @@ function check_overlaps(mappings::Vector{TileMapping}, grid::Dims, reach::Dims, 
         p.access.arg == q.access.arg || continue
         # Most kernels share no element at all, which is quick to find: only then is what they share looked for in the array.
         if !(p.access.overlap && q.access.overlap) && shares_element(PairOfTiles(p, q, (points, points), trips))
-            check_pair(p, q, PairOfTiles(p, q, (points, points), trips; inside = true), grid, reach, own)
+            check_pair(env, trips, p, q, PairOfTiles(p, q, (points, points), trips; inside = true), grid, reach)
         end
         (alike || isempty(past[1])) && continue
-        check_pair(p, q, PairOfTiles(p, q, (points, past), trips; inside = true), grid, reach, own)
-        p === q || check_pair(q, p, PairOfTiles(q, p, (points, past), trips; inside = true), grid, reach, own)
+        check_pair(env, trips, p, q, PairOfTiles(p, q, (points, past), trips; inside = true), grid, reach)
+        p === q || check_pair(env, trips, q, p, PairOfTiles(q, p, (points, past), trips; inside = true), grid, reach)
     end
     return nothing
 end
 
 shares_element(t::PairOfTiles) = shared_element(t, copy(t.low), copy(t.high)) !== nothing
 
-function check_pair(p::TileMapping, q::TileMapping, t::PairOfTiles, grid::Dims, reach::Dims, own::Dims)
-    found = shared_element(t, copy(t.low), copy(t.high))
-    return found === nothing ? nothing : throw(KernelError(overlap_problem(p, q, t, found, grid, reach, own)))
+function check_pair(env::LaunchValues, trips::Dict{Int, Int}, p::TileMapping, q::TileMapping, t::PairOfTiles, grid::Dims, reach::Dims)
+    found = shared_element(t, copy(t.low), copy(t.high)) do unknowns
+        # In some iterations of the others a loop runs less often than its most, or a store is not made.
+        all(zip((p, q), pair_values(p, q, t, unknowns))) do (m, at)
+            all(l -> at[LoopCounter(l)] < trips_at(env, trips, l, at), m.access.loops) &&
+                all(((c, yes),) -> holds(env, c, at) == yes, m.access.under)
+        end
+    end
+    return found === nothing ? nothing : throw(KernelError(overlap_problem(p, q, pair_values(p, q, t, found), grid, reach, env.grid)))
 end
 
-function overlap_problem(p::TileMapping, q::TileMapping, t::PairOfTiles, found::Vector{Int}, grid::Dims, reach::Dims, own::Dims)
+# The values of the variables of the tiles of `p` and `q` for those `found` of the unknowns of `t`.
+function pair_values(p::TileMapping, q::TileMapping, t::PairOfTiles, found::Vector{Int})
     at = (copy(p.values), copy(q.values))
     for ((v, of), x) in zip(t.unknowns, found)
         first = v isa GridAxis ? 1 : 0
         of === :q || (at[1][v] = of === :p ? x : first + max(x, 0))
         of === :p || (at[2][v] = of === :q ? x : first + max(-x, 0))
     end
+    return at
+end
+
+function overlap_problem(p::TileMapping, q::TileMapping, at, grid::Dims, reach::Dims, own::Dims)
     element = Tuple(max.(tile_corner(p, at[1]), tile_corner(q, at[2])) .+ 1)
     function describe(m, values)
         row, dealt... = (values[GridAxis(axis)] for axis in eachindex(grid))

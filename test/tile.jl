@@ -11,6 +11,7 @@ import IRON.NPUTile as nt
 using BFloat16s: BFloat16
 import NNlib
 using Microfloats: Microfloats
+using LinearAlgebra: LowerTriangular, UpperTriangular
 using Random: Xoshiro
 using Test
 
@@ -616,6 +617,64 @@ module TileKernels
     function up_to_point!(y, x, tiles)
         for i in 1:nt.bid(1)
             nt.store(y, (i, nt.bid(1)), nt.load(x, (i, nt.bid(1)), tiles))
+        end
+        return nothing
+    end
+    # The tiles `k` from `bounds(i, K)` of a row `i` of tiles, in one loop after the other, and for each those from `k`
+    # to `i` in a loop inside it. `x` has a column for every point, or for every core of a column with `alone`.
+    function triangle!(y, x, w, bounds, alone::Bool)
+        j = 4 * (nt.bid(2) - 1) + nt.bid(1)
+        for i in 1:nt.num_tiles(y, 1, (16, 1))
+            s = zeros(Int32, (16, 1))
+            first_tile, last_tile = bounds(i, nt.num_tiles(x, 1, (16, 1)))
+            for k in first_tile:last_tile
+                s = s .+ nt.load(x; index = (k, alone ? nt.bid(1) : j), shape = (16, 1)) .* nt.load(w; index = (i, k), shape = (16, 1))
+            end
+            nt.store(y; index = (i, j), tile = s)
+        end
+        return nothing
+    end
+    function pyramid!(y, x, w)
+        s = zeros(Int32, (16, 1))
+        for i in 1:nt.num_tiles(x, 1, (16, 1)), k in 1:(i - 1)
+            s = s .+ nt.load(x; index = (k, nt.bid(1)), shape = (16, 1))
+            for h in k:i
+                s = s .- nt.load(w; index = (h, k), shape = (16, 1)) .* Int32(2)
+            end
+        end
+        nt.store(y; index = (1, nt.bid(1)), tile = s)
+        return nothing
+    end
+    const TRIANGLES = (
+        (i, K) -> (1, i), (i, K) -> (i, K), (i, K) -> (1, i - 2), (i, K) -> (i + 1, K), (i, K) -> (i, min(K, i + 1)), (i, K) -> (1, cld(i, 2)),
+        (i, K) -> (K + 1 - i, K), (i, K) -> (2, i > 2 ? K : 1),
+    )
+    # `c = l * b` for a triangular `l`, without the tiles on its other side; with `side = :full`, for any `l`.
+    function triangular!(c, l, b, (m, n), side::Symbol)
+        j, K = 4 * (nt.bid(2) - 1) + nt.bid(1), nt.num_tiles(l, 1, (m, m))
+        for i in 1:K
+            sums = zeros(eltype(c), (m, n))
+            for k in (side === :upper ? i : 1):(side === :lower ? i : K)
+                sums = muladd(nt.load(l, (i, k), (m, m)), nt.load(b, (k, j), (m, n)), sums)
+            end
+            nt.store(c, (i, j), sums)
+        end
+        return nothing
+    end
+    # A view that is within its tile for the iterations that there are, and past it for others of the two loops.
+    function parts_of_triangle!(y, x, n::Int)
+        t = nt.load(x, (1, nt.bid(1)), (64, 1))
+        s = zeros(Int32, (16, 1))
+        for i in 1:n, k in i:4
+            s = s .+ nt.extract(t, (k - i + 1, 1), (16, 1)) .* nt.load(x, (k, nt.bid(1)), (16, 1))
+        end
+        nt.store(y, (1, nt.bid(1)), s)
+        return nothing
+    end
+    # Stores that share an element only in iterations that there are not.
+    function stored_triangle!(y, x, last)
+        for i in 1:2, k in 1:(last - i)
+            nt.store(y, (1, k + i - 1 + 2 * (nt.bid(1) - 1)), nt.load(x, (1, nt.bid(1)), (16, 1)) .+ Int32(1))
         end
         return nothing
     end
@@ -2183,7 +2242,7 @@ end
         @test padded((40, 64), (4,)) == [(64, 64), (64, 64)]
         @test padded((201, 64), (4,)) == [(256, 64), (256, 64)]
         # The report says which of the two a launch got, and why.
-        told(dims, m) = sprint(IRON.describe_mapping, IRON.plan_launch(kernel; sizes = [dims, dims], grid = (cld(dims[2], 16),)).mappings[m], "x")
+        told(dims, m) = sprint(IRON.describe_mapping, kernel, IRON.plan_launch(kernel; sizes = [dims, dims], grid = (cld(dims[2], 16),)).mappings[m], "x")
         @test occursin("the last tile along dimension 1 overlaps the one before it, from element 137 on", told((200, 64), 1))
         @test occursin("padded along dimension 1 in spite of `edge = :overlap`: the array is shorter", told((40, 64), 1))
         @test occursin("would start at element 138, which is not at a whole 32-bit word", told((201, 64), 1))
@@ -2264,7 +2323,7 @@ end
         # tiles are padded to them, no smaller than the smallest tile, and one
         # for a tile of another element type.
         stored(T, shape, loops) = IRON.TileAccess(
-            1, :store, 1, T, shape, shape, :Undetermined, fill(:pad, length(shape)), 0, false, IRON.Affine[], fill(1, loops), first(kernel.accesses).op, "",
+            1, :store, 1, T, shape, shape, :Undetermined, fill(:pad, length(shape)), 0, false, IRON.Affine[], fill(1, loops), Pair{IRON.Condition, Bool}[], first(kernel.accesses).op, "",
         )
         object(stores...) = IRON.out_object_bytes(IRON.TileAccess[stores...], BFloat16)
         @test object(stored(BFloat16, [128, 4], 1)) == 1024
@@ -2605,6 +2664,44 @@ end
             transfers(sequence) = [(op.endpoint.fifo.name, op.repeat, op.steps, [(a, p.offset, p.dims) for (a, p) in op.parts]) for op in sequence if op isa IRON.Transfer]
             @test transfers(last(program(divided, sizes, (4, G * k * B)))) == transfers(last(program(with_axes, sizes, (4, dims...))))
         end
+        # Loops that run a different number of times in every iteration of another.
+        for bounds in TileKernels.TRIANGLES, (M, K, points) in ((5, 5, 3), (3, 6, 11), (1, 1, 1)), alone in (false, true), columns in (3, 8)
+            kernel = IRON.tile_kernel(TileKernels.triangle!, Tuple{I(2), I(2), I(2), typeof(bounds), typeof(nt.Constant(alone))})
+            sizes = [(16M, 4points), (16K, alone ? 4 : 4points), (16M, max(K, M) + 1)]
+            if any(i -> !isempty(range(bounds(i, K)...)) && last(bounds(i, K)) > K, 1:M)
+                continue
+            end
+            Y, X, W = (LinearIndices(s) .- 1 for s in sizes)
+            design, plan, sequence = program(kernel, sizes, (4, points); rows = true, columns)
+            @test design.rows == alone
+            pairs = [(i, k) for i in 1:M for k in range(bounds(i, K)...)]
+            @test all(m -> m.padded == m.dims, plan.mappings)
+            shares = IRON.launch_shares(plan; most = design.cols)
+            for share in shares
+                points = range(share.base + 1; step = share.step, length = share.rounds)
+                rows(i) = (16i - 15):16i
+                @test moved(sequence, "out_out$(share.column)", 1) == [e for p in points for i in 1:M for r in 1:4 for e in Y[rows(i), 4p - 4 + r]]
+                @test moved(sequence, "shared_in$(share.column)", 3) == [e for p in points for (i, k) in pairs for e in W[rows(i), k]]
+                alone || @test moved(sequence, "own_in$(share.column)", 2) == [e for p in points for (i, k) in pairs for r in 1:4 for e in X[rows(k), 4p - 4 + r]]
+            end
+            rounds = maximum(share -> share.rounds, shares)
+            alone && @test all(r -> moved(sequence, "row_in$r", 2) == repeat([e for (i, k) in pairs for e in X[(16k - 15):16k, r]], rounds), 1:4)
+        end
+        kernel = IRON.tile_kernel(TileKernels.pyramid!, Tuple{I(2), I(2), I(2)})
+        for K in 2:5
+            X, W = LinearIndices((16K, 8)) .- 1, LinearIndices((16K, K)) .- 1
+            _, plan, sequence = program(kernel, [(16, 8), (16K, 8), (16K, K)], (8,))
+            pairs = [(i, k) for i in 1:K for k in 1:(i - 1)]
+            for c in 1:2
+                @test moved(sequence, "own_in$c", 2) == [e for (i, k) in pairs for r in 1:4 for e in X[(16k - 15):16k, 4c - 4 + r]]
+                @test moved(sequence, "shared_in$c", 3) == [e for (i, k) in pairs for h in k:i for e in W[(16h - 15):16h, k]]
+            end
+        end
+        parts = IRON.tile_kernel(TileKernels.parts_of_triangle!, Tuple{I(2), I(2), Int})
+        @test IRON.plan_launch(parts; sizes = [(16, 4), (64, 4)], grid = (4,), integers = (6,)) isa IRON.LaunchPlan
+        stored(last) = IRON.plan_launch(IRON.tile_kernel(TileKernels.stored_triangle!, Tuple{I(2), I(2), typeof(nt.Constant(last))}); sizes = [(16, 32), (16, 4)], grid = (4,))
+        @test stored(3) isa IRON.LaunchPlan
+        @test occursin(r"for grid point \(2,\) in iterations \(1, 1\) of its loops and for grid point \(1,\) in iterations \((1, 3|2, 2)\)", kernel_error(() -> stored(4)))
         # The launch that a test on the NPU has for points dealt in turn.
         kernel = IRON.tile_kernel(TileKernels.dealt!, Tuple{I(3), I(2), I(2), typeof(nt.Constant(((1, 3, -3), (1, 2), 4, 1024)))})
         @test IRON.deals_in_turn(IRON.plan_launch(kernel; sizes = [(64, 3, 5), (64, 15), (1024 * 15, 64)], grid = (4, 3, 5)), 8)
@@ -4680,6 +4777,36 @@ if npu_present()
                 none = zeros(Int32, 32, 4)
                 some, steps, rest = sum(tile, a:b; init = none), sum(tile, a:2:b; init = none), sum(j -> j .* tile(j), (9 - last):8)
                 @test Array(out) == reduce(hcat, [[some; steps; rest .+ j] for j in 1:4])
+            end
+        end
+
+        @testset "loops whose lengths differ" begin
+            for bounds in TileKernels.TRIANGLES, (M, K, points) in ((5, 5, 3), (3, 6, 11), (1, 1, 1)), alone in (false, true)
+                all(i -> last(range(bounds(i, K)...)) <= K || isempty(range(bounds(i, K)...)), 1:M) || continue
+                X, W = rand(rng, Int32.(-9:9), 16K, alone ? 4 : 4points), rand(rng, Int32.(-9:9), 16M, max(K, M) + 1)
+                out = NPUArray{Int32}(undef, 16M, 4points)
+                quiet(() -> @npu grid = (4, points) TileKernels.triangle!(out, NPUArray(X), NPUArray(W), bounds, nt.Constant(alone)))
+                x(k, j) = X[(16k - 15):16k, alone ? mod1(j, 4) : j]
+                none = zeros(Int32, 16)
+                @test Array(out) == reduce(
+                    vcat, [reduce(hcat, [sum(k -> x(k, j) .* W[(16i - 15):16i, k], range(bounds(i, K)...); init = none) for j in 1:4points]) for i in 1:M]
+                )
+            end
+            X, W = rand(rng, Int32.(-9:9), 80, 8), rand(rng, Int32.(-9:9), 80, 5)
+            out = NPUArray{Int32}(undef, 16, 8)
+            quiet(() -> @npu grid = (8,) TileKernels.pyramid!(out, NPUArray(X), NPUArray(W)))
+            part(A, i, j) = A[(16i - 15):16i, j]
+            @test Array(out) == reduce(hcat, [sum(part(X, k, j) .- 2 .* sum(h -> part(W, h, k), k:i) for i in 1:5 for k in 1:(i - 1)) for j in 1:8])
+        end
+
+        @testset "products of triangular matrices" begin
+            for (T, S) in ((Int8, Int32), (BFloat16, Float32)), (M, N) in ((32, 16), (128, 64), (150, 200), (256, 640)), (side, Triangular) in ((:lower, LowerTriangular), (:upper, UpperTriangular))
+                L, B = rand(rng, -4:4, M, M), rand(rng, -4:4, M, N)
+                # The tiles on the other side of the diagonal are not looked at.
+                stored = [cld(i, 32) == cld(k, 32) ? Triangular(L)[i, k] : L[i, k] for i in 1:M, k in 1:M]
+                c = NPUArray{S}(undef, M, N)
+                quiet(() -> @npu grid = (4, cld(N, 64)) TileKernels.triangular!(c, NPUArray(T.(stored)), NPUArray(T.(B)), nt.Constant((32, 16)), nt.Constant(side)))
+                @test Array(c) == Triangular(L) * B
             end
         end
 

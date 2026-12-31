@@ -78,7 +78,7 @@ function Base.show(io::IO, ::MIME"text/plain", p::LaunchPlan)
     print(io, "tile kernel `", p.kernel.f, "` on the grid ", p.grid, ":")
     for m in p.mappings
         print(io, "\n  ")
-        describe_mapping(io, m, names[m.access.arg])
+        describe_mapping(io, p.kernel, m, names[m.access.arg])
     end
     return nothing
 end
@@ -139,7 +139,7 @@ function NPUTile.report(io::IO, call::TileCall; program::Bool = false)
         a = m.access
         print(io, "  ")
         slot, b = access_slot(a), only(memory.buffers)[a.arg]
-        describe_mapping(io, m, names[a.arg], memory.direct[b] ? m.dims : memory.needed[b])
+        describe_mapping(io, kernel, m, names[a.arg], memory.direct[b] ? m.dims : memory.needed[b])
         println(io)
         print(io, "      at ", a.line, "; on the stream ", STREAM_NAMES[slot])
         if a.kind === :load

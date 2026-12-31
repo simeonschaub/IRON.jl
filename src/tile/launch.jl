@@ -904,12 +904,14 @@ end
 function covers_array(plan::LaunchPlan, m::TileMapping)
     a, used = m.access, IndexVariable[]
     a.kind === :store || return false
+    runs = loop_runs(plan.values, a.loops, a.under)
+    length(runs) == 1 || return false     # its loops differ from iteration to iteration: not looked at
     return all(eachindex(a.shape)) do d
         first_tile, steps = a.index[d].constant, Tuple{Int, Int}[]
         for (v, c) in a.index[d].terms
-            low, high = v isa LaunchValue ? (m.values[v], m.values[v]) : variable_range(v, plan.grid, plan.trips, c)
-            first_tile += c * low
-            low == high || (push!(used, v); push!(steps, (abs(c), abs(high - low))))
+            low, high = minmax((c .* variable_range(plan.values, only(runs), plan.grid, v))...)
+            first_tile += low
+            low == high || (push!(used, v); push!(steps, (abs(c), (high - low) ÷ abs(c))))
         end
         # How many tiles follow the first one without a gap.
         after = foldl((n, (c, count)) -> c <= n + 1 ? n + c * count : typemin(Int) ÷ 2, sort!(steps); init = 0)

@@ -237,6 +237,8 @@ function most_held(kernels::Vector{TileKernel}, streams::CoreStreams)
             steps(i) = coefficient(i, LoopCounter(loop))
             (a.index[1] == Affine(1, Dict{IndexVariable, Int}(LoopCounter(loop) => 1)) && steps(a.index[2]) == 0) || return 1
             any(b -> b.number != a.number && loop in b.loops, own) && return 1
+            # As many tiles in every iteration of the loops around it.
+            (isempty(kernel.loops[loop].along) && all(((c, _),) -> isempty(c.along), a.under)) || return 1
             push!(found, (a.hold, a.shape, a.eltype))
         end
     end
@@ -760,21 +762,26 @@ function stream_nodes(stage::StageLaunch, slot::Int, nodes)
         if node isa AccessNode
             access_slot(kernel.accesses[node.access]) == slot && push!(found, node)
         elseif node isa LoopNode
-            stage.plan.trips[node.loop] > 0 || continue
+            get(stage.plan.trips, node.loop, 0) > 0 || continue
             body = stream_nodes(stage, slot, node.body)
             isempty(body) || push!(found, LoopNode(node.loop, body))
+        elseif isempty(node.condition.along)
+            append!(found, stream_nodes(stage, slot, holds(env, node.condition) ? node.yes : node.no))
         else
-            append!(found, stream_nodes(stage, slot, launch_value(env, node.condition)::Bool ? node.yes : node.no))
+            yes, no = stream_nodes(stage, slot, node.yes), stream_nodes(stage, slot, node.no)
+            isempty(yes) && isempty(no) || push!(found, BranchNode(node.condition, yes, no))
         end
     end
     return found
 end
 
 # The loops around the one access of `node`, the outermost first, and the
-# access, if `node` is a nest of loops around one access; `nothing` otherwise.
-function loop_chain(node)
+# access, if `node` is a nest of loops around one access, none of which runs more
+# or less often from one iteration of another to the next; `nothing` otherwise.
+function loop_chain(kernel::TileKernel, node)
     loops = Int[]
     while node isa LoopNode
+        node.loop == ROUND || isdisjoint(kernel.loops[node.loop].along, loops) || return nothing
         push!(loops, node.loop)
         length(node.body) == 1 || return nothing
         node = only(node.body)
@@ -841,12 +848,13 @@ end
 shim_walks(pattern::AccessPattern, ::Type{T}) where {T} =
     all(((extent, stride),) -> stride >= 1, pattern.dims) && walks(pattern, T, SHIM_DMA)
 
-# The cores whose tiles are on the stream of `ctx`, and the iterations of loop
-# `l` of a column.
+# The cores whose tiles are on the stream of `ctx`.
 cores_of(ctx::StreamContext) = per_core(ctx) && ctx.core == 0 ? CORE_ROWS : 1
 # The cores whose tiles an object of the stream of `ctx` has, by their row.
 core_rows(ctx::StreamContext) = ctx.core > 0 ? (ctx.core:ctx.core) : (1:cores_of(ctx))
-iterations(ctx::StreamContext, l::Int) = l == ROUND ? ctx.share.rounds : ctx.stage.plan.trips[l] ÷ (goes_over_held(ctx, l) ? tiles_held(ctx) : 1)
+# The iterations of loop `l` of a column, for `values` of the counters of the loops around it.
+iterations(ctx::StreamContext, l::Int, values::Dict{IndexVariable, Int}) =
+    l == ROUND ? ctx.share.rounds : trips_at(ctx.stage.plan, l, values) ÷ (goes_over_held(ctx, l) ? tiles_held(ctx) : 1)
 # Whether loop `l` goes over the tiles that a memory tile holds on the stream of `ctx`.
 goes_over_held(ctx::StreamContext, l::Int) =
     tiles_held(ctx) > 1 && any(a -> access_slot(a) == OWN_STREAM && last(a.loops) == l, ctx.stage.plan.kernel.accesses)
@@ -907,7 +915,7 @@ tile four at a time, one for each core of the column.
 """
 function access_parts(
         ctx::StreamContext, m::TileMapping, values::Dict{IndexVariable, Int}, free::Vector{Int} = Int[],
-        extents::Vector{Int} = Int[iterations(ctx, l) for l in free],
+        extents::Vector{Int} = Int[iterations(ctx, l, values) for l in free],
     )
     a, stage = m.access, ctx.stage
     # An object in elements of the array, which a tile that is stored as its
@@ -1025,12 +1033,15 @@ function stream_parts!(parts::Vector{Pair{Int, Any}}, ctx::StreamContext, nodes,
         if node isa AccessNode
             append!(parts, access_parts(ctx, mapping_of(ctx, node.access), values)::Vector)
             continue
+        elseif node isa BranchNode
+            stream_parts!(parts, ctx, holds(ctx.stage.plan.values, node.condition, values) ? node.yes : node.no, values)
+            continue
         end
-        trips, started = iterations(ctx, node.loop), 0
-        chain = loop_chain(node)
+        trips, started = iterations(ctx, node.loop, values), 0
+        chain = trips == 0 ? nothing : loop_chain(ctx.stage.plan.kernel, node)
         if chain !== nothing
             loops, access = chain
-            m, extents = mapping_of(ctx, access), Int[iterations(ctx, l) for l in loops]
+            m, extents = mapping_of(ctx, access), Int[iterations(ctx, l, values) for l in loops]
             at = merge(values, Dict{IndexVariable, Int}(LoopCounter(l) => 0 for l in loops if l != ROUND))
             # The iterations before the one with a tile that is moved back.
             even = something(findlast(n -> steps_evenly(ctx, m, at, loops, [n; extents[2:end]]), 1:trips), 0)
@@ -1321,13 +1332,13 @@ function ordered_parts!(transfers, context, stage::StageLaunch, nodes, values::D
                 append!(transfers, [slot => some for some in cut_parts(Pair{Int, Any}[parts...])])
             end
         elseif node isa LoopNode
-            for iteration in 0:(stage.plan.trips[node.loop] - 1)
+            for iteration in 0:(trips_at(stage.plan, node.loop, values) - 1)
                 inner = copy(values)
                 inner[LoopCounter(node.loop)] = iteration
                 ordered_parts!(transfers, context, stage, node.body, inner)
             end
         else
-            taken = launch_value(stage.plan.values, node.condition)::Bool ? node.yes : node.no
+            taken = holds(stage.plan.values, node.condition, values) ? node.yes : node.no
             ordered_parts!(transfers, context, stage, taken, values)
         end
     end
@@ -1384,11 +1395,11 @@ column_part(design::TileDesign, index::Int, c::Int) =
 function row_objects(design::TileDesign, stage::StageLaunch)
     X = chunk_bytes(design.streams, OWN_STREAM)
     kernel = stage.plan.kernel
-    count(nodes) = sum(nodes; init = 0) do node
-        node isa AccessNode && return max(1, cld(tile_bytes(kernel.accesses[node.access]), X))
-        return stage.plan.trips[node.loop] * count(node.body)
+    count = 0
+    each_access(stage, stream_nodes(stage, OWN_STREAM, kernel.order), Dict{IndexVariable, Int}()) do access, _
+        count += max(1, cld(tile_bytes(kernel.accesses[access]), X))
     end
-    return count(stream_nodes(stage, OWN_STREAM, kernel.order))
+    return count
 end
 
 # The elements of the header buffer of a launch of `stages` stages, and where
@@ -1569,13 +1580,13 @@ function each_access(f, stage::StageLaunch, nodes, values::Dict{IndexVariable, I
         if node isa AccessNode
             f(node.access, values)
         elseif node isa LoopNode
-            for iteration in 0:(stage.plan.trips[node.loop] - 1)
+            for iteration in 0:(trips_at(stage.plan, node.loop, values) - 1)
                 inner = copy(values)
                 inner[LoopCounter(node.loop)] = iteration
                 each_access(f, stage, node.body, inner)
             end
         else
-            each_access(f, stage, launch_value(stage.plan.values, node.condition)::Bool ? node.yes : node.no, values)
+            each_access(f, stage, holds(stage.plan.values, node.condition, values) ? node.yes : node.no, values)
         end
     end
     return nothing
