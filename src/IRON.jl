@@ -161,6 +161,7 @@ include("tile/sequence.jl")
 include("tile/design.jl")
 include("tile/launch.jl")
 include("tile/reflection.jl")
+include("tile/whole_vectors.jl")
 
 include("fuse/macro.jl")
 include("fuse/dialect.jl")

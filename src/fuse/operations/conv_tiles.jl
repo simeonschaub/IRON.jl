@@ -31,23 +31,6 @@ Of `G > 1` images, which are the first dimension of `image`, each has a row for 
     return reshape(patches, G * width * rows, :)
 end
 
-# The transpose of `x`, whose rows and columns are multiples of 16, in parts of 16 x 16, which
-# registers transpose.
-@inline function transposed(x::Tile{T, Tuple{M, N}}) where {T, M, N}
-    y = zeros(T, N, M)
-    for q in 1:(N ÷ 16), p in 1:(M ÷ 16)
-        y = nt.insert(y, (q, p), permutedims(nt.extract(x, (p, q), (16, 16); step = (16, 16))))
-    end
-    return y
-end
-
-# The `G` images that are the columns of `x` as the rows of a tile, and the other way round.
-@inline images_first(x::Tile{T, Tuple{M, G}}) where {T, M, G} = nt.extract(transposed(whole_vectors(x)), (1, 1), (G, M))
-@inline function images_last(x::Tile{T, Tuple{G, M}}) where {T, G, M}
-    M % 16 == 0 && return transposed(x)
-    return first_rows(transposed(nt.insert(zeros(T, G, 16 * cld(M, 16)), (1, 1), x)), M)
-end
-
 """
     kernel_columns(w, at, (KW, KH, Cp, Co), read)
 
@@ -88,11 +71,6 @@ these are the function before it, the largest of every `window x window` positio
     G == 1 && return reshape(results, PW, PH, C, 1)
     return reshape(images_last(reshape(results, G, PW * PH * C)), PW, PH, C, G)
 end
-
-# `x` with zeros behind its rows up to `M`, or to whole vectors, and the first `M` rows of `x`.
-@inline with_rows(x::Tile{T, Tuple{R, C}}, M) where {T, R, C} = M == R ? x : nt.insert(zeros(T, M, C), (1, 1), x)
-@inline whole_vectors(x::Tile{T, Tuple{R, C}}) where {T, R, C} = with_rows(x, 16 * cld(R, 16))
-@inline first_rows(x::Tile{T, Tuple{R, C}}, M) where {T, R, C} = M == R ? x : copy(nt.extract(x, (1, 1), (M, C); step = (1, 1)))
 
 # Part `part` of `Cp` channels of the images of grid point `n` in tiles of `padded x columns`, of
 # which `w` rows and `h` columns are loaded: strip `strip` of an image, each `step` columns after
