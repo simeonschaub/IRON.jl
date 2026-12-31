@@ -102,6 +102,10 @@ adds an operation without touching IRON: an
 are all that is needed.
 
 ```julia
+using IRON, BFloat16s
+using NNlib: relu
+import IRON.NPUTile as nt
+
 struct Added{A <: NPUArray, B <: NPUArray} <: IRON.Operation{Float32, 2}
     a::A
     b::B
@@ -139,11 +143,55 @@ What a stage is made of, and what an operation may say about it:
 |---|---|---|
 | [`IRON.operands`](@ref)`(op)` | the arguments of the kernel between the destination and `f` | the fields |
 | [`IRON.applies_function`](@ref)`(op)` | whether the kernel takes `f`; if not, the kernel is `kernel!(dest, arrays..., tiles)` and the expression is a stage over the elements after it, in the same launch | `true` |
+| [`IRON.takes_inner`](@ref)`(O)` | whether the kernel computes an expression that is written in place of the first array of an operation of the type `O`; it then is `kernel!(dest, arrays..., inner, f, tiles)` | `false`: the expression is a stage of its own before |
 | [`IRON.runtime_numbers`](@ref)`(op)` | the types of the numbers that a launch passes | `Union{BFloat16, Float32}` |
 | [`IRON.takes_expression`](@ref)`(op, x)` | whether the stage computes all of the expression `x`, asked with the sizes of a call | `true` |
 | [`IRON.adds`](@ref)`(A, B)` | whether `a + b` of two operations is one operation | `false`: the second is a stage of its own before, and the expression takes its array |
 | [`IRON.computes`](@ref)`(O, f)` | whether the cores compute a function of whole columns with the operation | `false`: such a function is an error |
 | [`IRON.choices`](@ref)`(op, dest, f, asked)` | the ways to run the stage | one: the kernel with its default tiles and grid |
+
+**A function inside.** `Means(relu.(a .+ b))` is two stages, and the result of the first
+goes to the memory of the host and back. With `IRON.takes_inner(::Type{<:Means}) = true` it
+is one, whose kernel gets the expression as a function of the tiles that it loads:
+
+```julia
+using IRON, BFloat16s
+using NNlib: relu
+import IRON.NPUTile as nt
+
+struct Means{X} <: IRON.Operation{Float32, 2}
+    x::X
+end
+Base.size(op::Means) = (size(op.x, 1) ÷ 2, size(op.x, 2))
+IRON.takes_inner(::Type{<:Means}) = true
+
+function means!(y, x, inner::G, f::F, tiles) where {G, F}
+    (rows, columns), j = tiles, nt.bid(1)
+    for i in 1:nt.num_tiles(y, 1, tiles)
+        loaded = inner(nt.load(x, (i, j), (2rows, columns)), (i, j))
+        pairs = reshape(Float32.(loaded), (2, rows, columns))
+        nt.store(y, (i, j), f(reshape(sum(pairs; dims = 1), (rows, columns)) .* 0.5f0, (i, j)))
+    end
+    return nothing
+end
+IRON.kernel(::Means) = means!
+nt.default_tiles(::typeof(means!), y, x, inner, f) = (16, 16)
+nt.default_grid(::typeof(means!), y, x, inner, f, tiles) = (cld(size(y, 2), 16),)
+
+@fuse means_of_sums(a, b) = BFloat16.(Means(BFloat16.(relu.(a .+ b))))
+```
+
+Here `x` is the first array of the expression that has its size, and `inner` loads the
+others at the index it is given, which is therefore the one of `nt.load`. For `Means(x)`
+it returns the tile as it is, so one kernel does for both.
+
+Only an expression in place of the first array of an operation goes inside. It stays a
+stage before the operation if it has an operation of its own, or if anything else reads its
+array, a constructor that asks for its size included.
+
+`inner` also computes the padding of a tile that reaches past the array, so the kernel sees
+`inner` of the padding there. An operation whose result takes in padding, such as a sum over
+a window that crosses the edge, must not say `takes_inner`.
 
 **Choices.** An operation that can run with other tiles or another kernel
 gives a [`IRON.StageChoice`](@ref) for each, in the order it prefers them: the
@@ -158,7 +206,7 @@ function IRON.choices(op::Added, dest::NPUArray, f::IRON.StageFunction, asked::I
     for rows in (32, 16)
         size(op, 1) % rows == 0 || continue
         columns = cld(size(op, 2), 16)
-        call = IRON.tile_call(added!, (dest, op.a, op.b, f, nt.Constant((rows, 16))); grid = (columns,))
+        call = IRON.tile_call(added!, (IRON.kernel_arguments(op, dest, f)..., nt.Constant((rows, 16))); grid = (columns,))
         push!(found, IRON.StageChoice(IRON.TileCall[call]))
     end
     return found

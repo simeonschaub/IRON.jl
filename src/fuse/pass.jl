@@ -448,6 +448,8 @@ array, and so does the result of an operation that the later stage takes
 twice, as in `t .* 2 .+ t`, where the operation would be computed for each
 (but for an expression with a function of whole columns, whose argument is
 computed once).
+An expression without an operation is also put into the later stage in place of
+the first array of its operation, if that takes it (see [`IRON.takes_inner`](@ref)).
 A stage that stores into an array which its expression then reads does so by
 way of another array (see `joined_store!`).
 No stage between the two stores into an array that exists, which may be one
@@ -509,8 +511,44 @@ function join_stages!(followed::Vector{Any}, ir::RegionIR.IR)
                 break
             end
         end
+        tree, dest, attributes = stage_parts(ir, later)
+        o = inner_leaf(followed, tree)
+        earlier = o === nothing || o === dest ? nothing : joins(o)
+        earlier === nothing && continue
+        inner = first(stage_parts(ir, earlier))
+        operations(inner) == 0 || continue
+        trial = with_operand(tree, o, inner)
+        # The operation and the expression around it may take the array too.
+        left = Any[]
+        tree_type!(left, trial)
+        any(l -> l === o, left) && continue
+        set_stage!(ir, later, trial, dest, attributes.kept, attributes.joined || dest !== nothing)
+        RegionIR.erase!(ir, earlier)
     end
     return ir
+end
+
+# The first array of the operation of `tree`, or `nothing` if the operation takes no expression in its place.
+function inner_leaf(followed::Vector{Any}, tree)
+    found = operations!(Any[], tree)
+    (length(found) == 1 && only(found)[1] === :op) || return nothing
+    O = only(found)[2]
+    follows!(followed, takes_inner, Tuple{Type{O}})
+    i = takes_inner(O) ? findfirst(A -> A <: NPUArray, fieldtypes(O)) : nothing
+    i === nothing && return nothing
+    A, c = fieldtype(O, i), only(found)[3][i]
+    return c[1] === :leaf && with_field_type(O, i, Unevaluated{eltype(A), ndims(A)}) !== nothing ? c[2] : nothing
+end
+# `tree` with `inner` in place of the array `o` of its operation, where that has it first.
+function with_operand(tree, o, inner)
+    kind = tree[1]
+    if kind === :op
+        i = findfirst(c -> c[1] === :leaf && c[2] === o, tree[3])
+        return (:op, tree[2], Any[k == i ? inner : c for (k, c) in enumerate(tree[3])])
+    end
+    kind === :ref && return (:ref, with_operand(tree[2], o, inner))
+    kind === :bc && return (:bc, tree[2], Any[with_operand(c, o, inner) for c in tree[3]])
+    return tree
 end
 
 # Whether `tree` has a function of whole columns (see `fuses`).

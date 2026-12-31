@@ -52,7 +52,8 @@ of one.
     @fuse y .= relu.(Added(a, b) .+ bias) .* scale
 
 Further methods are optional: [`IRON.operands`](@ref),
-[`IRON.applies_function`](@ref), [`IRON.runtime_numbers`](@ref),
+[`IRON.applies_function`](@ref), [`IRON.takes_inner`](@ref),
+[`IRON.kernel_arguments`](@ref), [`IRON.runtime_numbers`](@ref),
 [`IRON.takes_expression`](@ref), [`IRON.adds`](@ref) and
 [`IRON.planner`](@ref). A field may also be an integer, which is part of the
 kernel, or a vector of arrays. A `Float32` field is not passed to a kernel
@@ -92,6 +93,36 @@ result as it is, and an expression around the operation is a stage of its own
 in the same launch, which a core computes of the result an element at a time.
 """
 applies_function(::Operation) = true
+
+"""
+    IRON.takes_inner(O) -> Bool
+
+Whether the kernel of an operation of the type `O` computes an expression over
+arrays that stands in place of its first array, as in `Means(relu.(a .+ b))`:
+`false` unless a method says otherwise, and the expression is then a stage of
+its own before the operation. With `true` the kernel always takes one more
+function, before `f` if it takes that (see [`IRON.applies_function`](@ref)):
+`kernel!(dest, arrays..., inner, f, tiles)`, and so do its methods of
+`nt.default_tiles` and `nt.default_grid`. A method of [`IRON.choices`](@ref)
+passes [`IRON.kernel_arguments`](@ref), not the fields.
+
+In place of the expression the kernel gets an array of the same size, and
+`inner(tile, index)` is the expression for the `tile` that it loaded of that with
+`nt.load(array, index, size(tile))`: `inner` loads the tiles of the other
+arrays in this way, so the load has no other keywords. If the operation is of
+an array, `inner` gives the tile as it is.
+
+`inner` also computes the padding of a tile that reaches past the array: the
+kernel sees `inner` of the padding there. An operation whose result takes in
+padding must not say `takes_inner`.
+
+The expression stays a stage of its own if it has an operation itself, if
+anything else reads its array, a constructor that asks for the size included,
+or if the type of the field is not a parameter of `O` that can be any type and
+that no other field has.
+So does an expression in place of a later array.
+"""
+takes_inner(@nospecialize(O::Type{<:Operation})) = false
 
 """
     IRON.runtime_numbers(op::Operation) -> Type

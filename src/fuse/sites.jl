@@ -25,6 +25,28 @@ Site{T}() where {T} = Site{T, Symbol("")}()
 # The line of the fused function that the stage is on, for messages.
 site_line(::Site{T, L}) where {T, L} = L
 
+# The type of the operation `O` with a field `i` of the type `X`, or `nothing` if the type of that
+# field is no parameter of `O`, cannot be `X` or is that of another field too.
+function with_field_type(@nospecialize(O), i::Int, @nospecialize(X))
+    wrapper = Base.typename(O).wrapper
+    field = fieldtype(Base.unwrap_unionall(wrapper), i)
+    parameters = Any[P for P in O.parameters]
+    k = findfirst(P -> P === field, collect(Any, Base.unwrap_unionall(wrapper).parameters))
+    k === nothing && return nothing
+    parameters[k] = X
+    T = try
+        wrapper{parameters...}
+    catch e
+        e isa TypeError || rethrow()
+        return nothing
+    end
+    return all(j -> j == i || fieldtype(T, j) === fieldtype(O, j), 1:fieldcount(O)) ? T : nothing
+end
+# The operation `O` of `fields`, of which `i` is an expression in place of an array. It is not made by
+# a constructor, which could give other parameters or fields than the code has.
+@generated inner_operation(::Type{O}, ::Val{i}, fields::Vararg{Any, N}) where {O, i, N} =
+    Expr(:new, with_field_type(O, i, fields[i]), Any[:(fields[$j]) for j in 1:N]...)
+
 function site_code(@nospecialize(T))
     T <: Leaf && return :(leaves[$(T.parameters[1])])
     T <: Lit && return QuoteNode(T.parameters[1])
@@ -36,7 +58,13 @@ function site_code(@nospecialize(T))
     end
     F, A = T.parameters
     children = map(site_code, A.parameters)
-    T <: Op && return Expr(:new, F, children...)
+    if T <: Op
+        i = findfirst(C -> C <: Bc, collect(A.parameters))
+        i === nothing && return Expr(:new, F, children...)
+        # An expression that the kernel of the operation computes (see `takes_inner`).
+        children[i] = :(Unevaluated($(children[i])))
+        return :(inner_operation($F, Val($i), $(children...)))
+    end
     f = lazy_function(F)
     T <: Bc && return :(Broadcast.broadcasted($f, $(children...)))
     # A function of an operation takes an expression over the operation as

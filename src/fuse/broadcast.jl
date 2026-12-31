@@ -58,7 +58,8 @@ end
     Unevaluated{T,N} <: AbstractArray{T,N}
 
 A broadcast expression over a matrix product (`N = 2`) or over a convolution
-(`N = 4`), not yet computed: what [`@fuse`](@ref) passes to a function that can be
+(`N = 4`), or one over arrays that the kernel of an operation computes (see
+[`IRON.takes_inner`](@ref)), not yet computed: what [`@fuse`](@ref) passes to a function that can be
 fused with it, such as NNlib's `softmax` (see [`column_softmax`](@ref)) or
 `maxpool`, and what such a function returns. `copy` computes it, and so does
 storing it with `.=`.

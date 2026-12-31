@@ -130,12 +130,16 @@ mutable struct StageLeaves
     const plain::Bool
     const numbers::Vector{Float32}
     const arrays::Vector{NPUArray}
+    # How many of the numbers are written before the first place of the operation.
+    before::Int
 end
+StageLeaves(result, plain::Bool) = StageLeaves(result, plain, Float32[], NPUArray[], typemax(Int))
 
 # The tree of the expression `x` of a stage whose result has the size `dims`.
 function call_tree!(leaves::StageLeaves, @nospecialize(x), compiled::Bool, @nospecialize(R), dims::Dims)
     if x isa Operation
         leaves.result === x || error("IRON: an expression is fused into one operation, and this one has two")
+        leaves.before = min(leaves.before, length(leaves.numbers))
         return Result
     elseif x isa Broadcast.Broadcasted
         F = Core.Typeof(x.f)
@@ -165,6 +169,52 @@ end
 function leaf!(leaves::StageLeaves, x::NPUArray)
     i = findfirst(a -> a === x, leaves.arrays)
     return i === nothing ? length(push!(leaves.arrays, x)) : i
+end
+
+# The expression `x` in place of an array of `op`, as the kernel takes it (see `takes_inner`): the array
+# of its size that the kernel loads, and the function of the tiles of that.
+function inner_function(op::Operation, x::Unevaluated)
+    leaves = StageLeaves(nothing, true)
+    tree = call_tree!(leaves, x.broadcast, false, runtime_numbers(op), size(x))
+    return leaves.result::NPUArray, StageFunction{tree}(Tuple(leaves.numbers), Tuple(leaves.arrays))
+end
+kernel_argtype(::Unevaluated) = throw(
+    KernelError(
+        "an operation with `IRON.takes_inner` has an expression in place of its first array: a method of `IRON.choices` passes \
+        the kernel `IRON.kernel_arguments(op, dest, f)...`, which have the array and the function of it, and not the fields"
+    )
+)
+
+"""
+    IRON.kernel_arguments(op::Operation, dest, f...) -> Tuple
+
+The arguments of the kernel of `op` before its tiles: `dest`, the arrays and
+integers of [`IRON.operands`](@ref), the function of the expression in the
+operation if its kernel takes one (see [`IRON.takes_inner`](@ref)), and `f`. A
+method of [`IRON.choices`](@ref) makes its calls with them.
+"""
+function kernel_arguments(op::Operation, dest, f...)
+    given = operands(op)
+    takes_inner(typeof(op)) || return (dest, given..., f...)
+    i = findfirst(x -> x isa Unevaluated, given)
+    i === nothing && return (dest, given..., StageFunction{Result}((), ()), f...)
+    array, inner = inner_function(op, given[i])
+    return (dest, Base.setindex(given, array, i)..., inner, f...)
+end
+
+# The arrays that the kernel of `op` reads.
+read_arrays(op::Operation) = NPUArray[
+    a for x in kernel_arguments(op, nothing) for a in (x isa StageFunction ? x.arrays : (x,)) if a isa NPUArray
+]
+
+# The places in `stage_numbers(x)` of the numbers that the calls of the stage take, in their order:
+# those inside the operation first, then those around it. The result has the size `dims`.
+function number_order(@nospecialize(x), dims::Dims)
+    op, count = operation_of(x), length(stage_numbers(x))
+    leaves = StageLeaves(op, op === nothing)
+    call_tree!(leaves, x, false, runtime_numbers(op), dims)
+    before, inner = min(leaves.before, count), count - length(leaves.numbers)
+    return Int[(before + 1):(before + inner); 1:before; (before + inner + 1):count]
 end
 
 # --- the general stage: a function of every element ------------------------------------------

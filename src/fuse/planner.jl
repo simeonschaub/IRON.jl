@@ -35,12 +35,11 @@ followed by a stage over the elements if the kernel takes no function (see
 [`IRON.applies_function`](@ref)).
 """
 function choices(op::Operation, dest::NPUArray, f::StageFunction, asked::Asked)
-    given = operands(op)
-    applies_function(op) && return StageChoice[StageChoice(TileCall[tile_call(kernel(op), (dest, given..., f))])]
-    f isa StageFunction{Result} && return StageChoice[StageChoice(TileCall[tile_call(kernel(op), (dest, given...))])]
+    applies_function(op) && return StageChoice[StageChoice(TileCall[tile_call(kernel(op), kernel_arguments(op, dest, f))])]
+    f isa StageFunction{Result} && return StageChoice[StageChoice(TileCall[tile_call(kernel(op), kernel_arguments(op, dest))])]
     ndims(dest) == 2 || error("IRON: the expression around an operation whose kernel takes no function is one over matrices")
     result = array_like(dest, eltype(op), size(op))
-    calls = TileCall[tile_call(kernel(op), (result, given...)), tile_call(elementwise!, (dest, result, f))]
+    calls = TileCall[tile_call(kernel(op), kernel_arguments(op, result)), tile_call(elementwise!, (dest, result, f))]
     return StageChoice[StageChoice(calls, NPUArray[result])]
 end
 # A broadcast without an operation, over the array `first` of the size of its result.
@@ -71,14 +70,13 @@ function stage_choices(dest::NPUArray, @nospecialize(x), asked::Asked = Asked())
     (op === nothing || size(dest) == size(op)) || throw(
         DimensionMismatch("the operation has the size $(size(op)) and its destination $(size(dest))")
     )
-    leaves = StageLeaves(op, op === nothing, Float32[], NPUArray[])
+    leaves = StageLeaves(op, op === nothing)
     tree = call_tree!(leaves, x, false, R, size(dest))
     O = x isa Broadcast.Broadcasted ? Broadcast.combine_eltypes(x.f, x.args) : eltype(x)
     O === eltype(dest) || (tree = Call{Type{eltype(dest)}, Tuple{tree}})
     f = StageFunction{tree}(Tuple(leaves.numbers), Tuple(leaves.arrays))
     of = op === nothing ? leaves.result : op
     of isa Union{NPUArray, Operation} || error("IRON: this broadcast has no `NPUArray` of the size of its result, $(join(size(dest), " x "))")
-    given = of isa NPUArray ? Any[of] : Any[operands(of)...]
     in_place(dest, of, leaves) === :spare && return nothing
     found = choices(of, dest, f, asked)::Vector{StageChoice}
     isempty(found) && error("IRON: $(stage_name(of)) has no kernel for this stage (asked for $asked)")
@@ -92,7 +90,7 @@ end
 # element after its place was stored, or it is read as an array of another
 # size on the buffer.
 function in_place(dest::NPUArray, of, leaves::StageLeaves)
-    given = of isa NPUArray ? NPUArray[of] : NPUArray[a for a in operands(of) if a isa NPUArray]
+    given = of isa NPUArray ? NPUArray[of] : read_arrays(of)
     read = NPUArray[a for a in NPUArray[given; leaves.arrays] if same_buffer(a, dest)]
     isempty(read) && return :apart
     return (of isa NPUArray && all(a -> same_place(a, dest), read)) ? :same : :spare
@@ -146,8 +144,8 @@ function plan_list(planning, stages, before::Int)
         position(a) = array_place!(arrays, a)
         reads, between, stored = Int[], Int[], 0
         spare === nothing || push!(between, position(spare))
-        for (_, part, choice) in steps
-            taken = before
+        for (into, part, choice) in steps
+            taken, order = 0, number_order(part, size(into))
             for call in choice.calls
                 places = Int[position(a) for a in array_arguments(call)]
                 push!(tile_stages, TileStage(analyzed(call), call.grid, integer_values(call), places))
@@ -155,13 +153,14 @@ function plan_list(planning, stages, before::Int)
                 append!(reads, places[2:end])
                 stored = places[1]
                 numbers = float_values(TileCall[call])
-                append!(floats, before .+ eachindex(numbers))
-                before += length(numbers)
+                append!(floats, Int[before + get(order, taken + k, 0) for k in eachindex(numbers)])
+                taken += length(numbers)
             end
-            before - taken == length(stage_numbers(part)) || error(
-                "IRON: the kernel of this stage takes $(before - taken) `Float32` numbers and its expression has \
-                $(length(stage_numbers(part))): a `Float32` field of an operation is not passed to a kernel yet"
+            taken == length(order) || error(
+                "IRON: the kernel of this stage takes $taken `Float32` numbers and its expression has \
+                $(length(order)): a `Float32` field of an operation is not passed to a kernel yet"
             )
+            before += taken
             append!(between, Int[position(a) for a in choice.between])
         end
         append!(fresh, between)
