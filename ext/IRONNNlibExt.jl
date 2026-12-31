@@ -101,7 +101,8 @@ function NNlib.maxpool(
         "IRON: the cores of a convolution pool it with square windows side by \
         side (`stride` the window) and no padding; got $(join(unsupported, ", "))"
     )
-    return Pooled(x, k[1])
+    # Windows of one element pool nothing.
+    return k[1] == 1 ? x : Pooled(x, k[1])
 end
 NNlib.maxpool(::Pooled, ::NTuple{N, Integer}; kwargs...) where {N} =
     error("IRON: a convolution is pooled once in its cores")

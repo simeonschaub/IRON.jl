@@ -1967,6 +1967,10 @@ if npu_present()
                 y = quiet(() -> layer(NPUArray(x), NPUArray(w), NPUArray(b), Val(p)))
                 @test Array(y) == BFloat16.(layer(exact(x), exact(w), exact(b), Val(p)))
             end
+            # Windows of one element pool nothing, and the functions before and after them are applied.
+            single(x, w, b) = @fuse BFloat16.(.-(maxpool(abs.(conv(x, w) .+ b), (1, 1))))
+            x, w, b = ints(7, 7, 2, 33), ints(3, 3, 2, 5), ints(1, 1, 5)
+            @test Array(quiet(() -> single(NPUArray(x), NPUArray(w), NPUArray(b)))) == BFloat16.(.-(abs.(conv(exact(x), exact(w)) .+ exact(b))))
             # Images that a core has no room for, in strips.
             for (image, kernel, C, p, N) in (((64, 64, 3), (3, 3), 8, 2, 33), ((65, 63, 3), (3, 3), 8, 1, 4), ((67, 70, 2), (4, 5), 5, 3, 5), ((32, 32, 16), (3, 3), 32, 2, 32), ((336, 336, 3), (3, 3), 8, 2, 2))
                 x, w, b = ints(image..., N), ints(kernel..., image[3], C), ints(1, 1, C)

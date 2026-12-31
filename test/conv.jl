@@ -48,6 +48,9 @@ const NNlibExt = Base.get_extension(IRON, :IRONNNlibExt)
     @test maxpool(c, (2, 2)) isa Pooled{Float32}
     @test size(maxpool(c, (2, 2); stride = 2)) == (12, 12, 6, 8)
     @test size(maxpool(c, (5, 5))) == (4, 4, 6, 8)
+    # Windows of one element pool nothing.
+    @test maxpool(c, (1, 1)) === c && size(maxpool(maxpool(c, (1, 1)), (2, 2))) == (12, 12, 6, 8)
+    @test_throws "stride = (2, 2)" maxpool(c, (1, 1); stride = (2, 2))
     @test_throws "a window of 2 x 3" maxpool(c, (2, 3))
     @test_throws "stride = (1, 1)" maxpool(c, (2, 2); stride = (1, 1))
     @test_throws "pad = 1" maxpool(c, (2, 2); pad = 1)
