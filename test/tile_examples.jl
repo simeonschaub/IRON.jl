@@ -105,11 +105,21 @@ end
         # What `fmha!` launches for these shapes: whole tiles of keys, a causal one, and shared keys.
         for (queries, keys, group, causal) in ((128, 128, 1, false), (256, 128, 1, true), (128, 100, 2, false))
             q, k = host_array(zeros(BFloat16, 64, queries, 4, 2)), host_array(zeros(BFloat16, 64, keys, 4 ÷ group, 2))
-            args = (q, k, k, q, 0.125f0, 0, 1, causal ? 1 : queries ÷ 128, cld(keys, 32), map(nt.Constant, (64, 4, 32, 32, group, causal, keys % 32 == 0))...)
+            args = (q, k, k, q, 0.125f0, 0, map(nt.Constant, (64, 4, 32, 32, group, causal, keys % 32 == 0))...)
             report = sprint(io -> nt.report(io, TileExamples.fmha_kernel, args...; grid = (4, 8)))
             # The keys arrive as they are stored, and the core turns them.
             @test occursin("64x32x1x1", report)
             @test occursin("as $(group == 1 ? (4, 4, 2) : (4, 2, 2, 2)) for its indices", report)
+        end
+        # A causal launch sends the blocks of keys that the kernel counts for each round.
+        A, constants = nt.TileArray{BFloat16, 4}, map(nt.Constant, (64, 8, 32, 32, 1, true, false))
+        kernel = IRON.tile_kernel(TileExamples.fmha_kernel, Tuple{A, A, A, A, Float32, Int, map(typeof, constants)...})
+        for (queries, keys, input_pos) in ((256, 256, 0), (200, 150, 30), (640, 100, 0), (100, 300, 1), (512, 1000, 77))
+            q, k = (64, queries, 8, 1), (64, keys, 8, 1)
+            plan = IRON.plan_launch(kernel; sizes = [q, k, k, q], grid = (4, 8), integers = (input_pos,))
+            blocks, (rounds,) = only((l.number, l.along) for l in kernel.loops if !isempty(l.along))
+            counts = [IRON.trips_at(plan, blocks, Dict{IRON.IndexVariable, Int}(IRON.LoopCounter(rounds) => n - 1)) for n in 1:cld(queries, 128)]
+            @test counts == [cld(min(keys, input_pos + 128n), 32) for n in 1:cld(queries, 128)] && plan.trips[blocks] == maximum(counts)
         end
     end
 
