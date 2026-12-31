@@ -2052,7 +2052,7 @@ function launch_program(
                 ready!(descriptors, filter(t -> t.wait, started))
                 append!(issued, started)
             else
-                head = issue_within!(endpoints[OWN_STREAM], Pair{Int, Any}[header])
+                head = issue_within!(endpoints[OWN_STREAM], Pair{Int, Any}[header]; early = true)
                 push!(by_round, (; share, context, endpoints, head, rounds = Vector{Transfer}[], next = Ref(0)))
             end
         end
@@ -2093,7 +2093,10 @@ function launch_program(
                     while script.ordered && !isempty(held) && sum(last, held) + length(some) > WHOLE_STAGE_PARTS
                         retire!(descriptors, rt, first(popfirst!(held)))
                     end
-                    piece = issue_within!(column.endpoints[slot], some; repeat = script.count, steps)
+                    # Where descriptors run out, wait for what is sent before the results: the cores have taken a round
+                    # before they have stored it. A channel is all `early` or not at all, so its transfers are still
+                    # awaited in the order they started.
+                    piece = issue_within!(column.endpoints[slot], some; repeat = script.count, steps, early = slot != OUT_STREAM)
                     wait && ready!(descriptors, (piece,))
                     push!(begun, piece)
                     script.ordered && push!(held, (piece, length(some)))

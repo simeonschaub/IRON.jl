@@ -766,6 +766,26 @@ module TileKernels
         nt.store(y, (1, nt.bid(1)), s)
         return nothing
     end
+    # Rounds with 12 transfers of what a column shares, so that a launch of many has each round's queued apart.
+    # A round's own tiles are at `place(g, G)` of the `G` that the arrays have room for: next to those of the last
+    # round, with a gap after every 5, or before them.
+    const ROUND_PLACES = ((g, G) -> g, (g, G) -> g + cld(g, 5) - 1, (g, G) -> G + 1 - g)
+    function rounds_apart!(y, x, w, v, place)
+        g = nt.bid(2)
+        j = 4 * (place(g, size(x, 2) ÷ 4) - 1) + nt.bid(1)
+        s = nt.load(x, (1, j), (16, 1))
+        for k in 1:6
+            s = s .+ nt.load(w, (k, 1), (16, 1)) .- 2 .* nt.load(v, (k, 1), (16, 1))
+        end
+        nt.store(y, (1, j), s)
+        return nothing
+    end
+    # The second stage loads what the first one stores.
+    function rounds_apart_twice!(z, y, x, w, v, place, rounds)
+        @tile grid = (4, rounds) rounds_apart!(y, x, w, v, place)
+        @tile grid = (4, rounds) rounds_apart!(z, y, w, v, place)
+        return nothing
+    end
     # Stores that share an element only in iterations that there are not.
     function stored_triangle!(y, x, last)
         for i in 1:2, k in 1:(last - i)
@@ -2605,6 +2625,38 @@ end
                 @test moved == wanted
             end
         end
+    end
+
+    @testset "rounds that are queued apart" begin
+        A, rounds = nt.TileArray{Int32, 2}, 20
+        shims = Dict("$name$c" => c - 1 for name in ("own_in", "shared_in", "out_out") for c in 1:8)
+        # The transfers of the results of a column, and how often the sequence waits for one while nothing that the cores
+        # share is queued of the round after it.
+        function results_of(place)
+            kernel = IRON.tile_kernel(TileKernels.rounds_apart!, Tuple{A, A, A, A, typeof(place)})
+            design = IRON.kernels_design([kernel])
+            grid, columns = (4, 8rounds), 4 * maximum(g -> place(g, 8rounds), 1:(8rounds))
+            plan = IRON.plan_launch(kernel; sizes = [(16, columns), (16, columns), (96, 1), (96, 1)], grid, reach = IRON.grid_reach(grid))
+            stage = IRON.StageLaunch(1, plan, Dict(a => a for a in 1:4), Dict(a => 0 for a in 1:4))
+            lengths, types = fill(IRON.header_layout(design, 1).length, IRON.TILE_BUFFERS), fill!(Vector{Type}(undef, IRON.TILE_BUFFERS), Int32)
+            lengths[1:4] .= (16 * columns, 16 * columns, 96, 96)
+            sequence = IRON.launch_program(design, [stage], lengths, types; stack = IRON.bank_stack(design), shims).runtime.sequence
+            # No descriptor is taken again before the transfer that has it is awaited, and a channel's are awaited in order.
+            @test waits_in_order(sequence)
+            return map(1:8) do c
+                transfers, waits, queued = 0, 0, 0
+                for op in sequence
+                    name = (op isa IRON.Transfer ? op : op.transfer).endpoint.fifo.name
+                    name == "shared_in$c" && op isa IRON.Transfer && (queued += 1)
+                    name == "out_out$c" && op isa IRON.Transfer && ((transfers, queued) = (transfers + 1, 0))
+                    waits += op isa IRON.Await && name == "out_out$c" && queued == 0
+                end
+                (; transfers, waits)
+            end
+        end
+        apart = results_of(last(TileKernels.ROUND_PLACES))
+        # No round comes after the last.
+        @test all(c -> c.transfers == rounds && c.waits <= rounds ÷ 4, apart)
     end
 
     @testset "several axes past the first" begin
@@ -5096,6 +5148,27 @@ if npu_present()
                 W, out = rand(rng, Int32.(-9:9), 16, 8rounds), NPUArray{Int32}(undef, 16, 32rounds)
                 quiet(() -> @npu grid = (4, 8rounds) TileKernels.shared_backward!(out, NPUArray(W)))
                 @test Array(out) == repeat(reverse(W; dims = 2) .+ Int32(1); inner = (1, 4))
+            end
+        end
+
+        @testset "rounds that are queued apart" begin
+            part(A, i, j) = A[(16i - 15):16i, j]
+            # Fewer rounds than a column queues, many more, and over 2000 in one column.
+            for (rounds, columns) in ((2, 1), (20, 8), (105, 8), (2050, 1)), place in TileKernels.ROUND_PLACES[(rounds == 2 ? [1, 3] : 1:3)]
+                G = maximum(g -> place(g, rounds), 1:rounds)
+                X, W, V = rand(rng, Int32.(-9:9), 16, 4G), rand(rng, Int32.(-9:9), 16 * 6, 1), rand(rng, Int32.(-9:9), 16 * 6, 1)
+                function once(x)
+                    y = zero(x)
+                    for g in 1:rounds, j in (4 * place(g, G) - 3):(4 * place(g, G))
+                        y[:, j] = x[:, j] .+ reduce(+, (part(W, k, 1) .- 2 .* part(V, k, 1) for k in 1:6); init = zeros(Int32, 16))
+                    end
+                    return y
+                end
+                y, z = NPUArray(zeros(Int32, 16, 4G)), NPUArray(zeros(Int32, 16, 4G))
+                stages = first(IRON.program_stages(TileKernels.rounds_apart_twice!, z, y, map(NPUArray, (X, W, V))..., place, rounds))
+                quiet(() -> IRON.launch_tiles(rounds > 1000 ? stages[1:1] : stages; options = IRON.TileOptions(; columns)))
+                @test Array(y) == once(X)
+                rounds > 1000 || @test Array(z) == once(once(X))
             end
         end
 
