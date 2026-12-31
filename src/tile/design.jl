@@ -1132,27 +1132,38 @@ would be more, they are one of all parts.
 """
 function repeated_parts(parts::Vector{Pair{Int, Any}}, again::Int = 1)
     runs, i, n = Tuple{Vector{Pair{Int, Any}}, Int}[], 1, length(parts)
+    # Equal parts have the same number, and `next` is where each occurs again.
+    numbers = Dict{Tuple{Int, Int, Vector{Tuple{Int, Int}}}, Int}()
+    ids = Int[get!(numbers, (b, p.offset, p.dims), length(numbers) + 1) for (b, p) in parts]
+    next, seen = zeros(Int, n), zeros(Int, length(numbers))
+    for k in n:-1:1
+        next[k], seen[ids[k]] = seen[ids[k]], k
+    end
+    # More runs than this are one transfer of all parts.
+    most = again == 1 ? QUEUED_ROUNDS : 1
     while i <= n
         width, times = 1, 1
-        for w in 1:((n - i + 1) ÷ 2)
-            same(t) = i + (t + 1) * w - 1 <= n && view(parts, (i + t * w):(i + (t + 1) * w - 1)) == view(parts, i:(i + w - 1))
-            t = 1
-            while same(t)
-                t += 1
-            end
+        # Only where the first part occurs again can the parts from it on recur.
+        at = next[i]
+        while at != 0 && 2 * (at - i) <= n - i + 1
+            w = at - i
+            # The parts from `i` on that are the same as those `w` further.
+            same = something(findfirst(k -> ids[k] != ids[k + w], i:(n - w)), n - w - i + 2) - 1
+            t = 1 + same ÷ w
             w * (t - 1) > width * (times - 1) && ((width, times) = (w, t))
+            at = next[at]
         end
         some = parts[i:(i + width - 1)]
         if times == 1 && !isempty(runs) && last(last(runs)) == 1
             append!(first(last(runs)), some)
         else
             push!(runs, (some, times))
+            length(runs) > most && return [(parts, again)]
         end
         i += width * times
     end
     isempty(runs) && return runs
-    length(runs) == 1 && return [(first(only(runs)), last(only(runs)) * again)]
-    return again == 1 && length(runs) <= QUEUED_ROUNDS ? runs : [(parts, again)]
+    return length(runs) == 1 ? [(first(only(runs)), last(only(runs)) * again)] : runs
 end
 
 """
