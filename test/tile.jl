@@ -691,6 +691,12 @@ module TileKernels
         nt.store(y; index = (1, nt.bid(1)), tile = s)
         return nothing
     end
+    # Loads nothing of a core's own, and what a column shares from the last to the first: a transfer for each round.
+    function shared_backward!(y, w)
+        g = nt.bid(2)
+        nt.store(y, (1, 4 * (g - 1) + nt.bid(1)), nt.load(w, (1, nt.num_blocks(2) + 1 - g), (16, 1)) .+ Int32(1))
+        return nothing
+    end
     # Three loops in one, of which the last has no iteration at first.
     function boxes!(y, x, w, n::Int)
         s = nt.load(x; index = (1, nt.bid(1)), shape = (16, 1))
@@ -2748,10 +2754,10 @@ end
             design = IRON.kernels_design([kernel]; options = IRON.TileOptions(; options...))
             plan = IRON.plan_launch(kernel; sizes, grid, integers)
             lengths = fill(IRON.header_layout(design, 1).length, IRON.TILE_BUFFERS)
-            lengths[1:3] = prod.(sizes)
+            lengths[eachindex(sizes)] = prod.(sizes)
             shims = Dict(string(name, c) => c - 1 for name in ("own_in", "shared_in", "out_out") for c in 1:8)
             foreach(r -> shims["row_in$r"] = IRON.row_column(r, design.cols) - 1, 1:4)
-            stage = IRON.StageLaunch(1, plan, Dict(a => a for a in 1:3), Dict(a => 0 for a in 1:3))
+            stage = IRON.StageLaunch(1, plan, Dict(a => a for a in eachindex(sizes)), Dict(a => 0 for a in eachindex(sizes)))
             made = IRON.launch_program(design, [stage], lengths, Type[fill(T, IRON.TILE_BUFFERS)...]; stack = 1024, shims)
             sequence = made.runtime.sequence
             # A shim DMA takes every part and how far it steps.
@@ -2891,6 +2897,11 @@ end
                 @test moved(sequences[1], "shared_in$c", 3) == [e for (i, k) in pairs if iseven(i + k) for e in W[rows(k), i]]
                 @test moved(sequences[2], "shared_in$c", 3) == [e for i in 1:n for k in 1:2 for h in 1:(i - 1) for e in W[rows(h), k]]
             end
+        end
+        # A column that loads nothing of its own is sent its header, also where its transfers are almost too many to be queued at once.
+        for rounds in 12:15
+            _, _, sequence = program(IRON.tile_kernel(TileKernels.shared_backward!, Tuple{I(2), I(2)}), [(16, 32rounds), (16, 8rounds)], (4, 8rounds); rows = false)
+            @test all(c -> !isempty(moved(sequence, "own_in$c", IRON.TILE_HEADER_BUFFER)), 1:8)
         end
         parts = IRON.tile_kernel(TileKernels.parts_of_triangle!, Tuple{I(2), I(2), Int})
         @test IRON.plan_launch(parts; sizes = [(16, 4), (64, 4)], grid = (4,), integers = (6,)) isa IRON.LaunchPlan
@@ -5077,6 +5088,14 @@ if npu_present()
                 none = zeros(Int32, 32, 4)
                 some, steps, rest = sum(tile, a:b; init = none), sum(tile, a:2:b; init = none), sum(j -> j .* tile(j), (9 - last):8)
                 @test Array(out) == reduce(hcat, [[some; steps; rest .+ j] for j in 1:4])
+            end
+        end
+
+        @testset "columns that load nothing of their own" begin
+            for rounds in 12:15
+                W, out = rand(rng, Int32.(-9:9), 16, 8rounds), NPUArray{Int32}(undef, 16, 32rounds)
+                quiet(() -> @npu grid = (4, 8rounds) TileKernels.shared_backward!(out, NPUArray(W)))
+                @test Array(out) == repeat(reverse(W; dims = 2) .+ Int32(1); inner = (1, 4))
             end
         end
 

@@ -2009,7 +2009,7 @@ function launch_program(
             # So are those of a core's own where the stage takes too many descriptors otherwise.
             others = length(whole[OUT_STREAM]) + sum(length ∘ first, shared; init = 0)
             own, most = [(whole[OWN_STREAM], 1)], WHOLE_STAGE_PARTS
-            if !design.rows && 1 + length(whole[OWN_STREAM]) + others > WHOLE_STAGE_PARTS
+            if !design.rows && !isempty(whole[OWN_STREAM]) && 1 + length(whole[OWN_STREAM]) + others > WHOLE_STAGE_PARTS
                 again = repeated_parts(whole[OWN_STREAM])
                 sum(((_, times),) -> cld(times, MOST_REPEATS), again; init = 1) <= QUEUED_ROUNDS && ((own, most) = (again, SHIM_DESCRIPTORS))
             end
