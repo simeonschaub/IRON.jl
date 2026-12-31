@@ -286,7 +286,17 @@ down, in 853 cycles for 1024 elements in place of 4489:
 ```
 
 Write `0.5f0 .* a` in the broadcast: in a function of one element `0.5f0 * x` is a `Float32`,
-whose `tanh` stays accurate.
+whose `tanh` stays accurate. In a tile kernel, a `swiglu`, the product of `a .* p` and the
+`swish` of `a .* q`, is written the same way:
+
+```julia
+@fastmath c = (a .* p) .* (h -> h + h * tanh(h)).(0.5f0 .* a .* q)
+```
+
+It takes 777 cycles for 1024 elements in place of 5160. For 131072 normally distributed `a`, `p`
+and `q` it was off by up to 0.4, where the values are up to 66 in magnitude, and by less than 0.07
+for 999 of 1000. Where `a .* q` is far below zero the value is close to zero, and the result may
+be a zero.
 
 Five things differ from the host:
 
