@@ -1327,7 +1327,7 @@ end
 
 The code of the tile kernel whose [`CorePlan`](@ref) has `key`, for the grid
 point with index `bid1` along the first axis and number `bid2` among the points of
-the others, in the program of a core: `words` holds the header of the stage,
+all others (`nt.bid(2)` in a kernel with two axes), in the program of a core: `words` holds the header of the stage,
 the handles are those of the core's streams, and `pool` the buffers of the core.
 """
 @intrinsic kernel_body!(key::Val, bid1::Int, bid2::Int, words::Tile, own::FifoHandle, shared::FifoHandle, out::FifoHandle, pool::Tile...)::Nothing
@@ -1543,8 +1543,9 @@ function fill_tile!(kc::KernelContext, block::IR.Block, op::RegionIR.Op, tile::P
     return nothing
 end
 
-# The index along an axis of the point with number `n` of all axes past the first (see
-# `split_dealt_axes!`). A core divides by a function, which is shorter for 32 bits without signs than for an `Int`.
+# The index along an axis of the point with number `n` of all axes past the first. `before` is the number
+# of points of the axes between the first and this one: 1 for the second axis, which then needs no division.
+# `points` is the extent of this axis, or 0 for the last axis, which needs no remainder. A core divides by a function, which is shorter for 32 bits without signs than for an `Int`.
 @inline function dealt_point(n::Int, before::Int, points::Int)
     along = before == 1 ? n - 1 : whole_times(n - 1, before)
     return points == 0 ? along + 1 : along - whole_times(along, points) * points + 1

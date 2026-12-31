@@ -34,7 +34,7 @@ A kernel's IR is Julia code with these operations in it:
 
 | kind | operands | attributes | result |
 |:--|:--|:--|:--|
-| `nputile.bid` | `axis` | | the grid point along `axis`, from 1 |
+| `nputile.bid` | `axis`, `points...` | | the grid point along `axis`, from 1; only in a kernel with more than two axes, those past the first have two numbers more, from which a core computes it (`split_dealt_axes!`) |
 | `nputile.num_blocks` | `axis` | | the points of the grid along `axis` |
 | `nputile.size` | `array`, `axis` | | the size of the array along `axis` |
 | `nputile.overlap` | `array`, `axis`, `length` | | the elements that the last tile of `length` along `axis` shares with the one before, 0 where a launch pads it |

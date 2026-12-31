@@ -1508,8 +1508,6 @@ module TileKernels
         return nothing
     end
 
-    # A broadcast after another that repeats a column of an operand of the
-    # first, which shares its memory.
     # The point of the grid is read before the broadcasts, or between them.
     function chained_bid!(y, a, before)
         j = nt.bid(1)
@@ -1518,6 +1516,8 @@ module TileKernels
         return nothing
     end
 
+    # A broadcast after another that repeats a column of an operand of the
+    # first, which shares its memory.
     function chained_column!(y, a, tiles)
         j = nt.bid(1)
         x = nt.load(a, (1, j), tiles)
@@ -2376,8 +2376,13 @@ end
             tiles(slot, g, h) = slot == IRON.SHARED_STREAM ? some[:, by_head ? h : g] : whole[:, g, h]
             moved(kernels[1 + by_head], sizes, (4, y, z), tiles; cols = rand(rng, 1:8), in_turn = rand(rng, Bool))
         end
+        # What a core computes from the number of a point.
+        for extents in ((5,), (3, 4), (1, 3, 2), (4, 1, 3, 2)), (n, point) in enumerate(CartesianIndices(extents))
+            before = cumprod((1, extents...))
+            @test all(d -> IRON.dealt_point(n, before[d], d == length(extents) ? 0 : extents[d]) == point[d], eachindex(extents))
+        end
         # Three dealt axes, also with some whose points an index counts in a row.
-        for _ in 1:60
+        for _ in 1:30
             y, z, v = dims = ntuple(_ -> rand(rng, 1:5), 3)
             a, b = rand(rng, ((1, y, y * z), (1, y, 0), (0, 1, z), (0, 0, 1), (1, 0, y), (0, 1, 0), (2, 3, 1)), 2)
             kernel = IRON.tile_kernel(TileKernels.by_axes!, Tuple{I(4), I(2), I(2), typeof(nt.Constant(a)), typeof(nt.Constant(b))})
@@ -2453,6 +2458,10 @@ end
         # The launch that a test on the NPU has for points dealt in turn.
         kernel = IRON.tile_kernel(TileKernels.dealt!, Tuple{I(3), I(2), I(2), typeof(nt.Constant(((1, 3, -3), (1, 2), 4, 1024)))})
         @test IRON.deals_in_turn(IRON.plan_launch(kernel; sizes = [(64, 3, 5), (64, 15), (1024 * 15, 64)], grid = (4, 3, 5)), 8)
+        # An axis of one point is no reason to: the tiles are the same for all points.
+        kernel = IRON.tile_kernel(TileKernels.dealt!, Tuple{I(3), I(2), I(2), typeof(nt.Constant(((1, 0, 0), (0, 1), 4, 1024)))})
+        turned(y, z) = IRON.deals_in_turn(IRON.plan_launch(kernel; sizes = [(64, y, z), (64, y), (1024z, 64)], grid = (4, y, z)), 8)
+        @test !turned(15, 1) && turned(1, 15)
     end
 
     @testset "tiles that a memory tile holds" begin

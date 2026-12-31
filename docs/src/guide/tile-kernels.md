@@ -143,11 +143,11 @@ every step of the compiler.
   `examples/tile_attention.jl` computes a head in each core.
 - **More axes** are dealt to the columns together with the second, the earlier
   ones counting fastest: a grid `(4, y, z)` is `(4, y * z)` with two indices for its
-  points. An index that counts both in a row is `(nt.bid(3) - 1) * Y + nt.bid(2)`,
-  where the constant `Y` is the extent `y` of the second axis: with a smaller one,
-  several points have the same tile. `examples/tile_fmha.jl` has the heads of queries that share their
-  keys along the second axis, the heads of keys along the third, and the batches
-  along the fourth.
+  points. An index that counts both in a row is
+  `(nt.bid(3) - 1) * Y + nt.bid(2)`, where the constant `Y` is the extent `y` of the
+  second axis: with a smaller one, several points have the same tile.
+  `examples/tile_fmha.jl` has the heads of queries that share their keys along the
+  second axis, the heads of keys along the third, and the batches along the fourth.
 - **Tiles must fit.** A core holds two buffers for each of its streams, each
   as large as the largest tile on the stream, and the tiles the kernel keeps.
   The report shows the total, and a launch that needs more than 64 KiB is an

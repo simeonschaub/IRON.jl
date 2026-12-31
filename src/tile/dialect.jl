@@ -24,7 +24,7 @@ when it is loaded.
 
 | Kind | Operands | Attributes | Result |
 |---|---|---|---|
-| `nputile.bid` | `axis`, `points...` | | the grid point's index along `axis`, from 1; in a kernel with more than two axes, those past the first have what it is computed from as `points` (see `split_dealt_axes!`) |
+| `nputile.bid` | `axis`, `points...` | | the grid point's index along `axis`, from 1; only in a kernel with more than two axes, those past the first have `before` and `points` as `points`, from which a core computes it (see `split_dealt_axes!`) |
 | `nputile.num_blocks` | `axis` | | the extent of the grid along `axis` |
 | `nputile.size` | `array`, `axis` | | the size of a host array along `axis` |
 | `nputile.overlap` | `array`, `axis`, `length` | | the elements that the last tile of `length` along `axis` of a host array shares with the one before, 0 where a launch pads it |
@@ -303,8 +303,7 @@ end
 
 # A column has the points of the axes past the first one after another, the earlier axes counting fastest.
 # In a kernel with more than two axes, give each `nt.bid` of those what a core computes it from and the
-# number of the point (see `dealt_point`): the points `before` it, those of the axes between the first and
-# its own, and the `points` of its own, or 0 for the last. A core is sent them only if it does. The code of
+# number of the point: `before` and `points` (see `dealt_point`). A core is sent them only if it does. The code of
 # other kernels stays as it is.
 function split_dealt_axes!(ir::RegionIR.IR)
     bids, axes = RegionIR.Op[], 0

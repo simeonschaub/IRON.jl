@@ -637,13 +637,14 @@ neighboring rounds are as fast or faster.
 """
 function deals_in_turn(plan::LaunchPlan, cols::Int)
     length(plan.reach) >= 2 && column_points(plan.reach) > cols || return false
+    dealt = filter(axis -> plan.reach[axis] > 1, 2:length(plan.reach))
     long, all = 0, 0
     for m in plan.mappings
         a = m.access
-        any(>=(2), m.axes) || continue
+        any(in(m.axes), dealt) || continue
         bytes = tile_bytes(a) * prod(m.trips; init = 1) * (1 in m.axes ? CORE_ROWS : 1)
         all += bytes
-        down = any(axis -> coefficient(a.index[1], GridAxis(axis)) != 0, 2:length(plan.reach))
+        down = any(axis -> coefficient(a.index[1], GridAxis(axis)) != 0, dealt)
         down && m.padded[1] * sizeof(a.eltype) >= LONG_COLUMN_BYTES && (long += bytes)
     end
     return LONG_COLUMN_SHARE * long >= all > 0
@@ -1470,7 +1471,7 @@ function header_words(design::TileDesign, stages::Vector{StageLaunch})
             continue
         end
         # A core counts the points of all axes past the first as those of one (see `dealt_point`).
-        dealt = length(grid) > 2 ? (first(grid), column_points(grid)) : grid
+        dealt = length(grid) == 1 ? grid : (first(grid), column_points(grid))
         for share in launch_shares(stage.plan; most = design.cols), r in 1:CORE_ROWS
             here, next = share_point(dealt, share, r, 0), share_point(dealt, share, r, 1)
             point(axis) = get(here, GridAxis(axis), 1)
