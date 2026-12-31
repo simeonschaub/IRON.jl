@@ -1604,7 +1604,8 @@ if npu_present()
 
         @testset "fused products of any size" begin
             IRON.empty_plans!()
-            for (M, K, N) in [(512, 784, 1024), (130, 700, 300), (100, 130, 77), (16, 64, 16), (33, 65, 127)]
+            # The last has rounds that are joined over the rows of cores, with a bias in each.
+            for (M, K, N) in [(512, 784, 1024), (130, 700, 300), (100, 130, 77), (16, 64, 16), (33, 65, 127), (3072, 128, 32)]
                 A, B, v = ints(M, K), ints(K, N), ints(M)
                 a, b, bias = NPUArray(A), NPUArray(B), NPUArray(v)
                 expected = max.(exact(A) * exact(B) .+ exact(v), 0)

@@ -495,7 +495,7 @@ design of their kernels: `most` is the most that the first round of a column
 of the array takes for one of the calls, each of which takes a buffer
 descriptor of a shim tile, and `parts` how many there are in all, with every
 round and column taken to be as the first, and rounds that one transfer moves counted once
-(see [`rounds_together`](@ref)). A tile that is less than an object
+(see [`rounds_together`](@ref), and [`rows_ahead!`](@ref) over rows). A tile that is less than an object
 of its stream is a part with another for its padding, and the tiles of a loop
 that are whole objects are one part together, and so are those of parts that
 recur in a round (see [`repeated_parts`](@ref)). `piece` is the most parts that
@@ -522,14 +522,20 @@ function launch_transfers(planning, calls::Vector{Vector{FusedStage}}, enough::I
         stage = StageLaunch(1, call.plan, Dict{Int, Int}(arg => b for (b, arg) in enumerate(arrays)), Dict{Int, Int}(arg => 0 for arg in arrays))
         shares = launch_shares(call.plan.reach; most = tile_columns(planning))
         share = first(shares)
-        taken, own = 0, 0
+        taken, own, runs = 0, 0, Int[]
         for slot in 1:3
             context = StreamContext(design, stage, slot, share, lengths, layout.filler)
             taken += try
                 listed = stream_parts(context; round = 0)
                 # What recurs in a round is listed once.
                 slot == OWN_STREAM && (own = length(listed))
-                slot == SHARED_STREAM ? sum(length ∘ first, repeated_parts(listed); init = 0) : length(listed)
+                if slot == SHARED_STREAM
+                    repeated = repeated_parts(listed)
+                    runs = map(last, repeated)
+                    sum(length ∘ first, repeated; init = 0)
+                else
+                    length(listed)
+                end
             catch e
                 # Tiles that no transfer moves this way: of no launch.
                 e isa KernelError || rethrow()
@@ -539,14 +545,19 @@ function launch_transfers(planning, calls::Vector{Vector{FusedStage}}, enough::I
         most = max(most, taken)
         # Where the rounds of a column are started one after the other, many of them are one transfer.
         turns = share.rounds
-        if !rows && turns > 1 && taken <= WHOLE_STAGE_PARTS < 1 + taken * turns
-            merged = rounds_together(design, (; share, context = slot -> StreamContext(design, stage, slot, share, lengths, layout.filler)), 0; all_checked = false)
-            merged === nothing || (turns = cld(turns, merged.count))
+        together = !rows || (taken - own <= COLUMN_ALONE_PARTS && joins_rounds(design.kept > 0, cld(own, ROUND_PARTS), runs))
+        if together && turns > 1 && taken <= WHOLE_STAGE_PARTS < 1 + taken * turns
+            column = (; share, context = slot -> StreamContext(design, stage, slot, share, lengths, layout.filler))
+            # The first round can have parts of its own: what follows its tile in an object may be from the array itself.
+            for alone in 0:1
+                merged = rounds_together(design, column, alone; all_checked = false)
+                merged === nothing || (turns = alone + cld(turns - alone, merged.count); break)
+            end
         end
         # Over rows, each row is sent its tiles once for all columns. Those of a stage
         # on all cores took no longer for being more parts.
         spread = written_kernel(call.kernel.f) === fused_spread_columns!
-        counted = rows ? (taken - own) * share.rounds * length(shares) + (spread ? 0 : own * CORE_ROWS * share.rounds) : taken * turns * length(shares)
+        counted = rows ? (taken - own) * turns * length(shares) + (spread ? 0 : own * CORE_ROWS * turns) : taken * turns * length(shares)
         parts += counted
         parts > enough && break
         if taken >= WHOLE_STAGE_PARTS && turns == share.rounds

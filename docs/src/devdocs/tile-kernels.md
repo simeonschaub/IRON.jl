@@ -405,6 +405,10 @@ are four shapes of sequence:
   Products of `Int8` of 4096 x 4096 x 4096 took 9.9 ms on NPU2 (Strix) this
   way, and 24.2 ms where each round waited for the one before it, both without
   tiles that a memory tile holds.
+  Rounds whose parts only move on by the same number of elements are one
+  transfer on each stream here too, up to 64 of them (results that the cores of
+  a column store block by block, or a bias next to the weights), unless a part is
+  sent more than once in a round.
 - Where a round has many parts on two streams, the transfers are made in the
   order in which the kernel loads and stores (`ordered_parts`). A transfer
   that is started needs only what was started before it, so the sequence can

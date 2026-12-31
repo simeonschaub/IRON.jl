@@ -469,6 +469,31 @@ module TileKernels
         return nothing
     end
 
+    # Two tiles of `y` for every core and point, which the cores of a column store in turn: a round is eight runs of
+    # 16 elements, not in the order of `y`. Each core loads a tile of weights and, before it in `w`, one of a bias.
+    function in_blocks!(y, x, w)
+        t = nt.load(x; index = (nt.bid(1), 1), shape = (16, 1)) .* nt.load(w; index = (2, nt.bid(2)), shape = (16, 1))
+        t = t .+ nt.load(w; index = (1, nt.bid(2)), shape = (16, 1))
+        for j in 1:2
+            nt.store(y; index = (j, nt.bid(1), nt.bid(2)), tile = reshape(t .+ j, (16, 1, 1)))
+        end
+        return nothing
+    end
+
+    # The same with the tile of `w` in the column `place(p)`, which is loaded `again` times, and the `tiles` of a row.
+    function by_places!(y, x, w, place, again::Int, tiles::Tuple)
+        r, p = nt.bid(1), nt.bid(2)
+        t = nt.load(w; index = (1, place(p)), shape = (16, 1))
+        for _ in 2:again
+            t = t .+ nt.load(w; index = (1, place(p)), shape = (16, 1))
+        end
+        t = foldl((t, i) -> t .+ nt.load(x; index = (i, r), shape = (16, 1)), tiles; init = t)
+        for j in 1:2
+            nt.store(y; index = (j, r, p), tile = reshape(j == 1 ? t : t .+ t, (16, 1, 1)))
+        end
+        return nothing
+    end
+
     # Remainders and choices that are not of the points of the grid alone.
     function other_index!(y, x, n::Int)
         for j in 1:8
@@ -2512,12 +2537,12 @@ end
         end
         # Rounds with the same parts, each a step further, are one transfer that is run again
         # for each of them, up to 64 times. A buffer descriptor steps forwards only, and less than
-        # 2^20 words: the 4 tiles of a round in columns of 32768 `Float32` are more.
+        # 2^20 words: the 4 tiles of a round in columns of 65536 `BFloat16` are more.
         with_tiles(f, n) = IRON.tile_kernel(f, Tuple{ntuple(_ -> A(2), n)..., typeof(nt.Constant((16, 12)))})
         pieces, backwards = with_tiles(TileKernels.pieces!, 3), with_tiles(TileKernels.backwards!, 2)
         for (kernel, rows, points, counts) in [
                 (pieces, 16, 1, []), (pieces, 16, 64, [2]), (pieces, 16, 2048, [64]), (pieces, 16, 2112, [64, 2]),
-                (pieces, 16, 4490, [64, 64, 13]), (pieces, 32768, 2112, []), (backwards, 16, 2112, []),
+                (pieces, 16, 4490, [64, 64, 13]), (pieces, 32768, 2112, [64, 2]), (pieces, 65536, 2112, []), (backwards, 16, 2112, []),
             ]
             design, n = IRON.kernels_design([kernel]), length(kernel.arrays)
             plan = IRON.plan_launch(kernel; sizes = fill((rows, 12 * points), n), grid = (points,), reach = IRON.grid_reach((points,)))
@@ -2719,7 +2744,7 @@ end
             e + again * op.steps[i] for op in sequence if op isa IRON.Transfer && op.endpoint.fifo.name == name
                 for again in 0:(op.repeat - 1) for (i, (b, p)) in enumerate(op.parts) if b == a for e in elements(p)
         ]
-        function program(kernel, sizes, grid; integers = (), options...)
+        function program(kernel, sizes, grid; integers = (), T = Int32, options...)
             design = IRON.kernels_design([kernel]; options = IRON.TileOptions(; options...))
             plan = IRON.plan_launch(kernel; sizes, grid, integers)
             lengths = fill(IRON.header_layout(design, 1).length, IRON.TILE_BUFFERS)
@@ -2727,8 +2752,13 @@ end
             shims = Dict(string(name, c) => c - 1 for name in ("own_in", "shared_in", "out_out") for c in 1:8)
             foreach(r -> shims["row_in$r"] = IRON.row_column(r, design.cols) - 1, 1:4)
             stage = IRON.StageLaunch(1, plan, Dict(a => a for a in 1:3), Dict(a => 0 for a in 1:3))
-            types = Type[fill(Int32, IRON.TILE_BUFFERS)...]
-            return design, plan, IRON.launch_program(design, [stage], lengths, types; stack = 1024, shims).runtime.sequence
+            made = IRON.launch_program(design, [stage], lengths, Type[fill(T, IRON.TILE_BUFFERS)...]; stack = 1024, shims)
+            sequence = made.runtime.sequence
+            # A shim DMA takes every part and how far it steps.
+            for op in sequence
+                op isa IRON.Transfer && foreach(i -> IRON.transfer_bd(made, op, op.parts[i], op.steps[i]), eachindex(op.parts))
+            end
+            return design, plan, sequence
         end
         rng, over_rows, in_turn = Xoshiro(5), 0, 0
         for _ in 1:40
@@ -2761,6 +2791,50 @@ end
             divided = IRON.tile_kernel(TileKernels.by_divisions!, Tuple{I(4), I(2), I(2), constants(G * k, G, b)...})
             transfers(sequence) = [(op.endpoint.fifo.name, op.repeat, op.steps, [(a, p.offset, p.dims) for (a, p) in op.parts]) for op in sequence if op isa IRON.Transfer]
             @test transfers(last(program(divided, sizes, (4, G * k * B)))) == transfers(last(program(with_axes, sizes, (4, dims...))))
+        end
+        # Results that no transfer moves for all rounds at once: one moves those of up to 64 rounds, each a step further.
+        for (points, transfers) in ((9, 1), (515, 2), (2100, 6))
+            kernel = IRON.tile_kernel(TileKernels.in_blocks!, Tuple{I(3), I(2), I(2)})
+            sizes = [(32, 4, points), (64, 1), (32, points)]
+            Y, X, W = (LinearIndices(s) .- 1 for s in sizes)
+            design, plan, sequence = program(kernel, sizes, (4, points); rows = true)
+            @test design.rows
+            shares = IRON.launch_shares(plan; most = design.cols)
+            rounds = maximum(share -> share.rounds, shares)
+            for share in shares
+                own = range(share.base + 1; step = share.step, length = share.rounds)
+                @test moved(sequence, "out_out$(share.column)", 1) == [e for p in own for j in 1:2 for r in 1:4 for e in Y[(16j - 15):16j, r, p]]
+                @test moved(sequence, "shared_in$(share.column)", 3) == vec(W[[17:32; 1:16], own])
+            end
+            @test all(r -> moved(sequence, "row_in$r", 2) == repeat((16r - 16):(16r - 1), rounds), 1:4)
+            # The last round is alone where only some columns have it.
+            @test count(op -> op isa IRON.Transfer && op.endpoint.fifo.name == "out_out1", sequence) == transfers
+        end
+        # Rounds are joined with nothing on the streams of the rows, and not where a tile is sent again in a round, where the
+        # tiles of a row are several transfers or where a round is before the one that it follows. A shim DMA steps by up to
+        # 2^20 words of 4 bytes, here from a column of `w` to the next.
+        by_places(place, again, tiles; T = Int32) = IRON.tile_kernel(
+            TileKernels.by_places!, Tuple{nt.TileArray{T, 3}, nt.TileArray{T, 2}, nt.TileArray{T, 2}, typeof(place), typeof(nt.Constant(again)), typeof(nt.Constant(tiles))},
+        )
+        apart = (1, 3, 6, 10, 15, 21, 28, 36, 45, 55)
+        for (place, again, tiles, T, R, joined) in [
+                (identity, 1, (1,), Int32, 16, true), (identity, 1, (), Int32, 16, true), (identity, 2, (1,), Int32, 16, false),
+                (identity, 1, apart, Int32, 16, false), (p -> 516 - p, 1, (1,), Int32, 16, false),
+                (identity, 1, (1,), Int32, 2^20, true), (identity, 1, (1,), Int32, 2^20 + 16, false),
+                (identity, 1, (1,), Int16, 2^21, true), (identity, 1, (1,), Int64, 2^19, true), (identity, 1, (1,), Int64, 2^20, false),
+            ]
+            points = 515
+            design, plan, sequence = program(by_places(place, again, tiles; T), [(32, 4, points), (16 * 55, 4), (R, points)], (4, points); T, rows = true)
+            @test design.rows
+            @test any(op -> op isa IRON.Transfer && op.endpoint.fifo.name == "shared_in1" && any(>(0), op.steps), sequence) == joined
+            shares = IRON.launch_shares(plan; most = design.cols)
+            for share in shares
+                own = range(share.base + 1; step = share.step, length = share.rounds)
+                @test moved(sequence, "shared_in$(share.column)", 3) == [R * (place(p) - 1) + e for p in own for _ in 1:again for e in 0:15]
+                @test moved(sequence, "out_out$(share.column)", 1) == [128 * (p - 1) + 32 * (r - 1) + 16 * (j - 1) + e for p in own for j in 1:2 for r in 1:4 for e in 0:15]
+            end
+            rounds = maximum(share -> share.rounds, shares)
+            @test all(r -> moved(sequence, "row_in$r", 2) == [880 * (r - 1) + 16 * (i - 1) + e for _ in 1:rounds for i in tiles for e in 0:15], 1:4)
         end
         # Loops that run a different number of times in every iteration of another.
         for bounds in TileKernels.TRIANGLES, (M, K, points) in ((5, 5, 3), (3, 6, 11), (1, 1, 1)), alone in (false, true), columns in (3, 8)
@@ -4459,6 +4533,25 @@ if npu_present()
             for shift in (0, 40, 64)
                 quiet(() -> @npu grid = (4,) TileKernels.doubled!(y, x, shift, nt.Constant((64, 16))))
                 @test Array(y) == BFloat16.(2 .* Float32.(X[:, (1:64) .+ shift]))
+            end
+            # Rounds that one transfer moves, up to 64 of them, and a last one that only some columns have.
+            for points in (9, 515, 2100)
+                X, W = Int32.(rand(rng, -4:4, 64, 1)), Int32.(rand(rng, -4:4, 32, points))
+                y, x, w = NPUArray(fill(Int32(99), 32, 4, points)), NPUArray(X), NPUArray(W)
+                quiet(() -> @npu grid = (4, points) TileKernels.in_blocks!(y, x, w))
+                @test Array(y) == [X[16r - 16 + mod1(e, 16), 1] * W[16 + mod1(e, 16), p] + W[mod1(e, 16), p] + cld(e, 16) for e in 1:32, r in 1:4, p in 1:points]
+            end
+            # Nothing on the streams of the rows, a tile of weights that is sent again, tiles of a row in several transfers,
+            # and rounds that are the most words apart that a shim DMA steps by.
+            for (place, again, tiles, T, R, columns, points) in [
+                    (identity, 1, (), Int32, 16, 515, 515), (identity, 2, (1,), Int32, 16, 515, 515),
+                    (identity, 1, (1, 3, 6, 10, 15, 21, 28, 36, 45, 55), Int32, 16, 515, 515), (p -> mod1(p, 16), 1, (1,), Int16, 2^21, 16, 128),
+                ]
+                X, W = T.(rand(rng, -4:4, 16 * 55, 4)), rand(rng, T.(-4:4), R, columns)
+                y, x, w = NPUArray(fill(T(99), 32, 4, points)), NPUArray(X), NPUArray(W)
+                quiet(() -> @npu grid = (4, points) TileKernels.by_places!(y, x, w, place, nt.Constant(again), nt.Constant(tiles)))
+                sums = [again * W[e, place(p)] + sum(i -> X[16i - 16 + e, r], tiles; init = 0) for e in 1:16, r in 1:4, p in 1:points]
+                @test Array(y) == [sums; 2 .* sums]
             end
             # Code at several places in the kernel, which a core has once if it is the same.
             for last in (2, 3), groups in 1:5

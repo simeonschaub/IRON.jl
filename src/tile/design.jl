@@ -1197,28 +1197,42 @@ of a tile that is stored in pieces, then has as many transfers as one with few.
 function rounds_together(design::TileDesign, column, round::Int; all_checked::Bool = true)
     most = min(column.share.rounds - round, MOST_STEPS)
     most > 1 || return nothing
-    parts_of(t) = [stream_parts(column.context(slot); round = t) for slot in 1:3]
+    contexts = [column.context(slot) for slot in 1:3]
+    parts_of(t) = [stream_parts(context; round = t) for context in contexts]
     parts = parts_of(round)
     sum(length, parts) <= WHOLE_STAGE_PARTS || return nothing
-    # How far the parts of round `t` are from those of `round`.
-    function steps_to(t)
-        next = parts_of(t)
-        map(length, next) == map(length, parts) || return nothing
-        apart = [zeros(Int, length(some)) for some in parts]
-        for slot in 1:3, (i, ((b, p), (c, q))) in enumerate(zip(parts[slot], next[slot]))
-            b == c && p.dims == q.dims || return nothing
-            apart[slot][i] = q.offset - p.offset
-        end
-        return apart
-    end
-    steps = steps_to(round + 1)
-    steps === nothing && return nothing
-    all(some -> all(s -> 0 <= s <= SHIM_DMA.max_stride, some), steps) || return nothing
+    count, steps = steady_rounds(k -> steps_between(parts, parts_of(round + k)), most, longest_step(first(contexts).stage); all_checked)
+    count == 1 && return nothing
+    return (; ordered = false, transfers = Any[(slot, parts[slot], false, steps[slot]) for slot in 1:3 if !isempty(parts[slot])], count)
+end
+
+# Whether one transfer on each stream of a design over rows can move many rounds, if these are alike: every
+# transfer of the columns runs once in a round, as `runs` says, as one that steps runs its parts once each time. What
+# a row is sent in a round is at most one transfer: several `row_pieces` would follow each other in the wrong
+# order. Memory tiles that keep what they are sent (`kept`) count the transfers of a round.
+joins_rounds(kept::Bool, row_pieces::Int, runs) = !kept && row_pieces <= 1 && all(==(1), runs)
+
+# How far each part of the transfers `next` is from that of `parts`, or `nothing` if they differ in more than that.
+function steps_between(parts, next)
+    shape(some) = [(b, p.dims) for (b, p) in some]
+    map(shape, parts) == map(shape, next) || return nothing
+    return [Int[q.offset - p.offset for ((_, p), (_, q)) in zip(some, others)] for (some, others) in zip(parts, next)]
+end
+
+# The most elements that a part of a transfer of `stage` can go on by each time: a shim DMA counts 32-bit words.
+longest_step(stage::StageLaunch) = 4 * SHIM_DMA.max_stride ÷ maximum(m -> sizeof(m.access.eltype), stage.plan.mappings)
+
+# How many rounds, of `most`, one transfer on each stream can move, and how much further its parts are each
+# time, at most `longest` elements. `steps_to(k)` are the steps from the first of them to the one `k` after it
+# (see `steps_between`).
+function steady_rounds(steps_to, most::Int, longest::Int; all_checked::Bool = true)
+    steps = most > 1 ? steps_to(1) : nothing
+    (steps !== nothing && all(some -> all(s -> 0 <= s <= longest, some), steps)) || return 1, nothing
     count = all_checked ? 2 : most
-    while count < most && steps_to(round + count) == count .* steps
+    while count < most && steps_to(count) == count .* steps
         count += 1
     end
-    return (; ordered = false, transfers = Any[(slot, parts[slot], false, steps[slot]) for slot in 1:3 if !isempty(parts[slot])], count)
+    return count, steps
 end
 
 """
@@ -1828,7 +1842,12 @@ before, as with results whose last tiles overlap others. All that a column is se
 parts that recur as one transfer that runs as often, and then the tiles of the
 rows, `ROUND_PARTS` parts at a time. The cores take those as soon as every row
 has them, so the sequence waits for the oldest where the next needs its buffer
-descriptors.
+descriptors. Rounds with the same parts, each moved on by the same number of
+elements, are one transfer on each stream, up to `MOST_STEPS` of them, as the
+sequence takes longer to start the transfers of a round than the cores take for
+a small tile. They are not joined where a column is sent a part more than once in
+a round, where the tiles of a row are several transfers, or where the memory
+tiles keep what a column shares (see `joins_rounds`).
 """
 function rows_ahead!(issue, descriptors, issued, design::TileDesign, stage::StageLaunch, f, shares, lengths::Vector{Int}, filler::Int, rt::Runtime)
     columns = round_transfers(design, stage, shares, lengths, filler)
@@ -1843,18 +1862,28 @@ function rows_ahead!(issue, descriptors, issued, design::TileDesign, stage::Stag
     running = Vector{Transfer}[]
     queued = [headers(f.own_in[r]) for r in 1:CORE_ROWS]
     before = reduce(vcat, map(headers, f.shared_in))
-    for round in columns
+    # What the columns start in every round: an endpoint, its parts and how often they run.
+    rounds = map(columns) do round
+        sent = [(; endpoint = producer(f.shared_in[c.column]), parts, times) for c in round for (parts, times) in c.shared]
+        return [sent; [(; endpoint = consumer(f.out_out[c.column]), parts = c.out, times = 1) for c in round if !isempty(c.out)]]
+    end
+    joins = joins_rounds(design.kept > 0, length(first(rows)), (x.times for round in rounds for x in round))
+    # How far the parts of round `u` are from those of round `t`, or `nothing` if they are not of the same columns.
+    steps(t, u) = map(x -> x.endpoint, rounds[u]) == map(x -> x.endpoint, rounds[t]) ?
+        steps_between(map(x -> x.parts, rounds[t]), map(x -> x.parts, rounds[u])) : nothing
+    t = 1
+    while t <= length(rounds)
+        most = joins ? min(length(rounds) - t + 1, MOST_STEPS) : 1
+        count, apart = steady_rounds(k -> steps(t, t + k), most, longest_step(stage))
         length(running) >= ahead && foreach(x -> retire!(descriptors, rt, x), popfirst!(running))
-        started = Transfer[]
-        for (; column, shared, out) in round
-            append!(started, (issue(producer(f.shared_in[column]), parts; repeat) for (parts, repeat) in shared))
-            isempty(out) || push!(started, issue(consumer(f.out_out[column]), out))
+        started = map(enumerate(rounds[t])) do (n, x)
+            issue(x.endpoint, x.parts; repeat = x.times * count, steps = count == 1 ? zeros(Int, length(x.parts)) : apart[n])
         end
         isempty(running) && prepend!(started, before)
         for piece in eachindex(first(rows))
             for (r, row) in enumerate(rows)
                 length(queued[r]) >= QUEUED_ROUNDS && retire!(descriptors, rt, popfirst!(queued[r]))
-                push!(queued[r], issue(producer(f.own_in[r]), Pair{Int, Any}[row[piece]...]))
+                push!(queued[r], issue(producer(f.own_in[r]), Pair{Int, Any}[row[piece]...]; repeat = count))
             end
             ready!(descriptors, Transfer[last(q) for q in queued])
             append!(issued, (last(q) for q in queued))
@@ -1863,6 +1892,7 @@ function rows_ahead!(issue, descriptors, issued, design::TileDesign, stage::Stag
         ready!(descriptors, started)
         push!(running, started)
         append!(issued, filter(x -> !(x in before), started))
+        t += count
     end
     return true
 end
