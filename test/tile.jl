@@ -261,9 +261,10 @@ module TileKernels
         return nothing
     end
 
-    # An insert into a tile that is used afterwards, which is left as it is.
+    # An insert into a tile that is used afterwards, which is left as it is. The tile is doubled so that a core
+    # has one: tiles that are only widened are read where they come from.
     function kept_insert!(y1, y2, x)
-        t = Float32.(nt.load(x, (1, 1), (16, 32)))
+        t = 2 .* Float32.(nt.load(x, (1, 1), (16, 32)))
         u = nt.insert(t, (1, 2), zeros(Float32, 16, 16))
         nt.store(y2, (1, 1), BFloat16.(u))
         nt.store(y1, (1, 1), BFloat16.(t))
@@ -1445,6 +1446,23 @@ module TileKernels
         nt.store(y, (1, j), f(nt.load(a, (1, j), tiles), nt.load(b, (1, j), tiles)))
         return nothing
     end
+    # Functions for it that widen a tile once and use it twice: as it is, by another shape, and with a number added.
+    by_its_sum(a, b) = (x = Float32.(a); BFloat16.(x .* sum(x)))
+    by_its_sum_flat(a, b) = (x = Float32.(a); reshape(BFloat16.(reshape(x, 256, 1) .* sum(x)), 64, 4))
+    by_its_sum_shifted(a, b) = (x = Float32.(a) .+ 1.0f0; BFloat16.(x .* sum(x)))
+    # The part of `x` that is used is not the first; a tile is made from `a` before `x` is used again; `a` itself
+    # is changed before.
+    by_its_sum_in_part(a, b) = (x = Float32.(a); nt.insert(a, (1, 2), BFloat16.(nt.extract(x, (1, 2), (64, 2)) .* sum(x))))
+    by_its_sum_after(a, b) = (x = Float32.(a); c = nt.insert(a, (1, 1), nt.extract(b, (1, 1), (64, 2))); BFloat16.(x .* sum(x) .+ Float32.(c)))
+    by_its_sum_changed(a, b) = (x = Float32.(a); a .= a .+ b; BFloat16.(x .* sum(x) .+ Float32.(a)))
+    # Two that are given a tile as an argument, which no kernel can be.
+    function widened_into!(x, t)
+        for i in 1:16:64
+            IRON.vstore!(IRON.Vec{16, Float32}(IRON.vload(IRON.Vec{16, BFloat16}, t, i)), x, i)
+        end
+        return nothing
+    end
+    scaled_argument!(y, t) = (nt.store(y, (1, 1), by_its_sum(t, t)); nothing)
     # The same with several vectors in an iteration of its loops.
     function unrolled_broadcast_of!(y, a, b, f, tiles)
         nt.@compiler_options unroll = true
@@ -3155,6 +3173,35 @@ end
         @test sums((16, 8)) == 4 && sums((16, 9)) == 5
     end
 
+    @testset "lanes that are widened where they are used" begin
+        # Whether a core has a widened tile of `shape`, and the products of its code.
+        function made(f, shape = (64, 4))
+            A = nt.TileArray{BFloat16, 2}
+            kernel = IRON.tile_kernel(TileKernels.broadcast_of!, Tuple{A, A, A, typeof(nt.Constant(f)), typeof(nt.Constant(shape))})
+            widened = false
+            IRON.RegionIR.walk(kernel.ir) do op
+                string(IRON.RegionIR.kind(kernel.ir, op)) == "nputile.tile" || return
+                T = IRON.RegionIR.type(kernel.ir, IRON.RegionIR.result(kernel.ir, op))
+                widened |= eltype(T) === Float32 && length(T) == prod(shape)
+            end
+            core = first(split(generate_mlir(IRON.canonical_program(IRON.kernels_design([kernel]))), "aie.end"))
+            return widened, count("vector.fma", core)
+        end
+        # Three multiply-accumulates for the product with the sum, not eight, for a tile of another shape too.
+        @test made(TileKernels.by_its_sum) == made(TileKernels.by_its_sum_flat) == (false, 3)
+        # A tile of one vector is widened outside of a loop. The sum has tiles of that size too.
+        @test last(made(TileKernels.by_its_sum, (16, 1))) == 3
+        # A sum is no widened lane.
+        @test made(TileKernels.by_its_sum_shifted) == (true, 8)
+        # The widened tile stays if the other one is changed before it is used again.
+        @test first(made(TileKernels.by_its_sum_changed)) && !first(made(TileKernels.by_its_sum_after))
+        # Tiles as arguments of a kernel are an error that says so.
+        given = Tuple{nt.Tile{Float32, Tuple{64}}, nt.Tile{BFloat16, Tuple{64}}}
+        @test occursin("argument 1 is a", kernel_error(() -> IRON.tile_kernel(TileKernels.widened_into!, given)))
+        given = Tuple{nt.TileArray{BFloat16, 2}, nt.Tile{BFloat16, Tuple{64, 1}}}
+        @test occursin("argument 2 is a", kernel_error(() -> IRON.tile_kernel(TileKernels.scaled_argument!, given)))
+    end
+
     @testset "the options of a kernel" begin
         for given in (:(copies = 4), :(unroll = 4), :(unroll = flag), :unroll)
             @test_throws "`unroll = ...` with a `Bool`" macroexpand(TileKernels, :(nt.@compiler_options $given))
@@ -4464,7 +4511,7 @@ if npu_present()
                 @test Array(y) == expected
                 y1, y2 = NPUArray{BFloat16}(undef, 16, 32), NPUArray{BFloat16}(undef, 16, 32)
                 quiet(() -> @npu grid = (1,) TileKernels.kept_insert!(y1, y2, NPUArray(x[:, 1:32])))
-                @test Array(y1) == x[:, 1:32] && Array(y2) == hcat(x[:, 1:16], zeros(BFloat16, 16, 16))
+                @test Array(y1) == 2 .* x[:, 1:32] && Array(y2) == hcat(2 .* x[:, 1:16], zeros(BFloat16, 16, 16))
             end
             # Sums of `Int8` in blocks, and every use of them.
             let (M, K, N) = (64, 64, 32)
@@ -4677,6 +4724,23 @@ if npu_present()
                 y, a, b = NPUArray{T}(undef, 64, 64), NPUArray(A), NPUArray(B)
                 quiet(() -> @npu grid = (4,) TileKernels.broadcast_of!(y, a, b, nt.Constant(f), nt.Constant((64, 16))))
                 @test Array(y) == (f === TileKernels.scaled_sum ? BFloat16.(Float32.(A) .* 0.5f0 .+ Float32.(B)) : f(A, B))
+            end
+        end
+
+        @testset "lanes that are widened where they are used" begin
+            # The products are exact, and rounded once.
+            A, B = BFloat16.(rand(rng, -9:9, 64, 4)), BFloat16.(rand(rng, -9:9, 64, 4))
+            y, a, b = NPUArray{BFloat16}(undef, 64, 16), NPUArray(repeat(A, 1, 4)), NPUArray(repeat(B, 1, 4))
+            X = Float32.(A)
+            product = BFloat16.(X .* sum(X))
+            for (f, right) in (
+                    TileKernels.by_its_sum => product, TileKernels.by_its_sum_flat => product,
+                    TileKernels.by_its_sum_in_part => [A[:, 1:2] product[:, 3:4]],
+                    TileKernels.by_its_sum_after => BFloat16.(X .* sum(X) .+ Float32.([B[:, 1:2] A[:, 3:4]])),
+                    TileKernels.by_its_sum_changed => BFloat16.(X .* sum(X) .+ (X .+ Float32.(B))),
+                )
+                quiet(() -> @npu grid = (4,) TileKernels.broadcast_of!(y, a, b, nt.Constant(f), nt.Constant((64, 4))))
+                @test Array(y) == repeat(right, 1, 4)
             end
         end
 

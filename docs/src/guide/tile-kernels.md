@@ -331,6 +331,21 @@ can start from `fill(true, dims...)`, and load and store arrays of `Bool` like a
 What a core has to keep or move of a mask takes a byte for each element. A mask that only the
 next broadcasts read is not kept.
 
+**A widened tile takes no memory.** With `x = Float32.(t)` of a tile of
+`BFloat16`, a core makes no tile `x`, also where the lines that use `x` are not
+one loop:
+
+```julia
+x = Float32.(t)
+y = BFloat16.(x .* IRON.inverse_sqrt(sum(x .* x)))
+```
+
+Both lines load the lanes of `t` and widen them, and a product with lanes that
+were `BFloat16` is a fast one: three multiply-accumulates with a `Float32`, not
+eight. A core has the tile `x` if something else than a broadcast or a reduction
+uses it, if the tile `t` is changed before `x` is used again, or if a loop makes
+its next `t` from `x`.
+
 **A short loop computes four vectors at a time.** A core waits several cycles
 for a vector it loads, so a loop that loads, adds and stores one vector in an
 iteration takes 11 cycles for it. Where the body of a broadcast is short, a
