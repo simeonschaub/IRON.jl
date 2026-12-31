@@ -1928,23 +1928,25 @@ function launch_program(
                 ctx = StreamContext(design, stage, OWN_STREAM, FIRST_ROUND, lengths, layout.filler, r)
                 push!(row_parts, stream_parts(ctx; round = 0))
             end
+            most = maximum(share -> share.rounds, shares)
             whole_rows = all(1:design.cols) do c
-                parts = 0
+                parts = held = 0      # `held` are their descriptors: one for every 256 times that a part is sent
                 for share in shares
                     share.column == c || continue
                     shared, out = map(slot -> stream_parts(StreamContext(design, stage, slot, share, lengths, layout.filler)), (SHARED_STREAM, OUT_STREAM))
-                    parts += sum(length ∘ first, repeated_parts(shared, sent_again(stage, share)); init = 0) + length(out)
+                    repeated = repeated_parts(shared, sent_again(stage, share))
+                    parts += sum(length ∘ first, repeated; init = 0) + length(out)
+                    held += repeated_descriptors(repeated) + length(out)
                 end
                 r = findfirst(r -> row_column(r, design.cols) == c, 1:CORE_ROWS)
-                row = r === nothing ? 0 : 1 + length(row_parts[r])
-                return 1 + parts <= WHOLE_STAGE_PARTS && 1 + parts + row <= SHIM_DESCRIPTORS
+                row = r === nothing ? 0 : 1 + repeated_descriptors([(row_parts[r], most)])
+                return 1 + parts <= WHOLE_STAGE_PARTS && 1 + held + row <= SHIM_DESCRIPTORS
             end
             # Memory tiles that keep what they are sent have a round at a time to queue.
             whole_rows &= design.kept == 0
             # The header of each row, then the tiles of a round as often as the
             # most rounds, or a round at a time with those of the columns (see
             # `rows_by_round!`).
-            most = maximum(share -> share.rounds, shares)
             for r in 1:CORE_ROWS
                 start, len = header_part(design, index, r)
                 head = TILE_HEADER_BUFFER => AccessPattern(start, [(len, 1)])

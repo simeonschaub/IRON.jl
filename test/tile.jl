@@ -2768,6 +2768,14 @@ end
             rounds = maximum(share -> share.rounds, shares)
             design.rows && @test all(r -> moved(sequence, "row_in$r", 2) == repeat([e for (i, k) in pairs for e in X[(16k - 15):16k, r]], rounds), 1:4)
         end
+        # A channel repeats a transfer 256 times at most, and a tile that is sent in each of more rounds takes
+        # a descriptor for every 256. Where these are too many, the rounds are sent one after another.
+        for rounds in (1500, 1800, 4100)
+            kernel = IRON.tile_kernel(TileKernels.triangle!, Tuple{I(2), I(2), I(2), typeof(first(TileKernels.TRIANGLES)), typeof(nt.Constant(true))})
+            design, _, sequence = program(kernel, [(16, 32rounds), (16, 4), (16, 2)], (4, 8rounds); rows = true, columns = 8)
+            @test design.rows && all(r -> moved(sequence, "row_in$r", 2) == repeat((16r - 16):(16r - 1), rounds), 1:4)
+            @test all(c -> moved(sequence, "shared_in$c", 3) == repeat(0:15, rounds), 1:8)
+        end
         kernel = IRON.tile_kernel(TileKernels.pyramid!, Tuple{I(2), I(2), I(2)})
         for K in 2:5
             X, W = LinearIndices((16K, 8)) .- 1, LinearIndices((16K, K)) .- 1
