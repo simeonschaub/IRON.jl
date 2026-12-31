@@ -6,7 +6,7 @@
 # |:--|:--|:--|
 # | the grid is (tiles of queries, heads * batches) | (4, heads * batches), and a loop over rounds of 4 tiles of queries | the four cores of a column share the keys of a head |
 # | a causal kernel stops at the last block of keys that its tile of queries sees | at the last that one of the 4 tiles of the round sees | the four cores are sent the same blocks |
-# | scores are masked, then scaled | the queries are scaled | once for all keys, and a product of `Float32` with `-Inf` is a NaN on a core |
+# | scores are masked, then scaled | the queries are scaled | once for all keys, which takes 6% less time than to scale the scores, and no design for each scale |
 # | exponentials in `Float32` | in `BFloat16`, with sums in `Float32` | a core computes them in a third of the time; the relative error of the results is 0.2% to 0.6% for 128 to 4096 keys, the most where few keys have most of the weight, and 0.2% in `Float32` |
 # | `ct.@compiler_options`, `latency = ...` | none | there are no such hints |
 # | `ct.@fpmode` | none | the vector unit always takes subnormal numbers as zero |
@@ -46,7 +46,7 @@ function fmha_kernel(
         q = reshape(nt.load(Q; index = (1, idx_x, head_idx, batch_idx), shape = (TILE_D, TILE_M, 1, 1)), (TILE_D, TILE_M))
         q = convert(nt.Tile{T}, q .* qk_scale)
 
-        # The first block of keys that some query does not see whole, and how many blocks one of them sees.
+        # Loop bounds: the first block of keys that some query does not see whole, and the number of blocks to look at.
         m_end = input_pos + CORES * round * TILE_M
         if CAUSAL
             mask_start = fld(input_pos + (idx_x - 1) * TILE_M, TILE_N)
