@@ -32,7 +32,7 @@ struct LaunchValue <: IndexVariable
     value::RegionIR.Value
 end
 
-"A value computed from `nt.bid(axis)`, but not as a sum of its multiples: `cld(nt.bid(2), n)` (see [`split_points`](@ref))."
+"A value computed from `nt.bid(axis)` and launch values otherwise than as a sum of multiples: `cld(nt.bid(2), n)` (see [`split_points`](@ref))."
 struct PointValue <: IndexVariable
     value::RegionIR.Value
     axis::Int
@@ -144,8 +144,10 @@ struct TileView
     # Whether it is only read. The cores compute points past the end of a small grid
     # (see `grid_reach`), whose results nothing takes: these may read anything.
     read::Bool
+    # The conditions known to a launch that it is under, the outermost first, and what each has to be.
+    under::Vector{Pair{RegionIR.Value, Bool}}
 end
-TileView(offset::Affine, length::Int, within::Int, line::String; read::Bool = false) = TileView(offset, length, within, line, read)
+TileView(offset::Affine, length::Int, within::Int, line::String, under; read::Bool = false) = TileView(offset, length, within, line, read, under)
 
 # The loads and stores of a kernel in the order it makes them, as a tree: the
 # accesses of a loop are in a `LoopNode`, and those under a condition that is
@@ -254,6 +256,18 @@ what is computed from one is computed by them.
 """
 launch_known(r::KernelReader, o) = known_along(r, o) == Int[]
 
+# The conditions around `op` that are known when a launch starts, the outermost first, and what each is where `op` runs.
+function conditions(r::KernelReader, op::RegionIR.Op)
+    ir, found = r.ir, Pair{RegionIR.Value, Bool}[]
+    region = parent(ir, op)
+    while (around = RegionIR.owner(ir, region)) !== nothing
+        cond = RegionIR.kind(ir, around) == k"core.if" ? RegionIR.operand(ir, around, :cond) : nothing
+        cond isa RegionIR.Value && launch_known(r, cond) && pushfirst!(found, cond => region == first(RegionIR.regions(ir, around)))
+        region = parent(ir, around)
+    end
+    return found
+end
+
 # The grid axes whose `nt.bid`s `o` is computed from, if it is from nothing else that is not known
 # when a launch starts, or `nothing`.
 function known_along(r::KernelReader, o)
@@ -310,8 +324,10 @@ function affine(r::KernelReader, o)
     end
     return get!(r.affine, o) do
         a, T, along = affine_value(r, o), RegionIR.type(r.ir, o), known_along(r, o)
-        # What is computed in another way from one `nt.bid` past the first, a launch reads as a sum.
-        (a isa String && T isa Type && T <: Integer && along !== nothing && length(along) == 1 && only(along) >= 2) || return a
+        # What is computed in another way from one `nt.bid` past the first, a launch reads as a sum. That is of the
+        # whole number: `cld(n, d)` is `n ÷ d` and one more in some places, neither of which is the sum that it is.
+        (T isa Type && T <: Integer && along !== nothing && length(along) == 1 && only(along) >= 2) || return a
+        a isa String || any(v -> v isa PointValue, keys(a.terms)) || return a
         r.axes = max(r.axes, only(along))
         return Affine(PointValue(o, only(along)))
     end
@@ -411,21 +427,6 @@ function padding_value(::Type{BFloat16}, mode::Symbol)
     return reinterpret(BFloat16, mode === :NegZero ? 0x8000 : mode === :Nan ? 0x7fc0 : mode === :PosInf ? 0x7f80 : 0xff80)
 end
 
-# Whether `x` is computed from an operation for which `f` is true.
-function computed_from(f, ir::RegionIR.IR, x)
-    x isa RegionIR.Value || return false
-    d = RegionIR.def(ir, x)
-    d isa RegionIR.ArgumentOf && return false
-    (f(d.op) || any(o -> computed_from(f, ir, o), RegionIR.operands(ir, d.op))) && return true
-    return any(region -> any(o -> computed_from(f, ir, o), yielded(ir, region)), RegionIR.regions(ir, d.op))
-end
-
-# Whether the index `x` has a division, as `cld` and `mod1` are.
-const DIVISIONS = (Base.sdiv_int, Base.srem_int, Base.checked_sdiv_int, Base.checked_srem_int)
-divides(ir::RegionIR.IR, x) = computed_from(op -> called(ir, op) in DIVISIONS, ir, x)
-const DIVISORS = ". An index with `cld`, `mod1` or another division has it of one `nt.bid` past the first, by a value known \
-when the launch starts"
-
 function read_access!(r::KernelReader, op::RegionIR.Op, kind::Symbol, nest::Vector{Int})
     ir = r.ir
     line = kernel_line(ir, op)
@@ -443,8 +444,9 @@ function read_access!(r::KernelReader, op::RegionIR.Op, kind::Symbol, nest::Vect
             a === UNCOUNTED || push!(
                 r.problems,
                 "the $kind at $line has an index along dimension $d that is not a sum of constant \
-                multiples of `nt.bid`s, loop counters and values known when the launch starts: it is $a. \
-                A core cannot ask for data, so the transfers of a launch are fixed before it starts$(divides(ir, o) ? DIVISORS : "")",
+                multiples of `nt.bid`s, of `cld`, `mod1` and the like of one `nt.bid` past the first, of loop counters \
+                and of values known when the launch starts: it is $a. \
+                A core cannot ask for data, so the transfers of a launch are fixed before it starts",
             )
             a = Affine(1)
         end
@@ -795,13 +797,13 @@ function tile_kernel(@nospecialize(f), @nospecialize(argtypes); splice = nothing
             offset = affine(reader, args[3])
             # A constant offset is checked as the core is compiled.
             (offset isa Affine && !is_constant(offset) && T isa DataType && T <: Tile && S isa DataType && S <: Tile) &&
-                push!(views, TileView(offset, length(T), length(S), kernel_line(ir, op)))
+                push!(views, TileView(offset, length(T), length(S), kernel_line(ir, op), conditions(reader, op)))
         elseif called(ir, op) === part_start
             args = collect(Any, RegionIR.operands(ir, op, :args))
             n, of, d = (val_of(constant_operand(ir, a)) for a in args[2:4])
             offset = affine(reader, args[1])
             if offset isa Affine
-                push!(views, TileView(offset, n, of, kernel_line(ir, op); read = true))
+                push!(views, TileView(offset, n, of, kernel_line(ir, op), conditions(reader, op); read = true))
             else
                 push!(
                     reader.problems,
@@ -834,7 +836,7 @@ function tile_kernel(@nospecialize(f), @nospecialize(argtypes); splice = nothing
                 spanned = sum((shape[d] - 1) * strides[d] for d in eachindex(index)) + 1
                 for choice in Iterators.product(index...)
                     offset = sum((i - Affine(1)) * (shape[d] * strides[d]) for (d, i) in enumerate(choice))
-                    push!(views, TileView(offset, spanned, length(S), kernel_line(ir, op)))
+                    push!(views, TileView(offset, spanned, length(S), kernel_line(ir, op), conditions(reader, op)))
                 end
             end
         end
@@ -972,7 +974,7 @@ struct LaunchValues
     # dimension and the length of the tiles: `nothing` until the launch has
     # placed its tiles.
     overlaps::Base.RefValue{Union{Nothing, Dict{NTuple{3, Int}, Int}}}
-    point::Int                  # the `nt.bid` that a `PointValue` is evaluated for
+    point::Dict{IndexVariable, Int}     # the grid axis that a `PointValue` is evaluated for, and its `nt.bid`
 end
 
 function launch_value(env::LaunchValues, o)
@@ -1007,7 +1009,7 @@ function launch_value_of(env::LaunchValues, v::RegionIR.Value)
         axis, len = (constant_operand(ir, RegionIR.operand(ir, op, o)) for o in (:axis, :length))
         return get(overlaps, (arg, axis, len), 0)
     elseif k == k"nputile.bid"
-        return env.point
+        return env.point[GridAxis(constant_operand(ir, RegionIR.operand(ir, op, :axis)))]
     elseif k == k"nputile.num_blocks"
         axis = constant_operand(ir, RegionIR.operand(ir, op, :axis))
         return axis <= length(env.grid) ? env.grid[axis] : 1
@@ -1039,12 +1041,6 @@ end
 # axis where an index stops growing evenly along it, and its transfers are those of the kernel written with
 # the axes. A core that computes with such a value does so as the kernel is written.
 
-struct SplitPoints
-    grid::Dims
-    axes::Vector{Int}               # the axis of the kernel's grid that each is a part of
-    sums::IdDict{Affine, Affine}    # an index -> the same with every `PointValue` as a sum of the new axes
-end
-
 # After how many points the values `counts` along an axis stop growing evenly, after how many of such runs
 # the first values of those do, and so on: 3 and 6 for 1 1 1 2 2 2 1 1 1 2 2 2, which is `cld(mod1(n, 6), 3)`.
 function run_lengths(counts::Vector{Int})
@@ -1059,62 +1055,67 @@ function run_lengths(counts::Vector{Int})
 end
 
 """
-    split_points(env, grid, indices) -> SplitPoints
+    split_points(env, grid, points) -> (grid, sums)
 
-The grid whose axes are the parts of those of `grid` along which all `indices` grow evenly, and the
-`indices` as sums of multiples of its points.
+The grid whose axes are the parts of those of `grid` along which all values of `points` grow evenly, and
+what each of `points` and each axis of `grid` is as a sum over the new axes.
 """
-function split_points(env::LaunchValues, grid::Dims, indices::Vector{Affine})
-    sums = IdDict{Affine, Affine}(i => i for i in indices)
-    indices = collect(keys(sums))       # several tiles may have the same
-    points = unique!(PointValue[v for i in indices for v in keys(i.terms) if v isa PointValue])
-    isempty(points) && return SplitPoints(grid, collect(eachindex(grid)), sums)
-    function fail(message, points)
-        ir = env.kernel.ir
-        lines = join(unique!(String[kernel_line(ir, RegionIR.def(ir, v.value).op) for v in points]), ", ")
-        throw(KernelError("the tile kernel `$(env.kernel.f)` divides the points of a grid $grid in an index at $lines: $message"))
-    end
-    at_point(v, n) = LaunchValues(env.kernel, env.sizes, env.grid, env.integers, Dict{RegionIR.Value, Any}(), env.overlaps, n)
-    values = Dict{PointValue, Vector{Int}}(
-        v => try
-            Int[launch_value(at_point(v, n), v.value) for n in 1:grid[v.axis]]
-        catch e
-            e isa DivideError ? fail("a divisor is 0", [v]) : rethrow()
-        end for v in points
-    )
-    for i in indices
-        sums[i] = Affine(i.constant, filter(((v, _),) -> !(v isa GridAxis || v isa PointValue), i.terms))
-    end
-    extents, axes = Int[], Int[]
+function split_points(env::LaunchValues, grid::Dims, points::Vector{PointValue})
+    extents, sums = Int[], Dict{IndexVariable, Affine}()
     for (axis, n) in enumerate(grid)
-        counts(i) = sum(c * values[v] for (v, c) in i.terms if v isa PointValue && v.axis == axis; init = zeros(Int, n))
+        divided = filter(v -> v.axis == axis, points)
+        values = Vector{Int}[[point_value(env, v, p) for p in 1:n] for v in divided]
         # A part of the axis for each length of runs: the points `strides` apart are its own.
-        lengths = sort!(unique!(reduce(vcat, (run_lengths(counts(i)) for i in indices); init = Int[])))
+        lengths = sort!(unique!(reduce(vcat, map(run_lengths, values); init = Int[])))
         strides = [1; lengths]
-        all(iszero, [lengths; n] .% strides) || fail(
-            "along axis $axis, runs of $(join(lengths, ", ")) points. Each length has to be a multiple of those before it, \
-            and the $n points of the axis a multiple of all. The runs of `cld(n, d)`, `mod1(n, d)`, \
-            `fld(n - 1, d)` and `mod(n - 1, d)` have `d` points", filter(v -> v.axis == axis, points)
+        all(iszero, [lengths; n] .% strides) || throw(
+            KernelError(
+                division_problem(
+                    env, axis, divided, "has runs of $(join(lengths, ", ")) points along `nt.bid($axis)`, of which each has to divide \
+                    the next, and the last the $n points of the axis"
+                )
+            )
         )
         parts = [lengths; n] .÷ strides
-        for i in indices
-            found, all_points = counts(i), coefficient(i, GridAxis(axis))
+        # Points from 0 along each part.
+        along = [Affine(GridAxis(length(extents) + k)) + Affine(-1) for k in eachindex(parts)]
+        total(first, steps) = sum(a * s for (a, s) in zip(along, steps); init = Affine(first))
+        sums[GridAxis(axis)] = total(1, strides)
+        for (v, found) in zip(divided, values)
             steps = Int[get(found, s + 1, found[1]) - found[1] for s in strides]
             all(p -> found[p + 1] == found[1] + sum(steps .* (p .÷ strides .% parts)), 0:(n - 1)) ||
-                fail("one is no sum of multiples of the parts of `nt.bid($axis)`, as `cld` and `mod1` are", filter(v -> v isa PointValue && v.axis == axis, collect(keys(i.terms))))
-            sums[i] += Affine(found[1] + all_points)
-            for (k, step) in enumerate(steps .+ all_points .* strides)
-                sums[i] += (Affine(GridAxis(length(extents) + k)) + Affine(-1)) * step
-            end
+                throw(KernelError(division_problem(env, axis, [v], "does not repeat evenly along `nt.bid($axis)`")))
+            sums[v] = total(found[1], steps)
         end
         append!(extents, parts)
-        append!(axes, fill(axis, length(parts)))
     end
-    return SplitPoints(Dims(extents), axes, sums)
+    return Dims(extents), sums
 end
 
-with_index(a::TileAccess, index::Vector{Affine}) = all(index .=== a.index) ? a :
-    TileAccess(a.number, a.kind, a.arg, a.eltype, a.shape, a.step, a.padding, a.edge, a.hold, index, a.loops, a.op, a.line)
+point_value(env::LaunchValues, v::PointValue, n::Int) = Int(
+    launch_value(
+        LaunchValues(env.kernel, env.sizes, env.grid, env.integers, Dict{RegionIR.Value, Any}(), env.overlaps, Dict{IndexVariable, Int}(GridAxis(v.axis) => n)),
+        v.value,
+    )
+)
+
+function division_problem(env::LaunchValues, axis::Int, points::Vector{PointValue}, why::String)
+    ir = env.kernel.ir
+    lines = join(unique!(String[kernel_line(ir, RegionIR.def(ir, v.value).op) for v in points]), ", ")
+    return "what the tile kernel `$(env.kernel.f)` computes from `nt.bid($axis)` for an index at $lines $why. An index may have \
+        `cld(n, d)` and `mod1(n, d)` of the point `n`, for divisors `d` of the $(env.grid[axis]) points of which one divides the next. \
+        Write `fld(n, d)` as `fld(n - 1, d)`, and `mod(n, d)` as `mod(n - 1, d)`: the points count from 1"
+end
+
+# `a` with the variables that `sums` has as those sums.
+function substitute(a::Affine, sums::Dict{IndexVariable, Affine})
+    b = sum(get(sums, v, Affine(v)) * c for (v, c) in a.terms; init = Affine(a.constant))
+    return Affine(b.constant, b.terms, Pair{Type, Affine}[T => substitute(part, sums) for (T, part) in a.computed])
+end
+substitute(a::TileAccess, sums::Dict{IndexVariable, Affine}) = TileAccess(
+    a.number, a.kind, a.arg, a.eltype, a.shape, a.step, a.padding, a.edge, a.hold, a.overlap,
+    Affine[substitute(i, sums) for i in a.index], a.loops, a.op, a.line,
+)
 
 # --- a launch ------------------------------------------------------------------------------
 
@@ -1147,7 +1148,9 @@ end
 What a launch of a [`TileKernel`](@ref) on arrays of given sizes and a grid
 moves: a [`TileMapping`](@ref) for every load and store, and the iterations of
 every loop that has any. `reach` is the grid of the points that the cores
-compute, which may be more than those of `grid`. See [`plan_launch`](@ref).
+compute, which may be more than those of `grid`. Where an index divides an
+`nt.bid`, `grid` has the parts of that axis as axes (see [`split_points`](@ref)),
+and `values.grid` is the grid of the launch. See [`plan_launch`](@ref).
 """
 struct LaunchPlan
     kernel::TileKernel
@@ -1283,8 +1286,8 @@ every array argument, in order), with the grid `grid` and the values `integers`
 of its integer arguments: for each load and store the grid axes it depends on,
 those it is shared along, and the iterations of the loops around it. A tile
 that starts before its array is an error; one that ends past it makes the
-array's `padded` size larger than it is. `reach` gives the points along every
-grid axis that tiles are moved for, where those are more than the grid has.
+array's `padded` size larger than it is. `reach` gives the points along the
+first grid axis that tiles are moved for, where those are more than the grid has.
 
 `buffers` are the sizes of the host buffers of the arrays, where a launch pads
 them for all its stages: the tiles are laid out in those. The kernel sees the
@@ -1311,16 +1314,19 @@ function plan_launch(kernel::TileKernel; sizes, grid, integers = (), reach = gri
     end
     env = LaunchValues(
         kernel, by_arg, grid, Dict{Int, Int}(arg => Int(v) for (arg, v) in zip(kernel.integers, integers)),
-        Dict{RegionIR.Value, Any}(), Ref{Union{Nothing, Dict{NTuple{3, Int}, Int}}}(nothing), 0,
+        Dict{RegionIR.Value, Any}(), Ref{Union{Nothing, Dict{NTuple{3, Int}, Int}}}(nothing), Dict{IndexVariable, Int}(),
     )
     loops, accesses = Set{Int}(), Set{Int}()
     taken!(loops, accesses, env, kernel.order)
     trips = Dict{Int, Int}(l => loop_trips(env, kernel.loops[l]) for l in loops)
     mappings = TileMapping[]
     made = TileAccess[a for a in kernel.accesses if a.number in accesses && all(l -> trips[l] > 0, a.loops)]
-    split = split_points(env, grid, [reduce(vcat, (a.index for a in made); init = Affine[]); [view.offset for view in kernel.views]])
-    grid, reach = split.grid, Dims((first(reach), Base.tail(split.grid)...))
-    made = TileAccess[with_index(a, [split.sums[i] for i in a.index]) for a in made]
+    views = filter(view -> all(((cond, yes),) -> launch_value(env, cond) === yes, view.under), kernel.views)
+    indices = Affine[(i for a in made for i in a.index)..., (view.offset for view in views)...]
+    grid, sums = split_points(env, grid, unique!(PointValue[v for i in indices for v in keys(i.terms) if v isa PointValue]))
+    reach = (first(reach), Base.tail(grid)...)
+    stores = filter(a -> a.kind === :store, made)
+    made = TileAccess[substitute(a, sums) for a in made]
     # The values of what the index of an access has that is known when the
     # launch starts, and where its farthest tile would start.
     known, farthest = Dict{Int, Dict{IndexVariable, Int}}(), Dict{Int, Vector{Int}}()
@@ -1369,19 +1375,19 @@ function plan_launch(kernel::TileKernel; sizes, grid, integers = (), reach = gri
         )
     end
     check_ends(mappings)
-    check_views(env, split, reach, trips)
+    check_views(env, TileView[TileView(substitute(v.offset, sums), v.length, v.within, v.line, v.read, v.under) for v in views], grid, reach, trips)
     # Every grid point stores its own tiles, or two cores would write the same elements.
-    for m in mappings
-        m.access.kind === :store || continue
-        missing_axis = findfirst(axis -> grid[axis] > 1 && !(axis in m.axes), eachindex(grid))
+    for a in stores
+        depends(axis) = any(v -> v isa Union{GridAxis, PointValue} && v.axis == axis, Iterators.flatten(keys(i.terms) for i in a.index))
+        missing_axis = findfirst(axis -> env.grid[axis] > 1 && !depends(axis), eachindex(env.grid))
         missing_axis === nothing || throw(
             KernelError(
-                "the store at $(m.access.line) does not depend on `nt.bid($(split.axes[missing_axis]))`, along which the \
-                grid $(env.grid) has $(env.grid[split.axes[missing_axis]]) points, for all of them: some would write the same tile"
+                "the store at $(a.line) does not depend on `nt.bid($missing_axis)`, along which the \
+                grid $(env.grid) has $(env.grid[missing_axis]) points: they would all write the same tile"
             )
         )
     end
-    check_overlaps(mappings, grid, reach, trips)
+    check_overlaps(mappings, grid, reach, trips; own = env.grid)
     return LaunchPlan(kernel, grid, reach, mappings, trips, env)
 end
 
@@ -1400,13 +1406,12 @@ end
 # their tiles for every grid point of `reach`, those that are only read for every
 # one of `grid`, and every iteration of the loops.
 # A loop that takes no tile has its iterations from the launch's values too.
-function check_views(env::LaunchValues, split::SplitPoints, reach::Dims, trips::Dict{Int, Int})
-    kernel, grid = env.kernel, split.grid
+function check_views(env::LaunchValues, views::Vector{TileView}, grid::Dims, reach::Dims, trips::Dict{Int, Int})
+    kernel = env.kernel
     trips = copy(trips)
-    for view in kernel.views
+    for view in views
         span(v, c) = v isa LaunchValue ? (n = Int(launch_value(env, v.value)); (n, n)) : variable_range(v, view.read ? grid : reach, trips, c)
-        offset = split.sums[view.offset]
-        terms = offset.terms
+        offset, terms = view.offset, view.offset.terms
         loops = Int[v.loop for a in [offset; map(last, offset.computed)] for v in keys(a.terms) if v isa LoopCounter]
         for l in loops
             haskey(trips, l) || (trips[l] = loop_trips(env, kernel.loops[l]))
@@ -1419,7 +1424,7 @@ function check_views(env::LaunchValues, split::SplitPoints, reach::Dims, trips::
         (low >= 0 && high + view.length <= view.within) || throw(
             KernelError(
                 "the view at $(view.line) of $(view.length) elements reaches from element $low to $(high + view.length - 1) \
-                of a tile of $(view.within) in this launch: a loop of the kernel runs more often than its tile has room for. \
+                of a tile of $(view.within) in this launch, for some grid point or iteration of a loop. \
                 Count the iterations from what the tile holds, not from the size of an array, which a launch may pad for \
                 another stage"
             )

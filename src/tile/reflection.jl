@@ -134,7 +134,7 @@ function NPUTile.report(io::IO, call::TileCall; program::Bool = false)
     core = only(design.plans)
     streams = design.streams
     names = argument_names(kernel)
-    println(io, "tile kernel `", kernel.f, "` on the grid ", call.grid, plan.grid == call.grid ? "" : ", as $(plan.grid) for its indices", ":")
+    println(io, "tile kernel `", kernel.f, "` on the grid ", call.grid, plan.grid == call.grid ? "" : ", as $(plan.grid) for its indices, where the parts of a divided `nt.bid` are axes", ":")
     for m in plan.mappings
         a = m.access
         print(io, "  ")

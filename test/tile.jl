@@ -476,6 +476,12 @@ module TileKernels
         return nothing
     end
 
+    function summed_store!(y, x, c)
+        n = 1 + sum(c .* (nt.bid(2) - 1, nt.bid(3) - 1))
+        nt.store(y; index = (nt.bid(1), n), tile = nt.load(x; index = (nt.bid(1), n), shape = (16, 1)))
+        return nothing
+    end
+
     function group_store!(y, x)
         nt.store(y; index = (nt.bid(1), nt.bid(2)), tile = nt.load(x; index = (nt.bid(1), nt.bid(3)), shape = (16, 1)))
         return nothing
@@ -516,8 +522,26 @@ module TileKernels
         return nothing
     end
 
-    function divided_store!(y, x, H::Int)
-        nt.store(y; index = (nt.bid(1), cld(nt.bid(2), H)), tile = nt.load(x; index = (nt.bid(1), nt.bid(2)), shape = (16, 1)))
+    function stored_at!(y, x, f, H::Int, G::Int)
+        nt.store(y; index = (nt.bid(1), f(nt.bid(2), H, G)), tile = nt.load(x; index = (nt.bid(1), nt.bid(2)), shape = (16, 1)))
+        return nothing
+    end
+
+    # Tiles by `f` of the second axis and `g` of the third.
+    function divided_axes!(y, x, w, f, g, H::Int, G::Int)
+        t = nt.load(x; index = (nt.bid(1), f(nt.bid(2), H, G)), shape = (16, 1)) .+ nt.load(w; index = (1, g(nt.bid(3), H, G)), shape = (16, 1))
+        nt.store(y; index = (nt.bid(1), nt.bid(2), nt.bid(3)), tile = reshape(t, (16, 1, 1)))
+        return nothing
+    end
+
+    # A part of a tile by a division that a launch with `H = 0` does not make.
+    function guarded_part!(y, x, H::Int)
+        t = nt.load(x; index = (nt.bid(1), 1), shape = (16, 4))
+        part = nt.extract(t, (1, 1), (16, 1))
+        if H > 0
+            part = nt.extract(t, (1, mod1(nt.bid(2), H)), (16, 1))
+        end
+        nt.store(y; index = (nt.bid(1), nt.bid(2)), tile = part .+ 1)
         return nothing
     end
 
@@ -2458,10 +2482,18 @@ end
         @test planned((4, 8, 1)) isa IRON.LaunchPlan
         @test occursin("does not depend on `nt.bid(3)`", kernel_error(() -> planned((4, 4, 2))))
         @test occursin("uses axis 3 of the grid", kernel_error(() -> planned((4, 8))))
+        # Points that store the same tile, for an index over both dealt axes.
+        row_store(y, z, c) = IRON.plan_launch(
+            IRON.tile_kernel(TileKernels.summed_store!, Tuple{I(2), I(2), typeof(nt.Constant(c))}); sizes = [(64, 25), (64, 25)], grid = (4, y, z),
+        )
+        for (c, point) in ((1, 1) => (1, 2, 1), (1, 2) => (1, 3, 1))
+            @test occursin("both for grid point (1, 1, 2) and for grid point $point", kernel_error(() -> row_store(3, 5, c)))
+        end
+        @test all(c -> row_store(3, 5, c) isa IRON.LaunchPlan, ((1, 3), (1, 4), (5, 1))) && row_store(3, 1, (1, 2)) isa IRON.LaunchPlan
         @test occursin("has 4 points", kernel_error(() -> IRON.launch_shares((3, 5, 2); most = 8)))
         message = kernel_error(() -> IRON.tile_kernel(TileKernels.other_index!, Tuple{I(2), I(2), Int}))
-        @test occursin("not a sum of constant multiples", message) && occursin("by a value known when the launch starts", message)
-        @test occursin("cld", kernel_error(() -> IRON.tile_kernel(TileKernels.core_index!, Tuple{I(2), I(2)})))
+        @test occursin("not a sum of constant multiples", message) && occursin("`cld`, `mod1` and the like of one `nt.bid` past the first", message)
+        @test occursin("the result of `checked_sdiv_int`", kernel_error(() -> IRON.tile_kernel(TileKernels.core_index!, Tuple{I(2), I(2)})))
 
         # Indices that divide the points of an axis, against the same functions in Julia.
         for f in TileKernels.DIVIDED, fixed in (true, false)
@@ -2487,21 +2519,39 @@ end
             tiles(slot, n) = slot == IRON.OUT_STREAM ? out[:, point(n)...] : slot == IRON.OWN_STREAM ? whole[:, point(n)[2]] : some[:, 1 + sum(b .* (point(n) .- 1))]
             moved(kernel, sizes, (4, prod(dims)), tiles; cols = rand(rng, 1:8), in_turn = rand(rng, Bool))
         end
+        # Of the second axis, of the third and of both, and divisors of no more points than one, of all and of more.
+        same(n, H, G) = n
+        for (f, g) in ((TileKernels.DIVIDED[2], same), (same, TileKernels.DIVIDED[1]), (TileKernels.DIVIDED[8], TileKernels.DIVIDED[2])), (H, G) in ((4, 2), (1, 1), (12, 3), (24, 12))
+            allequal(q -> g(q, H, G), 1:12) && continue     # a column is sent such a tile once
+            kernel = IRON.tile_kernel(TileKernels.divided_axes!, Tuple{I(3), I(2), I(2), typeof(f), typeof(g), Int, Int})
+            sizes = [(64, 12, 12), (64, 12), (16, 12)]
+            out, whole, some = (LinearIndices(s) .- 1 for s in sizes)
+            tiles(slot, p, q) = slot == IRON.OUT_STREAM ? out[:, p, q] : slot == IRON.OWN_STREAM ? whole[:, f(p, H, G)] : some[:, g(q, H, G)]
+            moved(kernel, sizes, (4, 12, 12), tiles; cols = 5, integers = (H, G))
+        end
+        guarded(H, points) = IRON.plan_launch(
+            IRON.tile_kernel(TileKernels.guarded_part!, Tuple{I(2), I(2), Int}); sizes = [(64, points), (64, 4)], grid = (4, points), integers = (H,),
+        )
+        @test guarded(0, 5).grid == (4, 5) && guarded(4, 8).grid == (4, 4, 2)
+        @test occursin("of a tile of 64 in this launch, for some grid point", kernel_error(() -> guarded(8, 8)))
         # What no axes have.
         function divided(f, points, H, G)
             kernel = IRON.tile_kernel(TileKernels.divided!, Tuple{I(2), I(2), I(2), typeof(f), Int, Int})
             return kernel_error(() -> IRON.plan_launch(kernel; sizes = [(64, 99), (64, 99), (16, 99)], grid = (4, points), integers = (H, G)))
         end
-        # Stores of several points into one tile.
-        kernel = IRON.tile_kernel(TileKernels.divided_store!, Tuple{I(2), I(2), Int})
-        message = kernel_error(() -> IRON.plan_launch(kernel; sizes = [(64, 3), (64, 12)], grid = (4, 12), integers = (4,)))
-        @test occursin("does not depend on `nt.bid(2)`, along which the grid (4, 12) has 12 points, for all of them", message)
+        # Stores of several points into one tile name the points of the kernel's grid.
+        stored(f, G = 1) = IRON.plan_launch(IRON.tile_kernel(TileKernels.stored_at!, Tuple{I(2), I(2), typeof(f), Int, Int}); sizes = [(64, 12), (64, 12)], grid = (4, 12), integers = (4, G))
+        @test occursin(r"tile\S*\.jl:\d+ writes element \(1, 1\) of an array both for grid point \(1, [1-4]\) and for grid point \(1, [1-4]\)", replace(kernel_error(() -> stored(TileKernels.DIVIDED[1])), "axes_host" => "tile"))
+        @test occursin("both for grid point", kernel_error(() -> stored((n, H, G) -> cld(n, H) + mod1(n, H))))
+        in_a_row(n, H, G) = (cld(n, H) - 1) * G + mod1(n, H)
+        @test occursin("both for grid point", kernel_error(() -> stored(in_a_row, 3))) && stored(in_a_row, 4).grid == (4, 12)     # is `n`
         message = divided(TileKernels.DIVIDED[1], 10, 4, 1)
-        @test occursin("runs of 4 points", message) && occursin(r"in an index at \S+\.jl:\d+(, \S+\.jl:\d+)?: ", message)
+        @test occursin("runs of 4 points", message) && occursin(r"for an index at \S+\.jl:\d+(, \S+\.jl:\d+)? has", message)
         @test occursin("runs of 4, 6 points", divided(TileKernels.DIVIDED[7 - 2], 24, 6, 4))
         @test occursin("runs of 3, 4, 6 points", divided(TileKernels.SHIFTED, 12, 4, 1))
-        @test occursin("a divisor is 0", divided(TileKernels.DIVIDED[1], 12, 0, 1))
-        @test occursin("is no sum of multiples", divided(TileKernels.UNEVEN, 4, 4, 1))
+        @test occursin(r"the division at \S+ is 1 by 0", divided(TileKernels.DIVIDED[1], 12, 0, 1))
+        @test occursin("does not repeat evenly along `nt.bid(2)`", divided(TileKernels.UNEVEN, 4, 4, 1))
+        @test occursin("Write `fld(n, d)` as `fld(n - 1, d)`", divided((n, H, G) -> mod(n, H) + 1, 12, 4, 1))
     end
 
     @testset "whole launches with a third axis" begin
@@ -2512,6 +2562,17 @@ end
             e + again * op.steps[i] for op in sequence if op isa IRON.Transfer && op.endpoint.fifo.name == name
                 for again in 0:(op.repeat - 1) for (i, (b, p)) in enumerate(op.parts) if b == a for e in elements(p)
         ]
+        function program(kernel, sizes, grid; options...)
+            design = IRON.kernels_design([kernel]; options = IRON.TileOptions(; options...))
+            plan = IRON.plan_launch(kernel; sizes, grid)
+            lengths = fill(IRON.header_layout(design, 1).length, IRON.TILE_BUFFERS)
+            lengths[1:3] = prod.(sizes)
+            shims = Dict(string(name, c) => c - 1 for name in ("own_in", "shared_in", "out_out") for c in 1:8)
+            foreach(r -> shims["row_in$r"] = IRON.row_column(r, design.cols) - 1, 1:4)
+            stage = IRON.StageLaunch(1, plan, Dict(a => a for a in 1:3), Dict(a => 0 for a in 1:3))
+            types = Type[fill(Int32, IRON.TILE_BUFFERS)...]
+            return design, plan, IRON.launch_program(design, [stage], lengths, types; stack = 1024, shims).runtime.sequence
+        end
         rng, over_rows, in_turn = Xoshiro(5), 0, 0
         for _ in 1:40
             y, z, J, R = rand(rng, 1:6), rand(rng, 1:8), rand(rng, 1:3), rand(rng, (16, 1024))
@@ -2519,14 +2580,7 @@ end
             kernel = IRON.tile_kernel(TileKernels.dealt!, Tuple{I(3), I(2), I(2), typeof(nt.Constant(((a2, a3, a0), (b2, b3), J, R)))})
             sizes = [(64, y, z), (64, a2 * y + a3 * z + a0), (R * (b2 * y + b3 * z), 16J)]
             Y, X, W = (LinearIndices(s) .- 1 for s in sizes)
-            design = IRON.kernels_design([kernel]; options = IRON.TileOptions(; rows = true, columns = rand(rng, (3, 8))))
-            plan = IRON.plan_launch(kernel; sizes, grid = (4, y, z))
-            lengths = fill(IRON.header_layout(design, 1).length, IRON.TILE_BUFFERS)
-            lengths[1:3] = prod.(sizes)
-            shims = Dict(string(name, c) => c - 1 for name in ("own_in", "shared_in", "out_out") for c in 1:8)
-            foreach(r -> shims["row_in$r"] = IRON.row_column(r, design.cols) - 1, 1:4)
-            stage = IRON.StageLaunch(1, plan, Dict(a => a for a in 1:3), Dict(a => 0 for a in 1:3))
-            sequence = IRON.launch_program(design, [stage], lengths, Type[fill(Int32, IRON.TILE_BUFFERS)...]; shims).runtime.sequence
+            design, plan, sequence = program(kernel, sizes, (4, y, z); rows = true, columns = rand(rng, (3, 8)))
             shares = IRON.launch_shares(plan; most = design.cols)
             over_rows, in_turn = over_rows + design.rows, in_turn + any(s -> s.step > 1, shares)
             for share in shares
@@ -2541,6 +2595,16 @@ end
             design.rows && @test all(r -> moved(sequence, "row_in$r", 2) == repeat((16r - 16):(16r - 1), rounds), 1:4)
         end
         @test over_rows > 0 && in_turn > 0
+        # A kernel that divides the points moves what the kernel with the axes does, in the same transfers.
+        for (G, k, B) in ((2, 3, 4), (1, 4, 3), (3, 2, 5), (4, 2, 1))
+            b, dims = (2, 3, 1), (G, k, B)
+            sizes = [(64, dims...), (64, k), (16, 1 + sum(b .* (dims .- 1)))]
+            constants(xs...) = map(x -> typeof(nt.Constant(x)), xs)
+            with_axes = IRON.tile_kernel(TileKernels.by_axes!, Tuple{I(4), I(2), I(2), constants((0, 1, 0), b)...})
+            divided = IRON.tile_kernel(TileKernels.by_divisions!, Tuple{I(4), I(2), I(2), constants(G * k, G, b)...})
+            transfers(sequence) = [(op.endpoint.fifo.name, op.repeat, op.steps, [(a, p.offset, p.dims) for (a, p) in op.parts]) for op in sequence if op isa IRON.Transfer]
+            @test transfers(last(program(divided, sizes, (4, G * k * B)))) == transfers(last(program(with_axes, sizes, (4, dims...))))
+        end
         # The launch that a test on the NPU has for points dealt in turn.
         kernel = IRON.tile_kernel(TileKernels.dealt!, Tuple{I(3), I(2), I(2), typeof(nt.Constant(((1, 3, -3), (1, 2), 4, 1024)))})
         @test IRON.deals_in_turn(IRON.plan_launch(kernel; sizes = [(64, 3, 5), (64, 15), (1024 * 15, 64)], grid = (4, 3, 5)), 8)
@@ -3954,7 +4018,7 @@ end
         @test prod(w.shape) == 32 * bytes
         mappings = IRON.plan_launch(kernel; sizes = map(size, IRON.array_arguments(launch)), grid = (10,), integers = [size(W)...]).mappings
         stored = only(m for m in mappings if m.access.kind === :store)
-        loaded = only(m for m in mappings if m.access === w)
+        loaded = only(m for m in mappings if m.access.number == w.number)
         # The result overlaps or is padded as the weights are stored.
         @test IRON.has_overlap(stored) == (rows == 160) && first(stored.padded) == (rows == 160 ? 160 : 128)
         @test loaded.padded == size(W.data)
