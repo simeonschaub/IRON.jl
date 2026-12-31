@@ -256,10 +256,30 @@ vector unit has instructions for, right to about four bits:
 | `exp` | 8.6% up to 10 in magnitude, 36% up to 87 | 111 cycles | 2533 cycles |
 | `exp2` | 6.2% | 137 cycles | 2376 cycles |
 
-It changes no other function of a vector and none of a number. A `sigmoid` or a softmax gets
-no coarse version by it: write one with these functions where four bits are enough. This is
-`swish.(a)`, off by up to 0.021 and a zero for `x` from -6 down, in 853 cycles for 1024
-elements in place of 4489:
+It changes no other function of a vector, and the functions of NNlib are the same with and
+without it.
+
+Of single `Float32` numbers `@fastmath` computes `+`, `-`, `*`, `/`, `inv`, `x^2`, `x^3` and
+`tanh` as lanes: a sum takes about 15 cycles in place of 180, a product 40 in place of 110, and
+the result is not always the nearest `Float32` but within 1.5 last places of the larger operand
+for a sum, and a relative 3e-7 for a product and a quotient. What differs from the host for lanes,
+in the list below, holds for these numbers too: a quotient by zero and a product that overflows
+are a NaN, a divisor beyond about 1e38 gives a zero, and `x / 4` may be a last place off. A core
+also computes the arithmetic of constants inside of `@fastmath`, so write such a constant as one
+number, as `0.0009765625f0` for `1 / 1024`. For 1024 `BFloat16` elements in a tile kernel,
+
+```julia
+x = Float32.(t)
+scale = IRON.inverse_sqrt(@fastmath(sum(x .* x) * 0.0009765625f0 + 1.0f-5))
+y = BFloat16.(x .* scale)
+```
+
+takes 840 cycles with `@fastmath` and 1070 without it. The largest error was the same on eight
+kinds of input, half a last place, which is that of the rounding to `BFloat16`.
+
+A `sigmoid` or a softmax gets no coarse version by `@fastmath`: write one with these functions
+where four bits are enough. This is `swish.(a)`, off by up to 0.021 and a zero for `x` from -6
+down, in 853 cycles for 1024 elements in place of 4489:
 
 ```julia
 @fastmath c .= 0.5f0 .* a .* (1.0f0 .+ tanh.(0.5f0 .* a))

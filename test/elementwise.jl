@@ -472,10 +472,15 @@ const ACTIVATIONS = (
     end
     @test count("vector.fma", lanewise(x -> @fastmath(tanh(x)), Float32, 16)) < count("vector.fma", lanewise(tanh, Float32, 16))
     @test lanewise(x -> @fastmath(max(x^2 + x, 1)), BFloat16, 32) == lanewise(x -> max(x^2 + x, 1), BFloat16, 32)
+    @test elementwise(x -> @fastmath(exp(x) * x - 2x / 3), BFloat16) == elementwise(x -> exp(x) * x - 2x / 3, BFloat16)
     for T in (Float32, BFloat16)
-        @test elementwise(x -> @fastmath(exp(x) * x - 2x / 3), T) == elementwise(x -> exp(x) * x - 2x / 3, T)
-        @test elementwise(x -> @fastmath(x < 1 ? x^2 : -x), T) == elementwise(x -> x < 1 ? x^2 : -x, T)
+        @test elementwise(x -> @fastmath(x < 1 ? abs(x) : -x), T) == elementwise(x -> x < 1 ? abs(x) : -x, T)
     end
+    # The arithmetic of `Float32` numbers is that of lanes: no operation has a number as its result.
+    scalar(f) = occursin(r"arith\.(add|sub|mul|div)f [^\n]* : f32", elementwise(f, Float32))
+    @test scalar(x -> x * x - 2x / 3 + inv(x)) && !scalar(x -> @fastmath(x * x - 2x / 3 + inv(x)))
+    @test !scalar(x -> @fastmath(x + x + x)) && !scalar(x -> @fastmath(x * 2 * x)) && !scalar(x -> @fastmath(2 * x * x * 3))
+    @test !scalar(x -> @fastmath(x^2 + 1 + x^3))
 
     # On the host `IRON.erf` is the same polynomials in `Float64`.
     for x in (-4.0, -1.2, -0.3, 0.0, 1.0e-9, 0.5, 0.999, 1.0, 1.7, 3.5, 3.7, Inf)
