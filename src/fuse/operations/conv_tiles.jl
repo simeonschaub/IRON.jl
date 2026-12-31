@@ -161,6 +161,14 @@ function fused_conv_tiles!(y, w, x, tiles, ::Type{O}, ::Type{L}, arguments...) w
 end
 nt.memory_tile_padding(::typeof(fused_conv_tiles!)) = true
 
+# The same with several vectors in an iteration of the loops, for the forms of `copies_in_short_loops`.
+function fused_conv_short_copies!(y, w, x, tiles, ::Type{O}, ::Type{L}, arguments...) where {O, L}
+    nt.@compiler_options unroll = true
+    @inline fused_conv_tiles!(y, w, x, tiles, O, L, arguments...)
+    return nothing
+end
+nt.memory_tile_padding(::typeof(fused_conv_short_copies!)) = true
+
 # --- forms ------------------------------------------------------------------------------
 
 # How a core computes a convolution: the `tiles` and the `grid` of `fused_conv_tiles!`.
@@ -168,6 +176,21 @@ struct ConvForm
     tiles::NamedTuple
     grid::Dims
 end
+
+# Whether the innermost loop of the copies of `image_patches` as `form` is short. A copy goes over the columns
+# of a part, and over the vectors of a column where that has several. A loop of few iterations is hardly
+# overlapped by the core, and starts anew for each element of a kernel. With four vectors in an iteration
+# no loop is left of up to four, while most longer loops get slower. On NPU2 (Strix) 3 of 50 layers take over 5%
+# longer with what this chooses than with the other template.
+function copies_in_short_loops(form::ConvForm)
+    (; G, positions) = form.tiles
+    rows, columns = G > 1 ? (G, first(positions)) : positions
+    vectors = cld(rows, 32)
+    return (vectors > 1 ? vectors : columns) <= 4
+end
+
+# The template that computes a convolution as `form`.
+conv_template(form::ConvForm) = copies_in_short_loops(form) ? fused_conv_short_copies! : fused_conv_tiles!
 
 # Whether a transfer can move tiles of `part` elements of `T` of an array of the size `array`,
 # which has whole tiles: it moves words of 4 bytes. The elements that are in one piece in memory
@@ -333,7 +356,7 @@ conv_argtypes(info::StageInfo, form::ConvForm, types) = Tuple{
 # compile or the launch has no room for it.
 function conv_call(planning, info::StageInfo, form::ConvForm, types; alone::Bool = true)
     f, w = info.fused, info.size[2]
-    kernel = fused_kernel(planning, fused_conv_tiles!, conv_argtypes(info, form, types), f)
+    kernel = fused_kernel(planning, conv_template(form), conv_argtypes(info, form, types), f)
     (kernel !== nothing && launch_takes(planning, kernel)) || return nothing
     window = pool_window(f)
     size = pooled_size(conv_size(info.size[1], w), window)
@@ -353,7 +376,7 @@ function conv_problem(planning, info::StageInfo, forms::Vector{ConvForm}, types)
         weights for these, a result on its way out and the parts of the images that its kernel multiplies. \
         For $layer no such parts fit the $CORE_MEMORY bytes of a core"
     kernel = try
-        tile_kernel(fused_conv_tiles!, conv_argtypes(info, first(forms), types); splice = ir -> splice_stage!(ir, info.fused), distinct = false)
+        tile_kernel(conv_template(first(forms)), conv_argtypes(info, first(forms), types); splice = ir -> splice_stage!(ir, info.fused), distinct = false)
     catch e
         e isa KernelError || rethrow()
         return "no tile kernel for $layer with its function compiles: $(sprint(showerror, e))"

@@ -251,11 +251,14 @@ end
     # Images that a core holds whole, with all kernels, are one a grid point.
     for (image, kernel, C, p) in (((28, 28, 1), (5, 5), 6, 2), ((12, 12, 6), (5, 5), 16, 2), ((28, 28, 1), (3, 3), 8, 1), ((20, 20, 1), (3, 3), 5, 3))
         s = stage(image, kernel, C, p)
-        @test template(s) === IRON.fused_conv_tiles! && s.grid == (64,)
+        # The columns of 48 positions are two vectors, and a loop over them is short.
+        @test template(s) === (p == 3 ? IRON.fused_conv_short_copies! : IRON.fused_conv_tiles!) && s.grid == (64,)
     end
-    # Several small images are one, of which the last may have some of the ones before it again.
-    for (image, kernel, C, p) in (((6, 6, 16), (5, 5), 16, 2), ((8, 8, 2), (3, 3), 4, 1))
-        @test stage(image, kernel, C, p; N = 1000).grid == (63,)
+    # Several small images are one, of which the last may have some of the ones before it again. Of
+    # a part of them two positions a row are copied in one short loop, and six are not.
+    for (image, kernel, C, p, conv!) in (((6, 6, 16), (5, 5), 16, 2, IRON.fused_conv_short_copies!), ((8, 8, 2), (3, 3), 4, 1, IRON.fused_conv_tiles!))
+        s = stage(image, kernel, C, p; N = 1000)
+        @test template(s) === conv! && s.grid == (63,)
     end
     @test stage((8, 8, 2), (3, 3), 4, 1; N = 3).grid == (3,)
     # With more channels they are loaded in parts, and the cores of a column share the result.

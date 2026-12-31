@@ -31,6 +31,9 @@ The planner makes the kernel in three steps (`fused_convolution` in `src/fuse/ch
 3. The first by that estimate whose kernel compiles, with the function of the stage, and
    whose code fits a core is the call.
 
+Where the copies of the parts of an image are short loops, the kernel is the same with several
+vectors in an iteration (`fused_conv_short_copies!`, chosen by `copies_in_short_loops`).
+
 The rows of a product are whole vectors, 16 positions, so a tile often has more rows and columns
 than an image or a result. A memory tile can add zeros to rows and cut them, where the convolution
 is alone in its launch. In a launch with other stages the core does it, or else the host
