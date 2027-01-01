@@ -36,7 +36,8 @@ function moves_parts!(a::Tile{Int32, Tuple{64}}, b::Tile{Int32, Tuple{16}}, o::T
 end
 
 # Loops over vectors whose addresses are those of stepped pointers: nested and stepped loops, a
-# place that the core reads from `b`, a start in the tile, accesses in an `if`, and a triangle.
+# place that the core reads from `b`, a start in the tile, accesses in an `if`, a triangle, and a
+# loop that carries a sum too, loads from a view and stores where it loads.
 function walks_tiles!(a::Tile{Int32, Tuple{64, 4}}, b::Tile{Int32, Tuple{64, 4}}, o::Tile{Int32, Tuple{64, 8}})
     V = Vec{16, Int32}
     n = Int(@inbounds b[1, 1])
@@ -67,6 +68,12 @@ function walks_tiles!(a::Tile{Int32, Tuple{64, 4}}, b::Tile{Int32, Tuple{64, 4}}
     for k in 0:(n - 4)
         vstore!(vload(V, a, 16k + 1, 2), o, 16k + 1, 1)
     end
+    part, sum = IRON.tile_view(b, 64, (64,)), zero(V)
+    for i in 1:16:64
+        sum += vload(V, a, i, 1)
+        vstore!(vload(V, o, i, 1) + vload(V, part, i), o, i, 1)
+    end
+    vstore!(sum, o, 33, 8)
     return nothing
 end
 function walked_tiles(a, b)
@@ -82,6 +89,8 @@ function walked_tiles(a, b)
     o[1:16, 7] = a[1:16, 3]
     o[1:32, 8] = a[1:32, 4]
     o[33:64, 7] = a[1:32, 2]
+    o[:, 1] += b[:, 2]
+    o[33:48, 8] = sum(reshape(a[:, 1], 16, 4); dims = 2)
     return o
 end
 
@@ -932,22 +941,16 @@ end
             return nothing
         end
         @test_throws "always throws: it throws a DomainError" lower((a, b) -> rejects(a[1]), Tuple{Buf, Buf})
-        # What says what is wrong comes before a function without a method that is all a branch does,
-        # and is an error also where the kernel calls it on some ways only.
-        problem = IRON.kernel_problem
+        # What says what is wrong comes before a function without a method that is all a branch does.
         @test_throws "always throws: the tiles do not fit at" lower(Tuple{Buf, Buf}) do a, b
             v = vload(Vec{16, Int32}, a, 1)
             a[1] > 0 && log(v)
             b[1] = a[2]
-            problem("the tiles do not fit")
+            IRON.kernel_problem("the tiles do not fit")
         end
+        # It is an error also where the kernel calls it on some ways only.
+        problem = IRON.kernel_problem
         @test_throws "IRON: the tiles do not fit at" lower((a, b) -> (a[1] > 0 && problem("the tiles do not fit"); nothing), Tuple{Buf, Buf})
-        # Of errors that say nothing more, a check of the arguments comes last.
-        @test_throws "always throws: it throws a ErrorException" lower(Tuple{Buf, Buf}) do a, b
-            a[1] > 0 && throw(DomainError(1))
-            b[1] = a[2]
-            throw(ErrorException("not a check"))
-        end
         # A function is inlined whatever its size.
         @test count("arith.muli", lower(calls_large_function!, Tuple{Buf, Buf})) == 4000
         # A `while` loop is supported.

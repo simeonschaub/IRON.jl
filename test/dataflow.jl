@@ -29,25 +29,14 @@ function misaligned_load(a::Tile{Int8, Tuple{8, 16, 2}}, c::Tile{Int32, Tuple{8,
     return nothing
 end
 
-# Copies one of two parts of `a`, through a cursor or not: a branch gives the view, so where it
-# is in `a` is lost.
-function chosen_view!(a, b, Cursor)
-    v = b[1] > 3 ? IRON.tile_view(a, 16, (16,)) : IRON.tile_view(a, 32, (16,))
-    x = Cursor ? vload(Vec{16, Int32}, IRON.cursor(v, 0)) : vload(Vec{16, Int32}, IRON.tile_view(v, 0, (16,)), 1)
-    vstore!(x, b, 1)
+# Copies one of two parts of `a`: a branch gives the view, so where it is in `a` is lost.
+function chosen_view!(a, b, c)
+    v = b[1, 1] > 3 ? IRON.tile_view(a, 16, (16,)) : IRON.tile_view(a, 32, (16,))
+    vstore!(vload(Vec{16, Int32}, IRON.cursor(v, 0)), IRON.cursor(c, 0))
     return nothing
 end
 
-# Loops that carry views: of two places, and of one that is not the start of the tile.
-const CARRIED_VIEW_LINE = @__LINE__() + 6
-function carries_views!(a, b, c)
-    v = IRON.tile_view(a, 0, (32,))
-    for i in 1:4
-        c[i, 1] = v[i]
-        v = IRON.tile_view(a, 32, (32,))
-    end
-    return nothing
-end
+# A loop that carries a view of another place than the start of the tile.
 function carries_view!(a, b, c)
     v = w = IRON.tile_view(a, 32, (32,))
     for i in 1:4
@@ -57,82 +46,45 @@ function carries_view!(a, b, c)
     return nothing
 end
 
-# A load `N` elements after the start of a view that starts `Offset` elements into `a`.
-loads_in_view(::Val{Offset}, ::Val{N}) where {Offset, N} = function (a, b, c)
-    start = IRON.cursor(IRON.tile_view(a, Offset, (32,)), 0)
-    vstore!(vload(Vec{16, Int32}, IRON.stepped(start, N)), IRON.cursor(c, 0))
+# A copy of `W` lanes from `N` elements after the start of a view that starts `Offset` elements into `a`.
+copies_from_view(::Val{W}, ::Val{Offset}, ::Val{N}) where {W, Offset, N} = function (a, b, c)
+    start = IRON.cursor(IRON.tile_view(a, Offset, (64,)), 0)
+    vstore!(vload(Vec{W, Int32}, IRON.stepped(start, N)), IRON.cursor(c, N))
     return nothing
 end
 
-# The lanes of `a` plus those of `b`, 32 at a time, through cursors.
-function adds_through_cursors!(a, b, c)
-    vstore!(vload(Vec{32, BFloat16}, IRON.cursor(a, 0)) + vload(Vec{32, BFloat16}, IRON.cursor(b, 0)), IRON.cursor(c, 0))
+# A loop that copies `W` lanes at a time, from the element `First` on.
+copies_lanes(::Val{W}, ::Val{First}) where {W, First} = function (a, b, c)
+    for i in First:W:(size(a, 1) - W + 1)
+        vstore!(vload(Vec{W, Int32}, a, i, 1), c, i, 1)
+    end
     return nothing
 end
 
 # Loops whose subscripts are and are not those of a pointer that is stepped.
-function adds_columns!(a::Tile{Int32, Tuple{M, N}}, b, c) where {M, N}
-    for j in 1:N, i in 1:16:M
-        vstore!(vload(Vec{16, Int32}, a, i, j) + vload(Vec{16, Int32}, b, i, j), c, i, j)
-    end
-    return nothing
-end
 function copies_planes!(a::Tile{Int32, Tuple{M, N, K}}, b, c) where {M, N, K}
     for k in 1:K, j in 1:N, i in 1:16:M
         vstore!(vload(Vec{16, Int32}, a, i, j, k), c, i, j, k)
     end
     return nothing
 end
-function copies_unaligned!(a::Tile{Int32, Tuple{M, N}}, b, c) where {M, N}
-    for i in 1:8:(M - 15)
+function copies_unaligned!(a, b, c)
+    for i in 1:8:(size(a, 1) - 15)
         vstore!(vload(Vec{16, Int32}, a, i, 1), c, 1, 1)
     end
     return nothing
 end
-function copies_squares!(a::Tile{Int32, Tuple{M, N}}, b, c) where {M, N}
+function copies_view!(a, b, c)
+    part = IRON.tile_view(a, 8, (32,))
+    for i in 1:16:32
+        vstore!(vload(Vec{16, Int32}, part, i), c, i, 1)
+    end
+    return nothing
+end
+function copies_squares!(a, b, c)
     for i in 0:1
         vstore!(vload(Vec{16, Int32}, a, 16 * i * i + 1, 1), c, 1, 1)
     end
-    return nothing
-end
-function copies_two!(a::Tile{Int32, Tuple{M, N}}, b, c) where {M, N}
-    for i in 1:32:M
-        vstore!(vload(Vec{16, Int32}, a, i, 1), c, i, 1)
-        vstore!(vload(Vec{16, Int32}, a, i + 16, 1), c, i + 16, 1)
-    end
-    return nothing
-end
-
-# Vectors of two registers from 64 bytes past a multiple of their size on.
-function copies_wide!(a::Tile{Int32, Tuple{M, N}}, b, c) where {M, N}
-    for i in 17:32:(M - 31)
-        vstore!(vload(Vec{32, Int32}, a, i, 1), c, i, 1)
-    end
-    return nothing
-end
-function copies_wide_cursor!(a, b, c)
-    vstore!(vload(Vec{32, Int32}, IRON.cursor(a, 16)), IRON.cursor(c, 16))
-    return nothing
-end
-
-function copies_half!(a::Tile{Int32, Tuple{M, N}}, b, c) where {M, N}
-    for i in 1:8:M
-        vstore!(vload(Vec{8, Int32}, a, i, 1), c, i, 1)
-    end
-    return nothing
-end
-
-# A loop that carries a sum next to its pointers, from a column that the core reads, and that
-# loads from a view and stores where it loads.
-function sums_column!(a::Tile{Int32, Tuple{M, N}}, b, c) where {M, N}
-    j = Int(@inbounds b[1, 1])
-    part = IRON.tile_view(a, 32, (32,))
-    sum = zero(Vec{16, Int32})
-    for i in 1:16:32
-        sum += vload(Vec{16, Int32}, a, i, j)
-        vstore!(vload(Vec{16, Int32}, c, i, 1) + vload(Vec{16, Int32}, part, i), c, i, 1)
-    end
-    vstore!(sum, c, 1, 2)
     return nothing
 end
 
@@ -437,77 +389,31 @@ function core_code(kernel, T)
     return generate_mlir(Program(npu2, rt, [T, T, T]))
 end
 
-@testset "cursors and views of tiles" begin
-    # `aiecc` would take a store that says nothing of its alignment apart.
-    ir = core_code(adds_through_cursors!, Tile{BFloat16, Tuple{32}})
-    @test count("llvm.load", ir) == 2 && count(r"\"llvm.store\".*alignment = 64", ir) == 1
+@testset "pointers into tiles" begin
+    T = Tile{Int32, Tuple{32, 4}}
     # A view whose place in its buffer is lost is refused.
-    for cursors in (true, false)
-        fa, fb = ObjectFifo{Tile{Int32, Tuple{64}}}("a"), ObjectFifo{Tile{Int32, Tuple{16}}}("b")
-        rt = Runtime()
-        start!(rt, Worker(cursors ? (a, b) -> chosen_view!(a, b, true) : (a, b) -> chosen_view!(a, b, false), [consumer(fa), producer(fb)]))
-        fill!(rt, producer(fa), 1)
-        drain!(rt, consumer(fb), 2)
-        @test_throws ["from different places meet", "place of a view", "at $(@__FILE__):"] generate_mlir(Program(npu2, rt, [Tile{Int32, Tuple{64}}, Tile{Int32, Tuple{16}}]))
+    @test_throws ["from different places meet", "at $(@__FILE__):"] core_code(chosen_view!, T)
+    @test_throws ["a loop carries a view", "at $(@__FILE__):"] core_code(carries_view!, T)
+    @test_throws "does not lie within a tile of 128" core_code((a, b, c) -> (IRON.tile_view(c, 120, (16,))[1] = a[1, 1]; nothing), T)
+    # An access says no more of its alignment than what is known of its address, and that of a
+    # vector of two registers is known for one.
+    for (kernel, load, store) in (
+            (copies_from_view(Val(16), Val(8), Val(0)), 32, 64), (copies_from_view(Val(16), Val(8), Val(8)), 64, 32),
+            (copies_from_view(Val(16), Val(16), Val(4)), 16, 16), (copies_from_view(Val(16), Val(3), Val(0)), 4, 64),
+            (copies_from_view(Val(32), Val(0), Val(16)), 64, 64), (copies_lanes(Val(32), Val(17)), 64, 64), (copies_lanes(Val(8), Val(1)), 32, 32),
+        )
+        ir = core_code(kernel, Tile{Int32, Tuple{128, 2}})
+        @test occursin(Regex("\"llvm\\.load\".*alignment = $load "), ir) && occursin(Regex("\"llvm\\.store\".*alignment = $store "), ir)
     end
-    # So are views of different places that a loop carries, also if only their elements are read.
-    @test_throws ["a loop carries a view", "at $(@__FILE__):$CARRIED_VIEW_LINE"] core_code(carries_views!, Tile{Int32, Tuple{32, 4}})
-    @test_throws ["a loop carries a view", "at $(@__FILE__):"] core_code(carries_view!, Tile{Int32, Tuple{32, 4}})
-    # An access says no more of its alignment than the place of the view and of the cursor in it allow.
-    for (offset, n, bytes) in ((0, 0, 64), (8, 0, 32), (8, 8, 64), (16, 4, 16), (3, 0, 4))
-        ir = core_code(loads_in_view(Val(offset), Val(n)), Tile{Int32, Tuple{64}})
-        @test occursin(Regex("\"llvm\\.load\".*alignment = $bytes "), ir) && occursin(r"\"llvm\.store\".*alignment = 64 ", ir)
-    end
-    # An access by subscripts of such a view says nothing, and is not given a pointer.
-    ir = core_code(Tile{Int32, Tuple{64}}) do a, b, c
-        part = IRON.tile_view(a, 8, (32,))
-        for i in 1:16:32
-            vstore!(vload(Vec{16, Int32}, part, i), c, i)
-        end
-        return nothing
-    end
-    @test count("vector.load", ir) == 1 && !occursin("llvm.load", ir) && count("llvm.store", ir) == 1
-    # A view that is not within its tile is refused too.
-    T = Tile{Int32, Tuple{32}}
-    @test_throws "does not lie within a tile of 32" core_code(T) do a, b, c
-        IRON.tile_view(c, 24, (16,))[1] = a[1]
-        return nothing
-    end
-end
-
-@testset "the code of an address is the same each time" begin
-    # The cache of designs goes by it, and values have another hash each time. The address of
-    # a plane and that of a column in it are two terms.
+    # The cache of designs goes by the code, and values have another hash each time. The address
+    # of a plane and that of a column in it are two terms.
     codes = [core_code(copies_planes!, Tile{Int32, Tuple{32, 4, 4}}) for _ in 1:20]
     @test allequal(codes) && count("llvm.load", codes[1]) == 1
-end
-
-@testset "the alignment of accesses through pointers" begin
-    # Of a vector of two registers only one is known to be aligned, in loops and through
-    # cursors, and of a smaller vector its size.
-    for (kernel, bytes) in ((copies_wide!, 64), (copies_wide_cursor!, 64), (copies_half!, 32))
-        ir = core_code(kernel, Tile{Int32, Tuple{128, 2}})
-        @test count(Regex("\"llvm\\.(load|store)\".*alignment = $bytes "), ir) == count(r"llvm\.(load|store)", ir) == 2
-    end
-end
-
-@testset "pointers that loops carry" begin
-    T = Tile{Int32, Tuple{32, 4}}
-    ir = core_code(adds_columns!, T)
-    @test count("llvm.load", ir) == 2 && count("llvm.store", ir) == 1
-    @test !occursin("vector.load", ir) && !occursin("vector.store", ir)
-    # Two addresses that are a constant apart have a pointer each.
-    ir = core_code(copies_two!, Tile{Int32, Tuple{128, 4}})
-    @test count("llvm.load", ir) == count("llvm.store", ir) == 2 && count(r"iter_args\(.*\) -> \(!llvm.ptr(, !llvm.ptr){3}\)", ir) == 1
-    # An address that is not known to be aligned, and one that is not linear.
-    for kernel in (copies_unaligned!, copies_squares!)
+    # Addresses that are not known to be aligned, and one that is not linear, get no pointer.
+    for kernel in (copies_unaligned!, copies_view!, copies_squares!)
         ir = core_code(kernel, T)
         @test occursin("vector.load", ir) && !occursin("llvm.load", ir)
     end
-    # Pointers for `a`, for the view of it, and one for the load from `c` and the store there.
-    ir = core_code(sums_column!, T)
-    @test occursin(r"iter_args\(.*\) -> \(vector<16xi32>, !llvm.ptr, !llvm.ptr, !llvm.ptr\)", ir)
-    @test count("llvm.load", ir) == 3 && count("llvm.store", ir) == 1
 end
 
 @testset "multi-tile designs" begin

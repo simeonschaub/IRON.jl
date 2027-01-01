@@ -48,7 +48,6 @@ end
 
 Base.lock(c::SessionCache) = lock(c.lock)
 Base.unlock(c::SessionCache) = unlock(c.lock)
-Base.get(c::SessionCache, key, default) = @lock c get(current_entries(c), key, default)
 function Base.get!(make::Base.Callable, c::SessionCache, key)
     return @lock c begin
         found, world = look_up(c, key)
@@ -60,27 +59,24 @@ Base.values(c::SessionCache) = @lock c collect(values(current_entries(c)))
 Base.empty!(c::SessionCache) = (@lock c empty!(c.entries); c)
 
 """
-    once!(make, cache, key; keep = Returns(true))
+    once!(make, cache, key)
 
-The entry of `cache` for `key`, which `make()` makes if there is none and which
-is then stored if `keep` says so of it.
+The entry of `cache` for `key`, which `make()` makes and stores if there is none.
 
 Making a plan or a design can take `aiecc` a whole build, so the lock of the
 cache is held only to look at it and to store into it. Tasks that ask for the
 same key while it is made wait for the one making it and get its entry, so a
 design is built once; tasks that ask for anything else, or run launches that
-have their plans, do not wait. If `make` throws, or what it makes is not kept,
-the tasks that wait try one after another: no two tasks make the entry of a key
-at the same time.
+have their plans, do not wait. If `make` throws, the tasks that wait try one after
+another: no two tasks make the entry of a key at the same time.
 """
-function once!(make, cache::SessionCache, key; keep = Returns(true))
+function once!(make, cache::SessionCache, key)
     found, _ = look_up(cache, key)
     found === missing || return found
     making = @lock cache get!(ReentrantLock, cache.making, key)
     return @lock making begin
         found, world = look_up(cache, key)
         found === missing || return found
-        value = make()
-        keep(value) ? store!(cache, key, value, world) : value
+        store!(cache, key, make(), world)
     end
 end
