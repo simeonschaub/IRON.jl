@@ -345,6 +345,10 @@ end
         # Unsigned lanes are widened as signed ones and lose the bits of the sign.
         @test on_host(x -> x % UInt32, collect(0x7ff8:0x8007), UInt32) == 0x7ff8:0x8007
         @test on_host(x -> x % UInt16, UInt8[0:15; 120:135], UInt16) == [0:15; 120:135]
+        # `asinh` has an operation that only cores have.
+        for f in filter(!=(asinh), SIGN_KEEPING)
+            @test signbit.(on_host(f, [SMALL_FLOATS; SMALL_FLOATS], Float32)) == signbit.(f.([SMALL_FLOATS; SMALL_FLOATS]))
+        end
     end
 
     @testset "float and integer lanes convert" begin

@@ -79,12 +79,13 @@ dispatch, raises a [`KernelError`](@ref) that names it and the line.
 ### Scalar floating point on a core
 
 Scalar floating-point code is correct but slow. The compiler of the cores
-does not round every scalar float operation correctly, so IRON emits calls of
-library routines instead (compiler-rt) where it does not. A scalar kernel
-therefore computes what the same Julia code computes on the host, bit for
-bit, at the cost of a function call of a few hundred cycles for each
-operation. A conversion from an integer to `BFloat16` or `Float16` has no
-correctly rounding routine and is rejected.
+does not round every scalar float operation correctly, so where it does not,
+IRON emits calls of library routines (compiler-rt) instead. Arithmetic on
+`BFloat16` and `Float16` is done in `Float32` and rounded once. A scalar
+kernel therefore computes what the same Julia code computes on the host, bit
+for bit, at the cost of a function call for each operation. `max` and
+`min` of `Float32` and `Float16` are an exception: of a zero and a negative zero
+they give the second.
 
 The vector unit is where floating point is fast.
 

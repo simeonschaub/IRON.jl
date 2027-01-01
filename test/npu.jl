@@ -1103,7 +1103,7 @@ if npu_present()
 
         @testset "`copysign` keeps every bit" begin
             bits(x::Vector{T}) where {T} = reinterpret(Base.uinttype(T), x)
-            for (T, N) in ((Float16, 1), (BFloat16, 1), (Float32, 1), (Float64, 1), (Float32, 16), (BFloat16, 32))
+            for (T, N) in ((Float16, 1), (BFloat16, 1), (Float32, 1), (Float64, 1), (Float32, 16), (BFloat16, 16), (BFloat16, 32))
                 positive = T[0, 1, 1.5, Inf, NaN, floatmin(T), nextfloat(zero(T)), floatmax(T)]
                 special = [positive; -positive]
                 a, b = repeat(special; inner = 16), repeat(special; outer = 16)
@@ -1111,6 +1111,13 @@ if npu_present()
                 # Not `copysign` of the host, which takes the sign from a `BFloat16` that is a `NaN`.
                 sign = only(bits([T(-0.0)]))
                 @test bits(c) == bits(a) .& ~sign .| bits(b) .& sign
+            end
+        end
+
+        @testset "functions that keep the sign of a zero" begin
+            fs, x = map(f -> (x, y) -> f(x), SIGN_KEEPING), [SMALL_FLOATS; SMALL_FLOATS]
+            for (f, got) in zip(fs, on_lanes(fs, 16, x, x; stack_size = 20480))
+                @test signbit.(got) == signbit.(f.(x, x))
             end
         end
 
