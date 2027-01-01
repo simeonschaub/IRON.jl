@@ -782,9 +782,10 @@ function transfer_bd(p::Program, t::Transfer, (arg, pattern)::Pair)
     return pattern.offset, length(pattern), dims
 end
 
-# The runtime sequence of `p`. `kept` has the values of its links that keep what they are sent
-# (see `kept_design!`), or is `nothing` for a sequence without its design.
-function emit_runtime_sequence!(ctx::IR.Context, p::Program, kept = nothing)
+# The runtime sequence of `p`. `kept` has the parts of the design for its links that keep what they
+# are sent (see `kept_design!`), and `allocation` tells by which name the design has a FIFO of the
+# host's.
+function emit_runtime_sequence!(ctx::IR.Context, p::Program, kept::AbstractDict; allocation = identity)
     arg_types = IR.Type[memref_type(ctx, T) for T in p.argtypes]
     body = IR.Block(arg_types, [loc(ctx) for _ in arg_types])
 
@@ -793,8 +794,7 @@ function emit_runtime_sequence!(ctx::IR.Context, p::Program, kept = nothing)
     end
     # The programs of the memory tiles that keep what they are sent, and what the
     # sequence has not started yet for each, as `(elements, repeat)`.
-    values_of(l) = kept === nothing ? placed_values!(body, ctx, l) : kept[only(l.inputs).name]
-    programs = Dict(only(l.inputs).name => KeptProgram(ctx, body, l, values_of(l)) for l in p.runtime.links if is_kept(l))
+    programs = Dict(only(l.inputs).name => KeptProgram(ctx, body, l, kept[only(l.inputs).name]) for l in p.runtime.links if is_kept(l))
     coming = Dict(name => Tuple{Int, Int}[] for name in keys(programs))
     for t in transfers(p.runtime)
         haskey(coming, t.endpoint.fifo.name) || continue
@@ -824,8 +824,8 @@ function emit_runtime_sequence!(ctx::IR.Context, p::Program, kept = nothing)
                 push!(blocks[i], dma_bd_op(ctx, IR.argument(body, part.first), dims, len; offset))
             end
             # A task only needs a completion token when the sequence may wait on it.
-            task = dma_configure_task_for_op(
-                ctx, step.endpoint.fifo.name, descriptor_chain(ctx, blocks);
+            task = dma_configure_task_op(
+                ctx, allocation(name), descriptor_chain(ctx, blocks);
                 issue_token = step.wait, repeat,
             )
             push!(body, task)
@@ -878,7 +878,15 @@ sizes of their buffers (see [`instructions`](@ref)).
 """
 function generate_sequence(p::Program; ctx::IR.Context = context())
     check_sequence(p)
-    op = emit_runtime_sequence!(ctx, p)
+    # The sequence uses parts of the memory tiles, which are in a device around it.
+    device = IR.Block(IR.Type[], IR.Location[])
+    tile(type) = IR.result(push!(device, logical_tile_op(ctx, type)), 1)
+    kept = Dict{String, KeptParts}(
+        only(l.inputs).name => kept_design!(device, ctx, l, tile(MemTile), tile(ShimNOCTile), Pair{Int, IR.Value}[])
+            for l in p.runtime.links if is_kept(l)
+    )
+    op = push!(device, emit_runtime_sequence!(ctx, p, kept))
+    device_op(ctx, p.device, p.name, region(device))
     IR.verify(op) || error("IRON: generated an invalid runtime sequence (see the diagnostics above)")
     return string(op)
 end
@@ -943,14 +951,14 @@ function generate_mlir(p::Program; canonicalize::Bool = true, ctx::IR.Context = 
         )
     end
 
-    kept_values = Dict{String, KeptValues}()
+    kept_parts = Dict{String, KeptParts}()
     for (l, tile) in zip(rt.links, link_tiles)
         if is_kept(l)
             from, to = only(l.inputs).name, only(l.outputs).name
             haskey(shim_tiles, from) || error("IRON: a memory tile keeps what the host sends, and \"$from\" has another producer")
             workers = Int[h.index for h in last(holders(p, to)) if h.kind === :worker]
             isempty(workers) && error("IRON: a memory tile keeps what cores take, and no worker takes \"$to\"")
-            kept_values[from] = kept_design!(device_body, ctx, l, tile, shim_tiles[from], [w => core_tiles[w] for w in workers])
+            kept_parts[from] = kept_design!(device_body, ctx, l, tile, shim_tiles[from], [w => core_tiles[w] for w in workers])
             continue
         end
         push!(
@@ -989,7 +997,7 @@ function generate_mlir(p::Program; canonicalize::Bool = true, ctx::IR.Context = 
         )
     end
 
-    push!(device_body, emit_runtime_sequence!(ctx, p, kept_values))
+    push!(device_body, emit_runtime_sequence!(ctx, p, kept_parts))
     push!(device_body, end_op(ctx))
 
     mod = IR.Module(loc(ctx))

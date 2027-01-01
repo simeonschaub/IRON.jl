@@ -50,6 +50,10 @@ i32(x, ctx) = IR.Attribute(Int32(x), IR.Type(Int32; context = ctx))
 loc(ctx) = IR.Location(; context = ctx)
 symbols(names, ctx) = IR.Attribute([IR.FlatSymbolRefAttribute(n; context = ctx) for n in names]; context = ctx)
 
+# `arith.constant`, also in a context that does not know `arith`, such as that of a placed design.
+constant_op(ctx, x::Integer) =
+    create_op("arith.constant", loc(ctx); results = [IR.Type(Int32; context = ctx)], properties = ["value" => i32(x, ctx)])
+
 # `aie.device`: the top-level container for a design.
 function device_op(ctx, dev::AIEDevice, sym_name::AbstractString, body::IR.Region)
     return create_op(
@@ -281,21 +285,30 @@ function runtime_sequence_op(ctx, sym_name::AbstractString, body::IR.Region)
     )
 end
 
-# `aiex.dma_configure_task_for`: build a DMA task targeting an objectfifo. The task
-# runs its buffer descriptor `repeat` times.
-function dma_configure_task_for_op(
-        ctx, alloc::AbstractString, body::IR.Region;
+# A DMA channel of a placed design: its tile, and the attributes that a task on it has.
+struct PlacedChannel
+    tile::IR.Value
+    channel::IR.Attribute
+    direction::IR.Attribute
+end
+
+# Build a DMA task that runs its buffer descriptors `repeat` times: `aiex.dma_configure_task_for`
+# on what has the name `on`, such as a FIFO of the host's, or `aiex.dma_configure_task` on a
+# channel of a placed design.
+function dma_configure_task_op(
+        ctx, on::Union{String, PlacedChannel}, body::IR.Region;
         issue_token::Bool = false, repeat::Integer = 1,
     )
-    properties = Pair{String, IR.Attribute}[
-        "alloc" => IR.FlatSymbolRefAttribute(String(alloc); context = ctx),
-    ]
+    placed = on isa PlacedChannel
+    properties = placed ? ["channel" => on.channel, "direction" => on.direction] :
+        ["alloc" => IR.FlatSymbolRefAttribute(on; context = ctx)]
     # `issue_token` is a unit-style flag: present means true, absent means false.
     issue_token && push!(properties, "issue_token" => IR.Attribute(true; context = ctx))
     # The attribute counts the repetitions after the first.
     repeat > 1 && push!(properties, "repeat_count" => i32(repeat - 1, ctx))
     return create_op(
-        "aiex.dma_configure_task_for", loc(ctx);
+        placed ? "aiex.dma_configure_task" : "aiex.dma_configure_task_for", loc(ctx);
+        operands = placed ? [on.tile] : IR.Value[],
         results = [IR.IndexType(; context = ctx)],
         regions = [body],
         properties,
@@ -346,14 +359,6 @@ function descriptor_chain(ctx, blocks::Vector{IR.Block})
     end
     return chain
 end
-
-# A value of the design that a sequence on its own uses, such as a buffer, by its name in the
-# design: `placed_tasks` puts the value there in its place.
-placed_op(ctx, sym_name::AbstractString, type::IR.Type) = create_op(
-    "iron.placed", loc(ctx);
-    results = [type],
-    properties = ["sym_name" => IR.Attribute(String(sym_name); context = ctx)],
-)
 
 for (jl_name, op_name) in (
         (:dma_start_task_op, "aiex.dma_start_task"),

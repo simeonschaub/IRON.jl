@@ -224,8 +224,8 @@ const CHECKPOINT_MANIFEST = "manifest.json"
 
 What `aiecc` saved of a build that was cut at the placed and routed design (see
 `aiecc --checkpoint` and `--cut` in `tools/aiecc/README.md` of MLIR-AIE):
-`design`, the placed design as MLIR text, `manifest`, the file `aiecc` wrote to
-resume the build from, kept as it is, and `insts`, the name the build gives its
+`design`, the placed design as MLIR text in the generic form of its operations,
+`manifest`, the file `aiecc` wrote to resume the build from, kept as it is, and `insts`, the name the build gives its
 instructions. [`aiecc_instructions`](@ref) resumes it with another runtime
 sequence in the design.
 """
@@ -259,7 +259,9 @@ function read_checkpoint(dir::AbstractString, insts::AbstractString)
         "IRON: aiecc's checkpoint in $dir does not resume at $CHECKPOINT_IR alone; \
         its manifest is\n$text"
     )
-    return Checkpoint(text, read(design, String), String(insts))
+    # MLIR.jl does not know the `aie` dialect, and parses only the generic form of its operations.
+    generic = read(`$(mlir_aie_jll.aie_opt()) --mlir-print-op-generic $design`, String)
+    return Checkpoint(text, generic, String(insts))
 end
 
 """
@@ -294,36 +296,6 @@ function relocate_manifest(
     return replace(manifest, r"\"[^\"\\]*\"" => string -> "\"" * relocate_paths(string[2:(end - 1)], here) * "\"")
 end
 
-# `sequence` with the transfers of memory tiles that keep what they are sent (see `kept.jl`) on
-# the buffers, locks, tiles and channels of `design`. Several links can be on one tile, so the
-# channels of a link are those of the tasks that use its buffer.
-function placed_tasks(design::AbstractString, sequence::AbstractString)
-    # Each `placed_op` is a line of its own. Its value is a number, such as `%3`, which is not its
-    # name in `design`.
-    for m in eachmatch(r"\h*(%\d+) = \"iron\.placed\"\(\) <\{sym_name = \"([^\"]+)\"\}>.*\n", sequence)
-        number, name = m
-        placed = match(Regex("(%\\S+) = aie\\.(?:buffer|lock)\\(.*sym_name = \"\\Q$name\\E\""), design)
-        placed === nothing && error("IRON: the runtime sequence uses \"$name\" of a memory tile, which the checkpointed design does not have")
-        value = placed[1]
-        sequence = replace(replace(sequence, m.match => ""), Regex("$number\\b") => value)
-        endswith(name, "_kept") || continue
-        link = chopsuffix(name, "_kept")
-        for (endpoint, way, direction) in (("$(link)_recv", "S2MM", 0), ("$(link)_send", "MM2S", 1))
-            task = Regex("\"aiex\\.dma_configure_task_for\"\\(\\) <\\{alloc = \\Q$(symbol_ref(endpoint))\\E(?=[,}])(.*?)\\}> \\(\\{(.*?)\\}\\) : \\(\\)", "s")
-            occursin(task, sequence) || continue
-            on = match(Regex("aiex\\.dma_configure_task\\((%\\S+), $way, (\\d+)\\) \\{[^}]*?aie\\.dma_bd\\(\\Q$value\\E "), design)
-            on === nothing && error("IRON: the runtime sequence uses \"$endpoint\", which the checkpointed design has no channel for")
-            tile, channel = on
-            sequence = replace(
-                sequence, task => SubstitutionString(
-                    "\"aiex.dma_configure_task\"($tile) <{channel = $channel : i32, direction = $direction : i32\\1}> ({\\2}) : (index)"
-                )
-            )
-        end
-    end
-    return sequence
-end
-
 # The paths of the text of a JSON string `text`, each with the artifact of
 # `here` (by hash) that it is into where that is now.
 function relocate_paths(text::AbstractString, here::Dict{String, String})
@@ -349,74 +321,56 @@ function relocate_paths(text::AbstractString, here::Dict{String, String})
     return join(parts)
 end
 
-# A reference to a symbol in MLIR's text: `@name`, or `@"name"` for a name that is
-# not an identifier, such as one with a `-` or that starts with a digit.
-const SYMBOL = raw"@(?:\"(?:[^\"\\]|\\.)*\"|[A-Za-z_][\w$.]*)"
-symbol_name(ref::AbstractString) = startswith(ref, "@\"") ? unescape_string(ref[3:(end - 1)]) : ref[2:end]
-symbol_ref(name::AbstractString) = occursin(r"^[A-Za-z_][\w$.]*$", name) ? "@$name" : "@\"$(escape_string(name))\""
-
 """
-    splice_sequence(design, sequence) -> String
+    with_sequence(design, program) -> String
 
-`design`, the MLIR text of a placed design, with its runtime sequence replaced by
-`sequence`, the text of another `aie.runtime_sequence` op. The FIFOs that the
-sequence fills and drains are referred to by their names, which the placed
-design gives the shim DMA allocations of host FIFOs as `<name>__shim_alloc`, or
-as they are. A FIFO whose name ends in `__shim_alloc` could be taken for another
-one, and is an error.
+`design`, a placed design as [`Checkpoint`](@ref) has it, with the runtime sequence of `program`
+in place of its own.
 """
-function splice_sequence(design::AbstractString, sequence::AbstractString)
-    lines = split(design, '\n')
-    first = findfirst(l -> startswith(lstrip(l), "aie.runtime_sequence"), lines)
-    first === nothing && error("IRON: the checkpointed design has no runtime sequence")
-    count(l -> startswith(lstrip(l), "aie.runtime_sequence"), lines) == 1 ||
-        error("IRON: the checkpointed design has more than one runtime sequence")
-    # The op ends on the first line after which its braces are balanced again;
-    # braces in string literals do not count.
-    depth, last = 0, nothing
-    for i in first:length(lines)
-        quoted, escaped = false, false
-        for ch in lines[i]
-            if quoted
-                escaped ? (escaped = false) : ch == '\\' ? (escaped = true) : ch == '"' && (quoted = false)
-            elseif ch == '"'
-                quoted = true
-            elseif ch == '{'
-                depth += 1
-            elseif ch == '}'
-                depth -= 1
-            end
-        end
-        if depth == 0 && i > first
-            last = i
-            break
-        end
-    end
-    last === nothing && error("IRON: the runtime sequence of the checkpointed design does not end")
-    allocations = Set(symbol_name(m.captures[1]) for m in eachmatch(Regex("aie\\.shim_dma_allocation ($SYMBOL)\\("), design))
-    renamed = replace(
-        placed_tasks(design, sequence), Regex(SYMBOL) => function (ref)
-            name = symbol_name(ref)
-            endswith(name, "__shim_alloc") && error(
-                "IRON: the runtime sequence uses $ref, and a FIFO whose name ends in \
-                `__shim_alloc` could be taken for another one in the placed design; rename it"
-            )
-            name in allocations && return ref
-            "$(name)__shim_alloc" in allocations && return symbol_ref("$(name)__shim_alloc")
-            error("IRON: the runtime sequence uses $ref, which the checkpointed design does not allocate")
-        end,
+function with_sequence(design::AbstractString, p::Program)
+    # No dialect is registered: MLIR.jl would verify the cores by rules for which it lacks `aie`'s.
+    ctx = IR.Context(IR.DialectRegistry())
+    IR.allow_unregistered_dialects!(true; context = ctx)
+    mod = parse(IR.Module, design; context = ctx)
+    # `aiecc` adds a device of its own, which has no sequence.
+    sequences = [op for device in IR.body(mod) for op in only(only(device)) if IR.name(op) == "aie.runtime_sequence"]
+    length(sequences) == 1 || error("IRON: the checkpointed design has $(length(sequences)) runtime sequences, not one")
+    old = only(sequences)
+    device = IR.block(old)
+    named = Dict(
+        String(IR.getattr(op, "sym_name")) => op for op in device
+            if IR.name(op) in ("aie.buffer", "aie.lock", "aie.shim_dma_allocation")
     )
-    return join([lines[1:(first - 1)]; renamed; lines[(last + 1):end]], '\n')
+    kept = Dict(only(l.inputs).name => placed_parts(named, old, only(l.inputs).name) for l in p.runtime.links if is_kept(l))
+    sequence = emit_runtime_sequence!(ctx, p, kept; allocation = name -> placed_allocation(named, name))
+    IR.insert_before!(device, old, sequence)
+    IR.dispose(IR.rmfromparent!(old))
+    text = string(IR.Operation(mod))
+    IR.dispose(mod)
+    IR.dispose(ctx)
+    return text
+end
+
+# The name of the shim DMA allocation of the host's FIFO `name`: `<name>__shim_alloc`, or the
+# FIFO's own. A FIFO whose name ends in `__shim_alloc` could be taken for another one.
+function placed_allocation(named::Dict{String, IR.Operation}, name::String)
+    endswith(name, "__shim_alloc") && error(
+        "IRON: the runtime sequence uses \"$name\", and a FIFO whose name ends in \
+        `__shim_alloc` could be taken for another one in the placed design; rename it"
+    )
+    for allocation in (name, "$(name)__shim_alloc")
+        haskey(named, allocation) && return allocation
+    end
+    error("IRON: the runtime sequence uses \"$name\", which the checkpointed design does not allocate")
 end
 
 """
-    aiecc_instructions(checkpoint, sequence; workdir) -> Vector{UInt32}
+    aiecc_instructions(checkpoint, program; workdir) -> Vector{UInt32}
 
-The NPU instructions of the runtime sequence `sequence` (the text of an
-`aie.runtime_sequence` op) for the design of `checkpoint`, a [`Checkpoint`](@ref)
-of a build: what `aiecc` would make of the design with this sequence, without
-placing, routing or compiling anything again. The sequence must use only what
-the design has: its FIFOs to and from the host, and as many host buffers as the
+The NPU instructions of the runtime sequence of `program` for the design of
+`checkpoint`, a [`Checkpoint`](@ref) of a build: what `aiecc` would make of the design
+with this sequence, without placing, routing or compiling anything again. The
+sequence must use only what the design has: its FIFOs to and from the host, and as many host buffers as the
 sequence it was compiled with.
 
 This is `aiecc --resume` on the checkpoint as `aiecc` saved it, in which the
@@ -426,18 +380,18 @@ with the command line of the one that was cut, so with its flags and toolchain,
 where the toolchain is now ([`relocate_manifest`](@ref)).
 """
 function aiecc_instructions(
-        checkpoint::Checkpoint, sequence::AbstractString;
+        checkpoint::Checkpoint, p::Program;
         workdir::Union{Nothing, AbstractString} = nothing,
     )
     workdir === nothing &&
-        return in_workdir(dir -> aiecc_instructions(checkpoint, sequence; workdir = dir))
+        return in_workdir(dir -> aiecc_instructions(checkpoint, p; workdir = dir))
     dir = joinpath(workdir, "resumed")
     rm(dir; force = true, recursive = true)
     mkpath(joinpath(dir, "checkpoint", CHECKPOINT_IR))
     write(joinpath(dir, "checkpoint", CHECKPOINT_MANIFEST), relocate_manifest(checkpoint.manifest))
     write(
         joinpath(dir, "checkpoint", CHECKPOINT_IR, CHECKPOINT_IR),
-        splice_sequence(checkpoint.design, sequence),
+        @lock(GENERATE_LOCK, with_sequence(checkpoint.design, p)),
     )
     insts = joinpath(dir, checkpoint.insts)
     cmd = Cmd(`$(aiecc()) --resume=checkpoint/$CHECKPOINT_MANIFEST --get=$(checkpoint.insts)`; dir)
