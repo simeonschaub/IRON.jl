@@ -282,7 +282,11 @@ end
         # Numbers promote as on the host: an `Int` makes the lanes 64 bits wide.
         @test_throws "Vec{16, Int64}" lanewise(x -> ifelse(x <= 3, x, x), Int32, 16)
         # The vector unit has no product of those.
-        for (f, T) in ((x -> x * 2, Int32), (x -> x * x, UInt64), (x -> muladd(x, x, x), Int64))
+        products = (
+            (x -> x * 2, Int32), (x -> x * x, UInt64), (x -> muladd(x, x, x), Int64), (x -> muladd(x, 2, x), Int32),
+            (x -> fma(x, x, x), Int64), (x -> x^3, UInt64), (abs2, Int64), (x -> evalpoly(x, (1, 2, 3)), Int32),
+        )
+        for (f, T) in products
             @test_throws "`*` and `muladd` do not compile for Vec{16, $(T === UInt64 ? T : Int64)}" lanewise(f, T, 16)
         end
         # A signed and an unsigned integer have an unsigned common type, which does

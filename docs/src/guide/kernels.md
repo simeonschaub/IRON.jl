@@ -188,7 +188,7 @@ says `x^2`, `abs(x)` or `ifelse(x > 0, x, y)` of a vector as it would of a
 number. Each works on whole vectors and none can throw. A number among the
 operands is put in every lane and promoted as on the host: `x > 0` compares
 in the type of `x`, but `x + 1` of `Int32` lanes asks for lanes of `Int64`,
-which do not exist. Write `x + Int32(1)`.
+which a core can neither store nor multiply. Write `x + Int32(1)`.
 
 Few of these functions are instructions of the vector unit. The others are
 built from what it has. The table says how, with the largest error measured
