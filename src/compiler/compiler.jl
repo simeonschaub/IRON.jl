@@ -336,41 +336,21 @@ const NARROW_FLOATS = (Float16, BFloat16)
 const FLOAT_ARITH = (Base.add_float, Base.sub_float, Base.mul_float, Base.div_float)
 const FLOAT_CONVERSIONS = (Base.fpext, Base.fptrunc, Base.sitofp, Base.uitofp, Base.fptosi, Base.fptoui)
 
-# Make the core that `block` is code of round halves to even from here on (see
-# `rounding_setter`). Nothing for a device whose setter is not known.
-function round_to_even!(ctx::IR.Context, core::CoreContext, block::IR.Block, device)
-    setter = rounding_setter(device)
-    setter === nothing && return nothing
-    values = map((ROUNDING_REGISTER, ROUND_TO_EVEN)) do value
-        constant = arith.constant(; value = i32(value, ctx), location = loc(ctx))
-        push!(block, constant)
-        IR.result(constant, 1)
-    end
-    return external_call!(ctx, core.design, block, setter, IR.Value[values...], nothing)
-end
-
 # What a call of such a function is emitted as. It is a `func.call`, but the
 # verifier here cannot resolve the callee of one: the device that declares it is an
 # operation this context does not know, so not a symbol table to it. The module's
 # text names the operation `func.call`.
 const EXTERNAL_CALL = "iron.external_call"
 
-# Call the function `name` of the core's runtime with `args`, returning its result
-# of type `result`, or `nothing` for a function without one.
-external_call!(kc::KernelContext, block::IR.Block, name::String, args::Vector{IR.Value}, result) =
-    external_call!(kc.ctx, kc.core.design, block, name, args, result)
-function external_call!(
-        ctx::IR.Context, design::DesignContext, block::IR.Block, name::String, args::Vector{IR.Value},
-        result::Union{Nothing, IR.Type},
-    )
-    design.externals[name] = "($(join(string.(IR.type.(args)), ", "))) -> $(something(result, "()"))"
+# Call the function `name` of the core's runtime with `args`: its result, of type `result`.
+function external_call!(kc::KernelContext, block::IR.Block, name::String, args::Vector{IR.Value}, result::IR.Type)
+    kc.core.design.externals[name] = "($(join(string.(IR.type.(args)), ", "))) -> $result"
     op = create_op(
-        EXTERNAL_CALL, loc(ctx);
-        operands = args, results = result === nothing ? IR.Type[] : IR.Type[result],
-        properties = ["callee" => IR.FlatSymbolRefAttribute(name; context = ctx)],
+        EXTERNAL_CALL, loc(kc.ctx);
+        operands = args, results = IR.Type[result],
+        properties = ["callee" => IR.FlatSymbolRefAttribute(name; context = kc.ctx)],
     )
-    push!(block, op)
-    return result === nothing ? nothing : IR.result(op, 1)
+    return push_result!(block, op)
 end
 
 # Whether the scalar operation or conversion `fn` (one of `FLOAT_ARITH` and
@@ -686,20 +666,7 @@ function emit_scalar!(kc::KernelContext, block::IR.Block, T, fn, ops)
         end
         return op(arith.addf, op(arith.mulf, x, y), z)
     elseif fn === Base.copysign_float
-        # A selection between the two signs of `x`, by the sign bit of `y`: the core
-        # compiler has no code for the two bits put together.
-        I = signed_bits(T)
-        integer(o) = push_result!(block, arith.bitcast(lookup!(kc, block, o); out = mlir_type(kc.ctx, I), location = loc(kc.ctx)))
-        x, y = integer(ops[1]), integer(ops[2])
-        negative = compare!(kc, block, arith.cmpi, 2, y, lookup!(kc, block, zero(I)))
-        signed = push_result!(
-            block,
-            arith.select(
-                negative, op(arith.ori, x, lookup!(kc, block, typemin(I))), op(arith.andi, x, lookup!(kc, block, typemax(I)));
-                result = IR.type(x), location = loc(kc.ctx),
-            ),
-        )
-        return push_result!(block, arith.bitcast(signed; out = type(), location = loc(kc.ctx)))
+        return op(math.copysign, lookup!(kc, block, ops[1]), lookup!(kc, block, ops[2]))
     elseif fn === Base.neg_float || fn === Base.abs_float
         builder = fn === Base.neg_float ? arith.negf : math.absf
         return push_result!(block, builder(lookup!(kc, block, ops[1]); result = type(), location = loc(kc.ctx)))
@@ -722,10 +689,6 @@ function emit_float_order!(kc::KernelContext, block::IR.Block, T, builder, ops)
     z = push_result!(block, builder(x, y; result = mlir_type(kc.ctx, S), location = loc(kc.ctx)))
     return convert_core_float!(kc, block, z, S, T)
 end
-
-# The signed integer with the bits of the float `T`.
-signed_bits(@nospecialize(T)) = bitwidth(T) == 16 ? Int16 : bitwidth(T) == 32 ? Int32 :
-    throw(KernelError("cannot compile a change of the sign of a $(latest_string(T))"))
 
 # `x << n` and the like. MLIR leaves a shift by the width of `x` or more
 # undefined, where Julia gives zero or, for `>>` of a signed integer, the sign.

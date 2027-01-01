@@ -52,7 +52,7 @@ Array(b) == Int32.(1:1024)
 
 `examples/add_one.jl` is this design end to end. `compile` takes a `flags`
 keyword that is passed to `aiecc`, and `workdir` to keep the build. IRON needs
-`mlir_aie_jll` 1.5.0+3 and `AIE_LLVM_Toolchain_jll` 22.0.0+5 or later, and
+`mlir_aie_jll` 1.5.0+4 and `AIE_LLVM_Toolchain_jll` 22.0.0+5 or later, and
 `compile` says so if one is older.
 
 ## What a kernel can do
@@ -95,7 +95,9 @@ does not round every scalar float operation correctly, so where it does not,
 IRON emits calls of library routines (compiler-rt) instead. Arithmetic on
 `BFloat16` and `Float16` is done in `Float32` and rounded once. A scalar
 kernel therefore computes what the same Julia code computes on the host, bit
-for bit, at the cost of a function call for each operation.
+for bit, at the cost of a function call for each operation. `max` and
+`min` of `Float32` and `Float16` are an exception: of a zero and a negative zero
+they give the second.
 
 The vector unit is where floating point is fast.
 
@@ -215,7 +217,8 @@ except for the sign of a zero.
 | function | 16 lanes of `Float32` | `BFloat16` lanes |
 |:---------|:----------------------|:-----------------|
 | `-x` | the unit's negation of an accumulator; exact | the same, 16 or 32 lanes |
-| `abs`, `copysign` | the larger or smaller of the bits of `x` and `-x`, as integers; exact | the same, 16 or 32 lanes |
+| `abs` | the larger of the bits of `x` and `-x`, as integers; exact | the same, 16 or 32 lanes |
+| `copysign` | operations on the bits; exact | the same, 16 or 32 lanes |
 | `sign` | selects by the integers ordered like the floats; a NaN gives `1` or `-1` | compares, 16 or 32 lanes; exact |
 | `<`, `<=`, `==`, `!=` with `ifelse` | compare integers that are ordered like the floats, select bits; a NaN is ordered by its bits | the unit's comparisons, 16 or 32 lanes; no `!=` |
 | `max`, `min`, `clamp` | integer `max` and `min` of the same integers; do not propagate a NaN | the unit's, 16 or 32 lanes |
@@ -253,8 +256,8 @@ infinities and NaNs.
 
 Four things differ from the host:
 
-- The negation of a zero is a positive zero, so nothing here gives a negative
-  zero, where the host's `round(-0.2f0)` or `copysign(0.0f0, -1.0f0)` does.
+- The negation of a zero is a positive zero, and other functions may give a zero
+  of the other sign too. `copysign` keeps the sign.
 - The unit's arithmetic takes a subnormal number as zero, and a function of
   `BFloat16` lanes may give zero where its value is near `floatmin`.
 - An infinity does not stay one through a product of `Float32` lanes, which
@@ -279,7 +282,7 @@ comparisons, `cmp`, `abs`, `sign`, `flipsign`, `count_ones`, `leading_zeros`,
 `isinf`, `isfinite`, `abs`, `sign`, `copysign`, `max`, `min`, powers with a
 literal integer from -2 to 3, and conversions to and from integers of 32 bits
 or fewer. `BFloat16` has the same except `max` and `min`. Of `Float64` it has
-the comparisons, `-x` and `abs`, but not `max`, `min` or `copysign`.
+the comparisons, `-x`, `abs` and `copysign`, but not `max` or `min`.
 
 `sqrt` and the functions from `exp` on in the
 [table for lanes](@ref "Functions of numbers on lanes") take a single `Float32`

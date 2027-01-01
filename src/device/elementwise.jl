@@ -24,12 +24,11 @@ lane_bits(::Type{BFloat16}) = Int16
 
 # --- signs ---------------------------------------------------------------------------
 #
-# The sign of a float is one bit, but these are not operations on the bits of the
-# lanes: the core compiler recognizes those as the float operations they are, and
-# has no vector instruction for any of them (it cannot compile a negation, a
-# magnitude or a `copysign` of a float vector). The negation is the vector unit's
-# own, of an accumulator. The others order the bits of a lane and of its negation
-# as integers, of which the larger is the magnitude and the smaller its negation.
+# The sign of a float is one bit, but a negation and a magnitude are not operations
+# on the bits of the lanes: the core compiler recognizes those as the float operations
+# they are, cannot compile the negation of a float vector, and takes its magnitude
+# lane after lane. The negation is the vector unit's own, of an accumulator. The
+# magnitude is the larger of the bits of a lane and of its negation, as integers.
 
 @intrinsic vneg(a::Vec{N, T})::Vec{N, T} where {N, T <: AbstractFloat}
 
@@ -51,13 +50,6 @@ function both_signs(a::Vec{N, T}) where {N, T <: UnitFloat}
     return vreinterpret(I, a), vreinterpret(I, -a)
 end
 
-# `magnitude`, which is not negative, with the sign of `x`.
-function with_sign(magnitude::Vec{N, T}, x::Vec{N, T}) where {N, T <: UnitFloat}
-    I = Vec{N, lane_bits(T)}
-    positive, negative = both_signs(magnitude)
-    return vreinterpret(Vec{N, T}, vselect(vlt(vreinterpret(I, x), zero(I)), negative, positive))
-end
-
 """
     abs(v::Vec)
 
@@ -72,13 +64,12 @@ Base.abs(a::Vec{N, T}) where {N, T <: Unsigned} = a
     copysign(v::Vec, w)
 
 The magnitude of each float lane of `v` with the sign of that of `w`, which may be a
-number. A zero comes out positive.
+number.
 """
 function Base.copysign(a::Vec{N, T}, b::Vec{N, T}) where {N, T <: UnitFloat}
-    I = Vec{N, lane_bits(T)}
-    one_sign, other_sign = both_signs(a)
-    negative = vlt(vreinterpret(I, b), zero(I))
-    return vreinterpret(Vec{N, T}, vselect(negative, min(one_sign, other_sign), max(one_sign, other_sign)))
+    I = lane_bits(T)
+    magnitude = vreinterpret(Vec{N, I}, a) & typemax(I)
+    return vreinterpret(Vec{N, T}, magnitude | (vreinterpret(Vec{N, I}, b) & typemin(I)))
 end
 Base.copysign(a::Vec{N, T}, b::Real) where {N, T <: UnitFloat} = copysign(a, Vec{N, T}(b))
 
@@ -358,7 +349,7 @@ const INTEGRAL = 8388608.0f0
 
 Each of 16 float lanes rounded to the nearest integer, a half to the even one, as a float,
 or converted to the integer type `T`. The result is exact, but a subnormal number is
-taken as zero, and a zero comes out positive. A lane that `T` cannot hold gives an
+taken as zero. A lane that `T` cannot hold gives an
 unspecified integer. `BFloat16` lanes are rounded as `Float32`.
 """
 function Base.round(x::Vec{N, Float32}) where {N}
@@ -369,7 +360,7 @@ function Base.round(x::Vec{N, Float32}) where {N}
     # those of 2^23.
     small = vlt(vreinterpret(I, magnitude), I(reinterpret(Int32, INTEGRAL)))
     kept = vselect(small, vreinterpret(I, rounded), vreinterpret(I, magnitude))
-    return with_sign(vreinterpret(Vec{N, Float32}, kept), x)
+    return copysign(vreinterpret(Vec{N, Float32}, kept), x)
 end
 Base.round(x::Vec{N, T}, ::RoundingMode{:Nearest}) where {N, T <: UnitFloat} = round(x)
 Base.round(x::Vec{N, T}, ::RoundingMode{:Down}) where {N, T <: UnitFloat} = floor(x)
@@ -404,7 +395,7 @@ Base.ceil(x::Vec{N, Float32}) where {N} = -floor(-x)
 
 As [`round`](@ref Base.round(::Vec{N, Float32}) where {N}), but towards zero.
 """
-Base.trunc(x::Vec{N, Float32}) where {N} = with_sign(floor(abs(x)), x)
+Base.trunc(x::Vec{N, Float32}) where {N} = copysign(floor(abs(x)), x)
 
 # As integers of the type `T`.
 Base.round(::Type{T}, x::Vec{N, S}) where {T <: Integer, N, S <: UnitFloat} = Vec{N, T}(round(x))

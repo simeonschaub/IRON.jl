@@ -80,9 +80,14 @@ const FLOAT_FUNCTIONS = (
     (x, y) -> sign(x), (x, y) -> ifelse(x < y, x, 2y), (x, y) -> ifelse(x <= y, 2x, y), (x, y) -> ifelse(x == y, x, -y),
     (x, y) -> ifelse(isinf(x) | (x === y), y, -x),
 )
-# `isinf` and `isfinite`, of each float type.
-const CLASS_FUNCTIONS = ((x, y) -> ifelse(isinf(x), y, -x), (x, y) -> ifelse(isfinite(x), x, y))
+# `isinf`, `isfinite` and `copysign`, of each float type.
+const CLASS_FUNCTIONS = (
+    (x, y) -> ifelse(isinf(x), y, -x), (x, y) -> ifelse(isfinite(x), x, y), (x, y) -> copysign(x, y),
+)
 const FLOATS = Float32[0, -0.0, 1, -1, Inf, -Inf, NaN, 0.5, -0.5, 1.5, -1.5, 2.5, -2.5, 3.0f38, -1.0f-30, 8388609]
+# Functions whose results have the sign of their argument, also a zero.
+const SIGN_KEEPING = (round, trunc, tanh, sinh, asinh, atan, IRON.erf)
+const SMALL_FLOATS = Float32[0, -0.0, -0.2, 0.2, -0.5, 0.5, -3, 3]
 const INTEGER_FUNCTIONS = (
     (x, y) -> -x, (x, y) -> abs(x), (x, y) -> sign(x), (x, y) -> flipsign(y, x), (x, y) -> x ÷ Int32(7), (x, y) -> x ÷ (y + Int32(1)), (x, y) -> x << (y % UInt32),
     (x, y) -> x >> (y % UInt32), (x, y) -> x >>> (y % UInt32), (x, y) -> xor(x << 3, x >> 5),
@@ -171,10 +176,7 @@ end
 @testset "functions of single numbers" begin
     @test occursin(r"arith\.negf .*: f32", elementwise(-, Float32)) && occursin(r"arith\.negf .*: bf16", elementwise(-, BFloat16))
     @test occursin(r"math\.absf .*: f32", elementwise(abs, Float32))
-    # The sign of a float is its highest bit.
-    ir = elementwise(x -> copysign(x, x - 1), Float32)
-    @test occursin("arith.andi", ir) && occursin("arith.ori", ir)
-    @test_throws "change of the sign of a Float64" elementwise(x -> copysign(x, -x), Float64)
+    @test occursin(r"math\.copysign .*: f32", elementwise(x -> copysign(x, x - 1), Float32))
     @test occursin("arith.cmpf olt", elementwise(x -> ifelse(x < 1.0f0, x, 2x), Float32))
     @test occursin("arith.cmpf ole", elementwise(x -> ifelse(x <= 1.0f0, x, 2x), Float32))
     @test occursin(r"arith\.cmpf (oeq|une)", elementwise(x -> ifelse(x != 1.0f0, x, 2x), Float32))
@@ -300,11 +302,6 @@ function lanewise(f, ::Type{T}, N::Int, ::Type{O} = T) where {T, O}
 end
 
 # Lanes that keep their low bits, in a core that also limits others.
-function wraps_and_narrows!(a::Tile{Int32, Tuple{64}}, b::Tile{Int32, Tuple{16}}, o::Tile{Int16, Tuple{32}})
-    vstore!(vload(Vec{16, Int32}, a, 1) % Int16, o, 1)
-    vstore!(clamp(vload(Vec{16, Int32}, b, 1), Int16), o, 17)
-    return nothing
-end
 function squares_and_limits!(a::Tile{Int16, Tuple{64}}, b::Tile{Int32, Tuple{16}}, o::Tile{Int16, Tuple{80}})
     x = vload(Vec{64, Int16}, a, 1)
     vstore!(x * x, o, 1)
@@ -359,9 +356,9 @@ end
         for (T, N) in ((Float32, 16), (BFloat16, 16), (BFloat16, 32))
             @test occursin(Regex("arith\\.negf .*vector<$(N)x"), lanewise(-, T, N))
         end
-        # A magnitude orders the bits of a lane and of its negation; nothing here
-        # is an operation on the sign bit, which the core compiler cannot compile.
-        for f in (abs, x -> copysign(x, x + 1), sign)
+        # A magnitude orders the bits of a lane and of its negation; neither of these is
+        # an operation on the sign bit, which the core compiler does not make a vector's.
+        for f in (abs, sign)
             ir = lanewise(f, Float32, 16)
             @test !occursin("arith.andi", ir) && !occursin("arith.xori", ir) && !occursin("arith.ori", ir)
         end
@@ -438,10 +435,10 @@ end
     end
 
     @testset "the values of lanes" begin
-        function on_host(f, x::Vector{T}, ::Type{O}; keywords...) where {T, O}
+        function on_host(f, x::Vector{T}, ::Type{O}) where {T, O}
             n = length(x)
             o = zeros(O, n)
-            run_kernel(Lanewise{typeof(f), T, n}(), Tuple{Tile{T, Tuple{n}}, Tile{O, Tuple{n}}}, x, o; keywords...)
+            run_kernel(Lanewise{typeof(f), T, n}(), Tuple{Tile{T, Tuple{n}}, Tile{O, Tuple{n}}}, x, o)
             return o
         end
         # Narrowed lanes that are widened again or converted to floats.
@@ -457,21 +454,10 @@ end
         # Unsigned lanes are widened as signed ones and lose the bits of the sign.
         @test on_host(x -> x % UInt32, collect(0x7ff8:0x8007), UInt32) == 0x7ff8:0x8007
         @test on_host(x -> x % UInt16, UInt8[0:15; 120:135], UInt16) == [0:15; 120:135]
-
-        # The forms of a core that also has a saturating `aievec.srs`.
-        operations(name, block) = filter(op -> IRON.IR.name(op) == name, IRON.nested_operations!(IRON.IR.Operation[], block))
-        narrowed(bits) = (ctx, block) -> IRON.narrow_low_bits!(ctx, only(operations("arith.trunci", block)), bits)
-        @test on_host(x -> x % Int16, x, Int16; change! = narrowed(16)) == x .% Int16
-        @test on_host(x -> x % Int8, x, Int8; change! = narrowed(8)) == x .% Int8
-    end
-
-    @testset "lanes in a core that saturates" begin
-        core(kernel, S, N) = generate_mlir(kernel_program(kernel, Tile{S, Tuple{64}}, Tile{Int32, Tuple{16}}, Tile{Int16, Tuple{N}}))
-        operand(ir, name) = only(eachmatch(Regex("$name\\\"?\\(?(?:<.*?>)? ?(%\\w+)"), ir))[1]
-        # Lanes keep their low bits next to a `vsrs`: they are moved to where its limits
-        # change nothing before they are narrowed.
-        ir = core(wraps_and_narrows!, Int32, 32)
-        @test occursin("aievec.srs", ir) && occursin(Regex("$(operand(ir, "arith.trunci")) = \"?arith\\.subi"), ir)
+        # `asinh` has an operation that only cores have.
+        for f in filter(!=(asinh), SIGN_KEEPING)
+            @test signbit.(on_host(f, [SMALL_FLOATS; SMALL_FLOATS], Float32)) == signbit.(f.([SMALL_FLOATS; SMALL_FLOATS]))
+        end
     end
 
     @testset "float and integer lanes convert" begin

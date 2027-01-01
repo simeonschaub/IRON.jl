@@ -1854,7 +1854,6 @@ end
             fill!(rt, producer(fa), 1)
             drain!(rt, consumer(fo), 2)
             program = Program(IRON.npu1, rt, [T, T])
-            @test !occursin("set.ctrl.reg", IRON.generate_mlir(program))
             redirect_stdio(; stdout = devnull, stderr = devnull) do
                 IRON.compile(program; workdir = dir, cache = false)
             end

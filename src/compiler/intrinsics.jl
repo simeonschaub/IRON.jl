@@ -409,59 +409,6 @@ function convert_eight_lanes!(kc::KernelContext, block::IR.Block, @nospecialize(
     return emit_conversion!(kc, block, Vec{8, signed(to)}, Vec{8, Int32}, wide)
 end
 
-# Whether `value` is the constant zero of `Int32`.
-is_zero_shift(kc::KernelContext, value::IR.Value) = IR.is_op_res(value) && IR.name(IR.op_owner(value)) == "arith.constant" &&
-    IR.getattr(IR.op_owner(value), "value") == float_or_int_attr(kc.ctx, Int32(0))
-
-# The operations in `block` and in the regions of these, each after those in it.
-function nested_operations!(found::Vector{IR.Operation}, block::IR.Block)
-    for op in block
-        for region in op, inner in region
-            nested_operations!(found, inner)
-        end
-        push!(found, op)
-    end
-    return found
-end
-
-# Integer lanes keep the low bits where a conversion has more, but in a core with a
-# saturating `aievec.srs` the vector unit limits what it narrows, as the setting is one
-# of the whole core. If `body`, the code of a core, has such an operation, conversions
-# are made of numbers that the narrower type holds (see `narrow_low_bits!`).
-function keep_low_bits!(ctx::IR.Context, body::IR.Block)
-    ops = nested_operations!(IR.Operation[], body)
-    any(op -> IR.name(op) == "aievec.srs" && IR.getattr(op, "saturate") !== nothing, ops) || return nothing
-    for op in ops
-        IR.name(op) == "arith.trunci" || continue
-        type = IR.type(IR.result(op, 1))
-        IR.isvector(type) || continue
-        bits = Int(IR.bitwidth(eltype(type)))
-        bits >= 8 && narrow_low_bits!(ctx, op, bits)
-    end
-    return nothing
-end
-
-# The operation that `new` makes, before `op`: its result.
-before!(op::IR.Operation, new::IR.Operation) = (IR.insert_before!(IR.block(op), op, new); IR.result(new, 1))
-
-# The low `bits` of what `op`, an `arith.trunci`, narrows, moved to where no limits apply and back:
-# `(x & (2half - 1)) - half`, narrowed, plus `half`. The core compiler makes two shifts of
-# extending the sign of the bits in place of that, which take several times as long.
-function narrow_low_bits!(ctx::IR.Context, op::IR.Operation, bits::Int)
-    source, result, at = IR.operand(op, 1), IR.result(op, 1), IR.location(op)
-    wide, narrow = IR.type(source), IR.type(result)
-    all_lanes(x::Int64, type) = before!(
-        op, arith.constant(; value = parse(IR.Attribute, "dense<$x> : $type"; context = ctx), result = type, location = at)
-    )
-    half = Int64(1) << (bits - 1)
-    low = before!(op, arith.andi(source, all_lanes(2half - 1, wide); result = wide, location = at))
-    moved = before!(op, arith.subi(low, all_lanes(half, wide); result = wide, location = at))
-    narrowed = before!(op, arith.trunci(moved; out = narrow, location = at))
-    API.mlirValueReplaceAllUsesOfWith(result, before!(op, arith.addi(narrowed, all_lanes(-half, narrow); result = narrow, location = at)))
-    IR.rmfromparent!(op)
-    return nothing
-end
-
 # The conversions between float and integer lanes that compile and convert as the
 # host does, as (float, integer, lanes). All but `Int16` to `BFloat16` go through
 # the core's scalar conversions, one lane after another.
@@ -493,17 +440,13 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vsrs), 
         to Int16 or Int32"
     )
     # `saturate` marks an SRS that is only right if it saturates, and `aiecc`
-    # turns saturation on in a core that has one. It also sets the rounding of
-    # every core with an SRS to nearest with halves upwards, for all the core
-    # rounds. A core without an SRS that shifts sets it back (see
-    # `emit_core_body!`).
-    shift = lookup!(kc, block, ops[3])
-    (in_core(kc) && !is_zero_shift(kc, shift)) && (kc.core.shifts = true)
+    # turns saturation on in a core that has one. It also makes a core with an
+    # SRS that shifts round to nearest with halves upwards, for all the core rounds.
     return push_result!(
         block,
         create_op(
             "aievec.srs", loc(kc.ctx);
-            operands = IR.Value[lookup!(kc, block, ops[2]), shift],
+            operands = IR.Value[lookup!(kc, block, ops[2]), lookup!(kc, block, ops[3])],
             results = IR.Type[mlir_type(kc.ctx, T)],
             attributes = [IR.NamedAttribute("saturate", IR.Attribute(API.mlirUnitAttrGet(kc.ctx)))],
         ),

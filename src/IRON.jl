@@ -81,7 +81,6 @@ const CC = Core.Compiler
 
 include("cache.jl")
 
-include("device/npu2.jl")
 include("device/intrinsics.jl")
 include("device/tile.jl")
 include("device/fifo.jl")

@@ -24,7 +24,7 @@ Small differences are expected, and each page says which:
 - sums of `BFloat16` products can differ in the last bit, and `max` and `min`
   do not propagate NaNs ([Arithmetic](@ref));
 - the functions of `Float32` vectors are accurate to between 2e-7 and 1.2e-5,
-  and nothing gives a negative zero ([Functions of numbers on lanes](@ref));
+  and may give a zero of the other sign ([Functions of numbers on lanes](@ref));
 - a fused `softmax` is within a relative 2e-5
   ([Softmax and other functions of columns](@ref));
 - an MX array clamps the largest values of a block ([MX blocks](@ref)).

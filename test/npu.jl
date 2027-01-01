@@ -140,6 +140,25 @@ function split_results(kernel, fs::Tuple, a::Vector, b::Vector, ::Type{O}; stack
     return [out[((j - 1) * n + 1):(j * n)] for j in eachindex(fs)]
 end
 
+# Functions for `on_lanes`: of `x`, which keep the low bits of their results, and of `y`,
+# limited to `T`, which makes the whole core saturate.
+shifted_low_bits(::Type{T}, ::Val{K}) where {T, K} = (x, y) -> (x >> K) % T
+low_bits_and_limits(::Type{T}) where {T} =
+    ((x, y) -> clamp(y, T), (x, y) -> x % T, (x, y) -> (x + x) % T, (x, y) -> (x * x) % T)
+
+# `copysign` of the elements as they are, `N` lanes at a time or, for `N` of 1, as numbers.
+struct CopiesSigns{N} end
+function (::CopiesSigns{N})(a::Tile{T, Tuple{L}}, b::Tile{T, Tuple{L}}, o::Tile{T, Tuple{L}}) where {N, T, L}
+    for i in 1:N:L
+        if N == 1
+            o[i] = copysign(a[i], b[i])
+        else
+            vstore!(copysign(vload(Vec{N, T}, a, i), vload(Vec{N, T}, b, i)), o, i)
+        end
+    end
+    return nothing
+end
+
 # 16 lanes of `Int64` narrowed to `T`.
 function narrows_wide!(a::Tile{Int64, Tuple{16}}, b::Tile{Int64, Tuple{16}}, o::Tile{T, Tuple{16}}) where {T}
     vstore!(vsrs(Vec{16, T}, vload(Vec{16, Int64}, a, 1), Int32(3)), o, 1)
@@ -808,6 +827,26 @@ if npu_present()
             end
         end
 
+        @testset "`copysign` keeps every bit" begin
+            bits(x::Vector{T}) where {T} = reinterpret(Base.uinttype(T), x)
+            for (T, N) in ((Float16, 1), (BFloat16, 1), (Float32, 1), (Float64, 1), (Float32, 16), (BFloat16, 16), (BFloat16, 32))
+                positive = T[0, 1, 1.5, Inf, NaN, floatmin(T), nextfloat(zero(T)), floatmax(T)]
+                special = [positive; -positive]
+                a, b = repeat(special; inner = 16), repeat(special; outer = 16)
+                c = run_on_npu(CopiesSigns{N}(), a, b, Tile{T, Tuple{256}})
+                # Not `copysign` of the host, which takes the sign from a `BFloat16` that is a `NaN`.
+                sign = only(bits([T(-0.0)]))
+                @test bits(c) == bits(a) .& ~sign .| bits(b) .& sign
+            end
+        end
+
+        @testset "functions that keep the sign of a zero" begin
+            fs, x = map(f -> (x, y) -> f(x), SIGN_KEEPING), [SMALL_FLOATS; SMALL_FLOATS]
+            for (f, got) in zip(fs, on_lanes(fs, 16, x, x; stack_size = 20480))
+                @test signbit.(got) == signbit.(f.(x, x))
+            end
+        end
+
         @testset "a narrowing without a shift leaves halves to the even" begin
             # The square of 1 + k/16 with an odd k below 6 is half way between
             # two `BFloat16`, at any power of two and with either sign.
@@ -832,6 +871,23 @@ if npu_present()
             c = run_on_npu(squares_and_limits!, a, b, Tile{Int16, Tuple{80}}; stack_size = 4096)
             @test c[1:64] == a .* a
             @test c[65:80] == clamp.(b, Int16)
+        end
+
+        @testset "lanes keep their low bits beside lanes that are limited" begin
+            limits = Int32[-70000, -32769, -32768, -32767, -129, -128, -1, 0, 1, 127, 128, 255, 32767, 32768, 65535, 70000]
+            # Lanes of one, two and four registers, which are narrowed in different ways.
+            for (N, S, T) in (
+                    (16, Int32, Int16), (16, Int32, Int8), (32, Int16, Int8), (32, Int32, Int16), (32, Int32, Int8),
+                    (64, Int16, Int8), (16, Int64, Int16), (64, Int32, Int8),
+                )
+                w, d = 8 * sizeof(S), 8 * sizeof(T)
+                edges = S[typemin(S), typemax(S), S(1) << (w - 2), S(1) << (d - 1), -(S(1) << (d - 1)) - S(1), -1, 0, 1]
+                x, y = [edges; rand(Xoshiro(N + d), S, 56)], repeat(limits, 4)
+                fs = low_bits_and_limits(T)
+                # Lanes are shifted, added and multiplied a whole register at a time.
+                fs = N * w == 512 ? (fs..., map(k -> shifted_low_bits(T, Val(k)), (3, w - d - 1, w - d))...) : fs[1:2]
+                @test on_lanes(fs, N, x, y, T) == [f.(x, y) for f in fs]
+            end
         end
 
         @testset "narrowed lanes that are converted to floats" begin
@@ -1046,6 +1102,7 @@ if npu_present()
                 (x, y) -> Float32(Int(unsafe_trunc(Int32, x)) + 1), (x, y) -> Float32(unsafe_trunc(Int, x) + 1),
                 (x, y) -> Float32(unsafe_trunc(Int, y)), (x, y) -> Float32(unsafe_trunc(Int, y * 4096.0f0) + 1),
                 (x, y) -> Float32(unsafe_trunc(UInt64, abs(y) * 4096.0f0)),
+                (x, y) -> Float32(unsafe_trunc(Int, y * 1073741824.0f0)), (x, y) -> Float32(unsafe_trunc(UInt64, abs(y) * 1073741824.0f0)),
             )
             @test agrees(on_core(fs, x, y, Float32), fs, x, y)
         end
