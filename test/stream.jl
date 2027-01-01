@@ -250,9 +250,10 @@ end
     @testset "arrays without an NPU" begin
         # An array without elements has no buffer, and opens no device.
         @test size(NPUArray{Float32}(undef, 0, 4)) == (0, 4) && isempty(Array(NPUArray(Int32[])))
-        # What XRT says is in the error, whatever it is.
+        # What XRT says is in the error, whatever it is. Errors that are not XRT's stay as they are.
         @test_throws ["could not open the NPU (No such device)", "`amdxdna`"] IRON.open_device(() -> error("No such device"))
         @test_throws InterruptException IRON.open_device(() -> throw(InterruptException()))
+        @test_throws UndefVarError IRON.open_device(() -> throw(UndefVarError(:Device)))
     end
 
     @testset "two wrapped arrays of the same memory" begin

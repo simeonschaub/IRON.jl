@@ -115,12 +115,14 @@ const _DEVICE = Ref{Union{XRT.XRTWrap.Device, Nothing}}(nothing)
 # a run is submitted (see `submit_run!`); not while a run is waited for.
 const DEVICE_LOCK = ReentrantLock()
 
-# What `open` returns, by default the handle of the NPU, which is the first device of XRT.
+# What `open` returns, by default the handle of the NPU, which is the first device of XRT. An
+# exception of XRT arrives as an `ErrorException` with its message; any other error is not about
+# the device.
 function open_device(open = () -> XRT.XRTWrap.Device(0))
     return try
         open()
     catch err
-        err isa InterruptException && rethrow()
+        err isa ErrorException || rethrow()
         error(
             "IRON: could not open the NPU ($(strip(sprint(showerror, err)))). Check that this machine \
             has one, that the driver `amdxdna` is loaded, and that this user may open its device, \
@@ -131,7 +133,9 @@ end
 
 function _device!()
     return @lock DEVICE_LOCK begin
-        _DEVICE[] === nothing && (_DEVICE[] = open_device())
+        if _DEVICE[] === nothing
+            _DEVICE[] = open_device()
+        end
         _DEVICE[]
     end
 end
@@ -262,7 +266,8 @@ function warn_small_pages(p::Ptr, nbytes::Int)
     part = try
         large_page_bytes(p, nbytes) / nbytes
     catch err
-        err isa InterruptException && rethrow()
+        # A Linux that is too old, or that does not let this process ask.
+        err isa SystemError || rethrow()
         @debug "IRON: cannot tell which pages an array is in" err
         return nothing
     end
@@ -272,7 +277,7 @@ function warn_small_pages(p::Ptr, nbytes::Int)
     @warn "IRON: only $(floor(Int, 100 * part)) % of an array of $(Base.format_bytes(nbytes)) is in large \
     memory pages, and launches with such arrays can take much longer. It helps to free memory, or \
     to allocate the arrays early in the session. `IRON.part_in_large_pages(a)` says how much of an \
-    array is in large pages. This is said once."
+    array is in large pages. This message is only printed once."
     return nothing
 end
 
