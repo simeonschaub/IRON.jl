@@ -18,13 +18,28 @@ and what a call costs besides its launch.
 - **Allocating an `NPUArray`** takes about as long as a launch takes for the
   megabyte it moves. Store into arrays that are made once (see
   [Storing into existing arrays](@ref)).
+- **Keep and reuse large arrays.** IRON asks for large pages for arrays of 2 MiB
+  and more, but the system gives small ones when free memory is scattered, and
+  a launch on such an array can take much longer: a product of two 1024x1024
+  `Int8` matrices took 250 µs instead of 180. [`IRON.part_in_large_pages`](@ref)
+  says how much of an array is in them.
 - **What crosses the array costs time.** A result that is converted to
   `BFloat16` in the cores is half the data of the `Float32` product.
 - **The clock varies.** The driver scales the NPU's clock between about 1 and
   1.8 GHz, and the times of fast designs follow it.
 
-Every launch waits until it is done, so `@elapsed` around a call measures it.
-Take the least of several calls: the first one compiles.
+A launch returns before it ends (see [Launches do not wait](@ref)), so time
+with `@elapsed IRON.@sync ...`. Take the least of several calls: the first one
+compiles. [`IRON.run_counts`](@ref) says what a part of a program ran: the
+number of launches, how many of them loaded another design, and the time in
+which launches that have ended were under way. What is left of the wall time is
+the host's alone.
+
+```julia
+IRON.reset_run_counts!()
+@elapsed IRON.@sync network!(a, x, p)
+IRON.run_counts()   # (runs = 3, switches = 2, designs = 3, seconds = 0.0071)
+```
 
 ## The first call
 

@@ -57,6 +57,34 @@ few rows and nothing else.
 `Int8` products are made of whole tiles, so their sizes are padded unless they
 are multiples of 16 rows and 32 columns.
 
+## Launches do not wait
+
+A product and an `@fuse` expression return as soon as their launches are
+submitted. The launches of a task run in the order it submitted them, like
+those of a stream in CUDA.jl. Reading an array on the host waits for the
+launches that store into it, and writing one waits for those that use it. So a
+program computes the same as if every launch waited.
+
+To time launches, wait for them with [`IRON.@sync`](@ref):
+
+```julia
+@elapsed IRON.@sync @fuse C .= relu.(A * B)
+IRON.synchronize()     # what `IRON.@sync` does after the expression
+```
+
+Without it, `@elapsed` measures only how long it takes to submit. Waiting
+also throws the error of a launch that failed.
+
+Both wait for the launches of the task that calls them, and not for those of
+other tasks, including tasks it has spawned.
+[`IRON.synchronize(y)`](@ref IRON.synchronize) waits for everything that uses
+`y`, of any task. `IRON.run!` waits for its run unless it is called with
+`async = true`.
+
+The memory of an `Array` that an `NPUArray` was made of without a copy is the
+exception: the host reads and writes it without telling, so it synchronizes
+first (see [Arrays of the host's memory](@ref)).
+
 ## Parts of an array on the host
 
 `Array(a)` and `copyto!` move all of an array. [`IRON.on_host`](@ref) calls a
@@ -90,19 +118,20 @@ x, y = unsafe_wrap(NPUArray, X), unsafe_wrap(NPUArray, Y)
 
 X .= BFloat16.(randn(Float32, 784, 1024))    # the host writes X
 mul!(y, A, x)                                # the NPU loads from X and stores into Y
+IRON.synchronize()                           # wait for it
 sum(Y)                                       # the host reads Y
 ```
 
-The host and the NPU take turns. What the host writes into the `Array` is what
-the next launch loads, and after a launch the `Array` holds what the launch
-stored: every launch syncs the wrapped arrays it is given, both ways, which
-costs about 0.01 ms per megabyte each way. Under `@fuse` the launches run when
-the expression is done, so read and write the `Array` outside the expression.
-Reading or writing it from another task while a launch runs on it is undefined.
-
-Every launch waits until it is done, for now. Do not rely on that for wrapped
-arrays: launches are to become asynchronous, as those of CUDA.jl are. Access
-through `IRON.on_host(f, x)` is right in either case.
+The host and the NPU take turns, as with CUDA.jl. No launch waits because of a
+wrapped array, so synchronize before the host reads or writes the `Array`, with
+`IRON.synchronize()`, `IRON.synchronize(y)` or `IRON.@sync`. After that the
+`Array` holds what the launches stored, and what the host then writes into it
+is what the next launch loads. `Array(y)`, `copyto!` and `IRON.on_host(f, y)`
+wait for what they need, like for any `NPUArray`. Every launch syncs the
+wrapped arrays it is given, which costs about 0.01 ms per megabyte each way.
+Under `@fuse` the launches run when the expression is done, so read and write
+the `Array` outside the expression. Reading or writing it from another task
+while a launch runs on it is undefined.
 
 The `NPUArray` holds on to the `Array`, so either can be dropped first. Do not
 resize the `Array`: launches on the `NPUArray` are errors then.

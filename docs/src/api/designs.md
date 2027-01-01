@@ -41,6 +41,8 @@ run!
 instructions
 Sequence
 close_design!
+run_counts
+reset_run_counts!
 ```
 
 ## Matrix products as designs

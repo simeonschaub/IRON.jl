@@ -10,23 +10,6 @@
 # handle to it, its column-major storage mapped straight into host memory so the
 # contents can be synced each way.
 
-# What the arrays of one buffer share: an `NPUArray` and its `reshape`s.
-mutable struct SharedBuffer
-    const bo::Union{XRT.XRTWrap.BO, Nothing}  # XRT buffer object (freed with this by the GC)
-    # Whether the buffer is of the memory of an `Array` of the user's (see
-    # `unsafe_wrap`), which the host writes and reads without telling IRON, so
-    # every launch syncs it.
-    const wrapped::Bool
-    # Why the contents are not defined, when a launch that was to store into the
-    # buffer failed; `nothing` otherwise.
-    undefined::Union{Nothing, String}
-    # Whether the host reads what the NPU stored: false from a launch on the buffer
-    # until the next sync from the device. What the host then writes of a cache line
-    # would take the old rest of the line with it.
-    current::Bool
-end
-SharedBuffer(bo; wrapped::Bool = false) = SharedBuffer(bo, wrapped, nothing, true)
-
 """
     NPUArray{T,N} <: AbstractGPUArray{T,N}
 
@@ -47,10 +30,17 @@ Scalar indexing is disallowed by default -- touching one element still crosses t
 the device and back to keep the host mapping coherent -- so wrap any deliberate
 scalar access in `@allowscalar` (re-exported from GPUArraysCore).
 
-An array that a matrix product was to store into, in a launch that failed or
-was not run because one before it failed, has no defined contents: reading it,
-or running a design on it, is an error until all of it is stored into again
-(with `fill!`, `copyto!` from an `Array`, or as the destination of a product).
+Launches run asynchronously, in the order of the task's stream (see
+[`IRON.synchronize`](@ref)): reading an array on the host (`Array`, `copyto!` to
+an `Array`, `getindex`, `show`, [`IRON.on_host`](@ref)) waits for the runs that
+write it, and writing it (`setindex!`, `fill!`, `copyto!` from an `Array`) for
+those that read or write it.
+
+An array that a launch was to store into, in a launch that failed or was not
+run because one before it in the same [`@fuse`](@ref) expression failed, has no defined contents:
+reading it, or running a design on it, is an error until all of it is stored
+into again (with `fill!`, `copyto!` from an `Array`, or as the destination of a
+product). A launch is found to have failed when it is waited for.
 That is so of the buffer: an array and its `reshape`s have defined contents
 together, whichever of them a launch was to store into and whenever the
 `reshape` was made.
@@ -61,29 +51,53 @@ memory of a page-aligned `Array` without a copy: see
 and [`IRON.aligned_array`](@ref).
 """
 mutable struct NPUArray{T, N} <: AbstractGPUArray{T, N}
-    const shared::SharedBuffer
+    # The buffer, with what its arrays share. A plan's array that has two swaps
+    # them (see `rotate!`).
+    shared::SharedBuffer
     # The host's array of the buffer's memory: over the mapping of the buffer
     # (own = false), or over the memory of `host`, which it keeps.
-    const data::Array{T, N}
+    data::Array{T, N}
     # The `Array` that `unsafe_wrap` was given, also in a `reshape`; `nothing` for a
     # buffer that IRON allocated. If the user resizes it, `data` stays as it is.
     const host::Union{Nothing, Array{T}}
-    NPUArray{T, N}(shared::SharedBuffer, data::Array{T, N}, host = nothing) where {T, N} = new{T, N}(shared, data, host)
+    # The other buffer of a plan's array that has two, to write one while a run
+    # still uses the other (see `rotate!`); `nothing` until it is needed.
+    spare::Union{Nothing, NPUArray{T, N}}
+    NPUArray{T, N}(shared::SharedBuffer, data::Array{T, N}, host = nothing) where {T, N} = new{T, N}(shared, data, host, nothing)
 end
 NPUArray{T, N}(bo, data::Array{T, N}) where {T, N} = NPUArray{T, N}(SharedBuffer(bo), data)
 
+# Say why the contents of `a` and of every other array of its buffer are not
+# defined, or with `nothing`, that they are.
+undefine!(a::NPUArray, why) = (a.shared.undefined = why; nothing)
+
 # Whether `a` and `b` have memory in common: one is a `reshape` of the other, both
 # are of a third, or `unsafe_wrap` was given the same memory for both.
-function same_buffer(a::NPUArray, b::NPUArray)
-    first_a, first_b = UInt(pointer(a.data)), UInt(pointer(b.data))
-    return a.shared === b.shared || (first_a < first_b + sizeof(b.data) && first_b < first_a + sizeof(a.data))
+same_buffer(a::NPUArray, b::NPUArray) = a.shared === b.shared || overlap(memory_range(a.data), memory_range(b.data))
+
+# The memory of `A`, from its first byte up to the one after its last.
+memory_range(A::Array) = (first = UInt(pointer(A)); (first, first + UInt(sizeof(A))))
+
+# Why `a` has no defined contents, for an error that is thrown now.
+report_undefined!(a::NPUArray) = (why = a.shared.undefined; why isa Work ? report!(why) : why)
+
+# Fail if the NPU may still write the buffer of `a`, for a launch that could not be
+# waited for (see `LOST`): it cannot be stored into again either.
+function check_memory(a::NPUArray)
+    a.shared.lost || return nothing
+    return error(
+        "IRON: this $(summary(a)) cannot be used again, as the NPU may still write its memory: \
+        $(report_undefined!(a)). Allocate a new array in its place"
+    )
 end
 
-# Fail if `a` has no defined contents (see `NPUArray`).
+# Fail if `a` has no defined contents (see `NPUArray`). If that is as a launch
+# failed, this is where its error is thrown.
 function check_defined(a::NPUArray)
     a.shared.undefined === nothing && return nothing
+    check_memory(a)
     return error(
-        "IRON: this $(summary(a)) has no defined contents: $(a.shared.undefined). Store into \
+        "IRON: this $(summary(a)) has no defined contents: $(report_undefined!(a)). Store into \
         all of it (`fill!`, `copyto!` from an `Array`, or as the destination of a \
         matrix product) to use it again"
     )
@@ -92,7 +106,7 @@ end
 function NPUArray(A::AbstractArray{T, N}) where {T, N}
     a = _npu_empty(T, size(A))
     copyto!(a.data, A)
-    _bo_sync_to_device(buffer(a))
+    host_wrote!(a)
     return a
 end
 
@@ -106,8 +120,8 @@ NPUArray{T}(u::UndefInitializer, ::Type{Tile{T, Dims}}) where {T, Dims} =
 
 # --- arrays of the host's memory ------------------------------------------------
 
-# The alignment in bytes of the memory that the driver makes a buffer of: a page
-# of the system.
+# The bytes of a page of the system, which is also the alignment of the memory that
+# the driver makes a buffer of.
 const PAGE_SIZE = 4096
 # The bytes of a cache line, the least that a sync writes back or drops.
 const LINE_SIZE = 64
@@ -170,32 +184,35 @@ of `A` that Julia does not own (an `Array` that was itself made by
 resized: the `NPUArray` keeps the memory and the size that `A` had, and using it is
 an error then.
 
-Wrap memory once, and use `reshape` for other shapes: a second `NPUArray` of the
-same memory does not know if a launch that was to store into the first one
-failed. Memory of an `NPUArray` that IRON allocated is not to be wrapped: use
-that `NPUArray`.
+Wrap memory once, and use `reshape` for other shapes. Launches on a second
+`NPUArray` of the same memory run in their order with those on the first, but
+it does not know if a launch that was to store into the first one failed.
+Memory of an `NPUArray` that IRON allocated is not to be wrapped: use that
+`NPUArray`.
 
 The host and the NPU see the same memory, but not each other's writes until a
 sync: what the host has written and not synced is not what the NPU loads, and
 it hides what the NPU stores there. So they take turns, under these rules:
 
   - What the host writes into `A` is what the next launch loads. Every launch
-    (products, `@fuse` and [`run!`](@ref), with `sync = false` too) syncs the
-    wrapped arrays it is given to the device before it starts, those it only
+    (products, `@fuse` and [`run!`](@ref), with `sync = false` too) syncs
+    the wrapped arrays it is given to the device before it starts, those it only
     stores into as well.
-  - After a launch, `A` holds what the launch stored: every launch syncs its
-    wrapped arrays from the device when it is done.
-  - Inside [`@fuse`](@ref) the launches run when the expression is done or its
-    results are read, not where a statement is written, so `A` is read and
-    written from outside the expression.
+  - No launch waits because of a wrapped array, as in CUDA.jl: synchronize
+    before the host reads or writes `A`, with [`IRON.synchronize`](@ref)`()`,
+    `IRON.synchronize(a)` or [`IRON.@sync`](@ref). After that `A` holds what
+    the launches stored, and may be written again. An error of a launch is
+    thrown there. [`run!`](@ref) without `async = true` waits itself.
+  - Before that, `A` holds either what was there or what was stored, and what
+    the host writes into it may overwrite what a launch stores.
+  - Inside [`@fuse`](@ref) the launches are submitted when the expression is done
+    or its results are read, not where a statement is written, so `A` is read and
+    written outside of the expression.
   - Reading or writing `A` while a launch runs on it, from another task, is
     undefined.
-  - Every launch waits until it is done for now, but do not rely on that for
-    `A`: launches are to become asynchronous, as those of CUDA.jl are, and the
-    host will then have to synchronize before it reads or writes `A`. Access
-    through [`IRON.on_host`](@ref) is right in either case.
   - The other methods (`Array(a)`, `copyto!`, `fill!`, `on_host`) work as for any
-    `NPUArray`.
+    `NPUArray`: they wait for what they need, and no synchronization is needed
+    for them.
 
 A sync of a wrapped array costs what it does for any buffer, about 0.01 ms per
 megabyte each way, at every launch that is given the array.
@@ -206,6 +223,7 @@ Y = IRON.aligned_array(Float32, 512, 1024)
 x, y = unsafe_wrap(NPUArray, X), unsafe_wrap(NPUArray, Y)
 X .= 1                       # the host writes
 mul!(y, w, x)                # the NPU loads from X and stores into Y
+IRON.synchronize()           # wait for it
 sum(Y)                       # the host reads
 ```
 """
@@ -243,9 +261,9 @@ made by `unsafe_wrap(NPUArray, A)`, that is the memory of `A`. For any other
 only after `IRON.on_host(identity, a; write = false)` or `Array(a)` has synced
 from the device, and after writing it, sync with `IRON.on_host(identity, a; read
 = false)` before a launch. [`IRON.on_host`](@ref) does both around a function
-and is the way to prefer. The `Array` is not to be used after `a` and its
-`reshape`s are dropped, and the products that a `@fuse` expression has collected
-have not run yet.
+and is the way to prefer; both also wait for the launches that use `a`, which
+may still be running. The `Array` is not to be used after `a` and its
+`reshape`s are dropped.
 """
 Base.unsafe_wrap(::Type{Array}, a::NPUArray) = reshape(a.data, size(a))
 
@@ -272,22 +290,14 @@ end
 Base.size(a::NPUArray) = size(a.data)
 Base.IndexStyle(::Type{<:NPUArray}) = IndexLinear()
 
-# Give the host what the NPU stored into `a`.
-function sync_from_device!(a::NPUArray)
-    _bo_sync_from_device(buffer(a))
-    a.shared.current = true
-    return nothing
-end
-
-# Scalar access keeps the host mapping coherent with the device: a read syncs the
-# buffer back first, and so does the first write after a launch; a write syncs it
-# out after.
+# Scalar access keeps the host mapping coherent with the device: a read waits for
+# the runs that write the buffer and syncs it back, a write waits for those that
+# use it, and the device is given it before it next reads it.
 function Base.getindex(a::NPUArray, i::Int)
     @boundscheck checkbounds(a, i)
     GPUArraysCore.assertscalar("getindex")
     flush!()
-    check_defined(a)
-    sync_from_device!(a)
+    host_read!(a)
     return GC.@preserve a @inbounds a.data[i]
 end
 
@@ -295,10 +305,10 @@ function Base.setindex!(a::NPUArray{T}, v, i::Int) where {T}
     @boundscheck checkbounds(a, i)
     GPUArraysCore.assertscalar("setindex!")
     flush!()
+    host_write!(a)
     check_defined(a)
-    a.shared.current || sync_from_device!(a)
     @inbounds a.data[i] = convert(T, v)
-    _bo_sync_to_device(buffer(a))
+    host_wrote!(a)
     return a
 end
 
@@ -331,8 +341,7 @@ Copy an NPU-resident buffer back to a host `Array`.
 """
 function Base.Array(a::NPUArray)
     flush!()
-    check_defined(a)
-    sync_from_device!(a)
+    host_read!(a)
     return GC.@preserve a copy(a.data)
 end
 Base.collect(a::NPUArray) = Array(a)
@@ -341,8 +350,7 @@ Base.collect(a::NPUArray) = Array(a)
 # direction needs and no intermediate array.
 function Base.copyto!(dst::Array, src::NPUArray)
     flush!()
-    check_defined(src)
-    sync_from_device!(src)
+    host_read!(src)
     GC.@preserve src copyto!(dst, src.data)
     return dst
 end
@@ -350,13 +358,12 @@ Base.copyto!(dst::AbstractArray, src::NPUArray) = copyto!(dst, Array(src))
 
 function Base.copyto!(dst::NPUArray, src::Array)
     flush!()
-    if length(src) != length(dst)
-        check_defined(dst)
-        dst.shared.current || sync_from_device!(dst)
-    end
+    whole = length(src) == length(dst)
+    host_sync!(dst; read = !whole, write = true)
+    whole || check_defined(dst)
     copyto!(dst.data, src)
-    dst.shared.undefined = nothing
-    _bo_sync_to_device(buffer(dst))
+    undefine!(dst, nothing)
+    host_wrote!(dst)
     return dst
 end
 
@@ -366,8 +373,10 @@ end
 Call `f(data)` with the host's `Array` of the memory of `a` and return what it
 returns: the way to read or write a part of an array without copying all of it,
 such as a row that is appended to a cache. Products that a [`@fuse`](@ref) expression
-has collected run first. With `read`, the default, `data` has what the NPU last
-stored; with `write`, the default, the NPU is given what `f` leaves in it.
+has collected run first, and the runs that write the array (and with `write`,
+also those that read it) are waited for. With `read`, the default, `data` has what
+the NPU last stored; with `write`, the default, the NPU is given what `f` leaves
+in it.
 Without `read`, `data` holds what the host last had of the array, and writing a
 part of it can undo what the NPU stored next to it, so that is for an array that
 `f` writes whole, or that the NPU does not store into; such an array may be one
@@ -377,14 +386,17 @@ the array itself, so that code written for either runs on both.
 """
 function on_host(f, a::NPUArray; read::Bool = true, write::Bool = true)
     flush!()
+    host_sync!(a; read, write)
     read && check_defined(a)
     # `data` is of the buffer's memory, which `a` frees.
     return GC.@preserve a begin
-        read && sync_from_device!(a)
-        result = f(unsafe_wrap(Array, a))
-        write && _bo_sync_to_device(buffer(a))
+        result = try
+            f(unsafe_wrap(Array, a))
+        finally
+            write && host_wrote!(a)
+        end
         # What `f` wrote without reading is all of the array, as for `fill!`.
-        write && !read && (a.shared.undefined = nothing)
+        write && !read && undefine!(a, nothing)
         result
     end
 end
@@ -393,9 +405,10 @@ on_host(f, a::Array; read::Bool = true, write::Bool = true) = f(a)
 
 function Base.fill!(a::NPUArray{T}, v) where {T}
     flush!()
+    host_sync!(a; read = false, write = true)
     fill!(a.data, convert(T, v))
-    a.shared.undefined = nothing
-    _bo_sync_to_device(buffer(a))
+    undefine!(a, nothing)
+    host_wrote!(a)
     return a
 end
 
@@ -437,3 +450,41 @@ kernelconvert(x) = adapt(KernelAdaptor(), x)
 # `Tile` type. Complements the explicit `Vector{Type}` form in `dataflow.jl`.
 Program(device::AIEDevice, rt::Runtime, args::AbstractVector{<:NPUArray}; name::AbstractString = "main") =
     Program(device, rt, Type[kernelconvert(a) for a in args]; name)
+
+"""
+    rotate!(a::NPUArray; keep = true) -> a
+
+Make `a`, an array of a plan's own that it writes on every launch (a padded
+stand-in, the packed weights, a header), a buffer that no unfinished work uses:
+if one does, `a` swaps buffers with its spare, which is made the first time as a
+copy of `a`. Back-to-back launches of a plan then use the two in turn, and the
+host writes one while a run reads the other. The spare holds what `a` held the
+last time it was the array's buffer, which is what a plan needs: what it does
+not write on every launch, padding, stays the same. With `keep = false`, for an
+array that every launch stores all of, a new spare holds nothing yet, and no run is
+waited for to copy what it stored. That a launch that was to
+store into the buffer failed does not matter to the next one, and a buffer that a
+lost run may still write is not used again.
+"""
+function rotate!(a::NPUArray{T, N}; keep::Bool = true) where {T, N}
+    if !busy(a.shared) && !a.shared.lost
+        undefine!(a, nothing)
+        return a
+    end
+    spare = a.spare
+    if spare === nothing || spare.shared.lost
+        spare = a.shared.bo === nothing ? NPUArray{T, N}(nothing, similar(a.data)) : _npu_empty(T, size(a.data))
+        if keep
+            host_sync!(a)
+            copyto!(spare.data, a.data)
+            host_wrote!(spare)
+        end
+    else
+        wait_host!(spare.shared, true)
+    end
+    a.shared, spare.shared = spare.shared, a.shared
+    a.data, spare.data = spare.data, a.data
+    a.spare = spare
+    undefine!(a, nothing)
+    return a
+end

@@ -258,22 +258,18 @@ end
 (plan::ConvPlan)(ops::AbstractVector{ConvOp}) = @lock plan.lock launch!(plan, ops)
 
 function launch!(plan::ConvPlan, ops::AbstractVector{ConvOp})
-    # Each reads what the ones before it store, and stores all of its result.
-    for op in ops
-        check_defined(op.x)
-        check_defined(op.w)
-        foreach(a -> a isa NPUArray && check_defined(a), op.arguments)
-        op.y.shared.undefined = nothing
-    end
-    arrays, _ = conv_arrays(ops)
+    arrays, uses = conv_arrays(ops)
+    # Unfinished runs no longer use the packed weights after this (see `rotate!`).
+    rotate!(plan.weights)
+    host_write!(plan.weights)
     weights = plan.weights.data
     for (s, (op, kernel)) in enumerate(zip(ops, plan.layout.kernels))
-        _bo_sync_from_device(buffer(op.w))
-        foreach(a -> a isa NPUArray && _bo_sync_from_device(buffer(a)), op.arguments)
+        host_read!(op.w)
+        foreach(a -> a isa NPUArray && host_read!(a), op.arguments)
         values = Any[a isa NPUArray ? a.data : a for a in op.arguments]
         pack_conv_weights!(view(weights, :, :, s), op.w.data, values, kernel; flipped = op.flipped)
     end
-    _bo_sync_to_device(buffer(plan.weights))
-    run!(plan.compiled, arrays..., plan.weights; sync = false)
+    host_wrote!(plan.weights)
+    launch_instructions!(plan.compiled, push!(launch_uses(arrays, uses), ArrayUse(plan.weights, true, false)))
     return nothing
 end
