@@ -39,11 +39,6 @@ function memory_flags(p)
     end
     return String[]
 end
-# Whether the system gives large pages to those that ask.
-function large_pages_given()
-    file = "/sys/kernel/mm/transparent_hugepage/enabled"
-    return isfile(file) && !occursin("[never]", read(file, String))
-end
 
 # --- a device on the host ---------------------------------------------------------
 # It keeps the order of runs on one context and none across contexts, as the NPU
@@ -722,6 +717,12 @@ end
             @test IRON.part_in_large_pages(bytes) == 0
             fill!(bytes.data, 0x01)
             small && @test IRON.part_in_large_pages(bytes) == 0
+            if small && IRON.large_pages_given()
+                # The warning comes once.
+                IRON.SMALL_PAGES_TOLD[] = false
+                @test_logs (:warn, r"only 0 % of an array") IRON.warn_small_pages(p, nbytes)
+                @test_logs IRON.warn_small_pages(p, nbytes)
+            end
             IRON.unmap(p, nbytes)
         end
         @test IRON.part_in_large_pages(NPUArray{UInt8, 1}(nothing, UInt8[])) == 0
@@ -881,7 +882,7 @@ if npu_present()
             @test Array(x) == values
             # The system gives large pages only where it can, so this is of the memory
             # it was asked for.
-            @test in_large_pages(x) skip = !large_pages_given()
+            @test in_large_pages(x) skip = !IRON.large_pages_given()
             @test 0 <= IRON.part_in_large_pages(x) <= 1
             copyto!(x, repeat(x0, rows ÷ length(x0), 3))
             y = NPUArray(zeros(Int32, rows))
@@ -919,7 +920,7 @@ if npu_present()
             big = NPUArray(zeros(Int32, rows))
             p = UInt(pointer(big.data))
             finalize(big.shared)
-            @test !is_mapped(p) skip = !large_pages_given()
+            @test !is_mapped(p) skip = !IRON.large_pages_given()
             # The GC ends many buffers while runs use others.
             for k in 1:20
                 foreach(_ -> NPUArray(fill(Int32(k), rows)), 1:4)
