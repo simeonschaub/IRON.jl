@@ -518,6 +518,18 @@ function made_before(ir::RegionIR.IR, v, op::RegionIR.Op, order::Dict{RegionIR.O
     return order[d.op] < order[op]
 end
 
+# The same, after moving the integer arithmetic before `op` that `v` is computed by, if it is made later: that of
+# an index that is written in the call of `nt.insert`, and its conversion from the `Int32` of an `nt.bid`.
+function bring_before!(ir::RegionIR.IR, v, op::RegionIR.Op, order::Dict{RegionIR.Op, Int})
+    made_before(ir, v, op, order) && return true
+    made = RegionIR.def(ir, v).op
+    called(ir, made) isa Core.IntrinsicFunction && RegionIR.type(ir, v) <: Integer || return false
+    all(o -> bring_before!(ir, o, op, order), collect(Any, RegionIR.operands(ir, made, :args))) || return false
+    RegionIR.move!(ir, made, RegionIR.before(op))
+    order[made] = 0
+    return true
+end
+
 # Whether an operation in `ops`, or in what they hold, uses the tile `tile` or a part or view of it.
 function uses_tile(ir::RegionIR.IR, ops, tile::RegionIR.Value)
     base(v) = begin
@@ -586,7 +598,7 @@ function insert_in_place!(ir::RegionIR.IR, region::RegionIR.Region = RegionIR.RO
         count(use -> called(ir, use.op) !== tile_view, RegionIR.uses(ir, value)) == 1 || continue
         values, moves = stored_values(ir, made)
         (move === nothing ? isempty(moves) : moves == [move]) || continue
-        all(x -> made_before(ir, x, m.op, order), Any[whole; index]) || continue
+        made_before(ir, whole, m.op, order) && all(x -> bring_before!(ir, x, m.op, order), index) || continue
         uses_tile(ir, ops[(order[m.op] + 1):(order[insert] - 1)], whole) && continue
         part = RegionIR.insert!(ir, RegionIR.before(m.op), k"nputile.extract", whole, index...; types = (V,), loc = RegionIR.location(ir, insert))
         copy = RegionIR.insert!(ir, RegionIR.before(m.op), k"nputile.copy", RegionIR.result(ir, part); types = (V,), loc = RegionIR.location(ir, insert))
@@ -648,7 +660,7 @@ end
 # of the kernel: a launch can check a view that starts there. `affine` finds the same sums once a kernel
 # is read, and has to find every one that this does.
 function is_counted(ir::RegionIR.IR, @nospecialize(x))
-    (x isa Int || constant_operand(ir, x) isa Int) && return true
+    (x isa Integer || constant_operand(ir, x) isa Integer) && return true
     x isa RegionIR.Value || return false
     d = RegionIR.def(ir, x)
     if d isa RegionIR.ArgumentOf
@@ -658,9 +670,10 @@ function is_counted(ir::RegionIR.IR, @nospecialize(x))
     end
     RegionIR.kind(ir, d.op) == k"nputile.bid" && return true
     f = called(ir, d.op)
+    f in CONVERSIONS && return is_counted(ir, last(collect(Any, RegionIR.operands(ir, d.op, :args))))
     some = f in (Core.Intrinsics.add_int, Core.Intrinsics.sub_int, Core.Intrinsics.mul_int) ? RegionIR.operands(ir, d.op, :args) : ()
     isempty(some) && return false
-    return all(o -> is_counted(ir, o), some) && (f !== Core.Intrinsics.mul_int || any(o -> constant_operand(ir, o) isa Int, some))
+    return all(o -> is_counted(ir, o), some) && (f !== Core.Intrinsics.mul_int || any(o -> constant_operand(ir, o) isa Integer, some))
 end
 
 """
@@ -725,7 +738,7 @@ function store_into_parts!(ir::RegionIR.IR, region::RegionIR.Region; joined::Boo
         joined && length(lane_loop(ir, loop).stores) < 2 && continue
         haskey(order, m.op) && order[m.op] < order[loop] < order[insert] || continue
         # The tile is there before the loop, and nothing reads it from the loop to the insert.
-        all(x -> made_before(ir, x, loop, order), Any[whole; index]) || continue
+        made_before(ir, whole, loop, order) && all(x -> bring_before!(ir, x, loop, order), index) || continue
         reads_tile(ir, ops[order[loop]:(order[insert] - 1)], whole) && continue
         # Parts that loops already store into are others of the same shape.
         taken = get(parts, whole, nothing)
