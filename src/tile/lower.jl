@@ -623,8 +623,8 @@ end
 
 The code of the tile kernel whose [`CorePlan`](@ref) has `key`, for the grid
 point with index `bid1` along the first axis and number `bid2` among the points of
-all others (`nt.bid(2)` in a kernel with two axes), in the program of a core: `words`
-holds the header of the stage, the handles are those of the core's streams, and `pool`
+all others ([`nt.bid`](@ref)`(2)` in a kernel with two axes), in the program of a core:
+`words` holds the header of the stage, the handles are those of the core's streams, and `pool`
 the buffers of the core.
 """
 @intrinsic kernel_body!(key::Val, bid1::Int32, bid2::Int32, words::Tile, own::FifoHandle, shared::FifoHandle, out::FifoHandle, pool::Tile...)::Nothing
@@ -804,7 +804,12 @@ function emit_tile_memory!(kc::KernelContext, block::IR.Block, em::TileEmission,
     return emit_view!(kc, block, RegionIR.type(kc.ir, RegionIR.result(kc.ir, op)), emit_acquire!(kc, block, em, OUT_STREAM), 0)
 end
 
-# Emit `op`, one of the operations of a tile kernel.
+"""
+    emit_tile_op!(kc, block, op)
+
+Emit `op`, one of the operations of a tile kernel, into `block`. Its tiles are
+where the [`CorePlan`](@ref) of the kernel has them.
+"""
 function emit_tile_op!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
     em = emitted_plan(kc)
     em === nothing && throw(KernelError("an operation of a tile kernel outside the program of a core"))

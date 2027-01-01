@@ -117,8 +117,8 @@ values. `constants` caches literals by type and value. `indices` caches zero-bas
 subscripts. `fifos` names the FIFOs of the worker's endpoints, which a
 [`FifoHandle`](@ref) gives the position of. `core` is the core that the kernel is
 compiled for, or `nothing` for a kernel compiled on its own (see [`in_core`](@ref)).
-`tiles` is what the operations of a tile kernel are made from (see `emit_tile_op!`), or
-`nothing` for other code.
+`tiles` is what the operations of a tile kernel are made from (see
+[`emit_tile_op!`](@ref)), or `nothing` for other code.
 """
 struct KernelContext
     ctx::IR.Context
