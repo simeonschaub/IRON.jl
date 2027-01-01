@@ -497,12 +497,8 @@ end
 
 wait_host!(st::SharedBuffer, write::Bool) = wait_host!(Returns(nothing), st, write)
 
-# Wait for the unfinished runs on `context`.
-function finish_context!(context)
-    runs = @lock STATE_LOCK filter(w -> runs_on(w, context), UNFINISHED)
-    foreach(finish!, runs)
-    return nothing
-end
+# The unfinished runs on `context`.
+unfinished_runs(context) = @lock STATE_LOCK filter(w -> runs_on(w, context), UNFINISHED)
 
 # Fail if a lost run used `context`: the NPU may be stuck in it. It is not closed
 # and opened again, as that would free what the run may still use.
@@ -556,7 +552,8 @@ Unfinished work that it depends on (it reads or writes what that writes, or writ
 what that reads) is waited for first, unless it is a run on the same context, which
 the device runs first. That what it reads has defined contents is checked then, and
 that no lost run may still write what it writes, or used the context.
-`prepare()` is called with `DEVICE_LOCK` held, to open the design, again after a wait;
+`prepare()` is called with `DEVICE_LOCK` held, to open the design, again after a wait.
+It may return a `Vector{Work}` instead, which is waited for first;
 `start(prepared, bos)` with the buffers locked too, to start the run on the
 buffer objects `bos` (in the order of `uses`, `nothing` for none) and return it
 with a `Vector{Any}` of what else it is to keep alive. Buffers that the host has
@@ -600,7 +597,7 @@ function submit_run!(prepare, start, context, uses; reason::AbstractString, flus
         found = @lock DEVICE_LOCK begin
             prepared = prepare()
             # Ctrl-C is held off: a run that is started is registered.
-            disable_sigint(() -> @lock STATE_LOCK start_now(prepared))
+            prepared isa Vector{Work} ? prepared : disable_sigint(() -> @lock STATE_LOCK start_now(prepared))
         end
         found isa Work && return found
         # Waiting holds no lock.
