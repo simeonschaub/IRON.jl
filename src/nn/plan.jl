@@ -230,12 +230,8 @@ end
 The plan for a launch of the convolutions `ops` (a vector of [`ConvOp`](@ref)),
 kept like those of [`matmul_plan`](@ref).
 """
-function conv_plan(ops::AbstractVector{ConvOp})
-    return lock(MATMUL_PLANS_LOCK) do
-        get!(() -> make_conv_plan(ops), CONV_PLANS, conv_key(ops))
-    end
-end
-const CONV_PLANS = Dict{Any, ConvPlan}()
+conv_plan(ops::AbstractVector{ConvOp}) = once!(() -> make_conv_plan(ops), CONV_PLANS, conv_key(ops))
+const CONV_PLANS = SessionCache{Any, ConvPlan}()
 
 function make_conv_plan(ops::AbstractVector{ConvOp})
     layout = conv_layout(ops)

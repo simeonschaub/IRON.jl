@@ -138,7 +138,10 @@ A vector load or store must start on a multiple of the vector's size, because
 the hardware rounds the address down. IRON rejects a subscript that it can see
 is misaligned. Any other subscript is right, but one that the core compiler
 cannot see to be aligned can be several times slower. It sees that `i` is in a
-loop such as `for i in 1:16:n`.
+loop such as `for i in 1:16:n`. There a load and the step of its address are
+one instruction, for up to six addresses in a loop. The subscripts may add
+constants to `i` and multiply it by them, but `i * i` is computed in every
+iteration.
 
 ## Small matrices and operations on lanes
 

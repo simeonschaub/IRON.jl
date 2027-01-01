@@ -252,7 +252,7 @@ generator's wrap counter is split in two when a spare dimension is left for it.
 `what` names the transfer in error messages.
 """
 function hardware_dims(pattern::AccessPattern, ::Type{T}, limits::DMALimits; what) where {T}
-    bytes = sizeof(T)
+    bytes = Base.aligned_sizeof(T)
     (pattern.offset * bytes) % 4 == 0 || error(
         "IRON: $what starts at element $(pattern.offset) of a $(latest_string(T)) buffer, which is \
         not on a 32-bit word boundary"

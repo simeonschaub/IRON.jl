@@ -8,6 +8,7 @@ function mlir_type(ctx::IR.Context, T)
     T <: Tile && return memref_type(ctx, T)
     T <: Vec && return vector_type(ctx, T)
     T <: Mat && return vector_type(ctx, T)
+    T <: Cursor && return pointer_type(ctx)
     return mlir_eltype(ctx, T)
 end
 
@@ -280,6 +281,34 @@ function subscripts!(kc::KernelContext, block::IR.Block, tile::IR.Value, indices
         )
     )
     return IR.Value[memref_index!(kc, block, i) for i in Iterators.reverse(indices)]
+end
+
+# Whether `type`, of a tile, says that it is a view that does not start with its buffer.
+starts_inside(type::IR.Type) = occursin("strided<", string(type))
+
+const LOST_PLACE = "the place of a view of a tile is not known here: use the view where it is made"
+
+# Where a branch or a loop passes values on, the types on all ways have to be the same, and that of
+# a view says where it starts (see `view_type`). `ways` are the values, or their types, on each way.
+function check_places(ways...)
+    types = map(way -> IR.Type[x isa IR.Value ? IR.type(x) : x for x in way], ways)
+    for slot in zip(types...)
+        allequal(slot) || !any(starts_inside, slot) || kernel_error(
+            "views of a tile from different places meet after a branch, or a loop carries a view \
+            from inside a tile: $LOST_PLACE"
+        )
+    end
+    return nothing
+end
+
+# The buffer that the tile `tile` is in and the offset of its first element there (see
+# `CoreContext`). A tile that is no view is a buffer of its own. The type of a view that does not
+# start with its buffer says so (see `view_type`), and one that is not known to be a view, as
+# where a loop or a branch gave it, is an error: its offset would be lost.
+function view_base(kc::KernelContext, tile::IR.Value)
+    in_core(kc) && haskey(kc.core.views, tile) && return kc.core.views[tile]
+    starts_inside(IR.type(tile)) && kernel_error(LOST_PLACE)
+    return (tile, 0)
 end
 
 # --- scalar floating point on a core ---------------------------------------------
@@ -812,6 +841,8 @@ function build_body!(kc::KernelContext, r::RegionIR.Region)
     return block, inner
 end
 
+block_arguments(block::IR.Block) = IR.Value[IR.argument(block, i) for i in 1:IR.nargs(block)]
+
 # Emit the scf.yield closing a structured region, which passes its values to `slots`.
 function emit_yield!(kc::KernelContext, block::IR.Block, r::RegionIR.Region, slots)
     ir = kc.ir
@@ -845,7 +876,8 @@ function emit_for!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
 
     r = RegionIR.region(ir, op, :body)
     body, inner = build_body!(kc, r)
-    emit_yield!(inner, body, r, results)
+    yields = emit_yield!(inner, body, r, results)
+    check_places(inits, Iterators.drop(block_arguments(body), 1), yields)
 
     mop = scf.for_(
         lower, upper, step, inits;
@@ -870,7 +902,9 @@ function emit_while!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
     payload = read_slots!(test_kc, test, RegionIR.operands(ir, term, :payload), RegionIR.arguments(ir, after))
     push!(test, scf.condition(cond, payload; location = loc(kc.ctx)))
     body, body_kc = build_body!(kc, after)
-    emit_yield!(body_kc, body, after, carried)
+    yields = emit_yield!(body_kc, body, after, carried)
+    check_places(inits, block_arguments(test), yields)
+    check_places(payload, block_arguments(body))
 
     mop = scf.while_(
         inits; results = IR.Type[IR.type(v) for v in payload],
@@ -890,7 +924,7 @@ function emit_if!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
     results = RegionIR.results(ir, op)
     then_yields = emit_yield!(then_kc, then_block, then_r, results)
     else_block, else_kc = build_body!(kc, else_r)
-    emit_yield!(else_kc, else_block, else_r, results)
+    check_places(then_yields, emit_yield!(else_kc, else_block, else_r, results))
 
     mop = scf.if_(
         cond_value;
@@ -933,33 +967,52 @@ structured_kernel(core::CoreContext, @nospecialize(f), @nospecialize(argtypes)) 
 
 # The call in `ir` that never returns, with the types of its arguments and where
 # it is: what a kernel that always throws has. There may be several, one on each
-# way through the kernel, some of them checks that throw on purpose. So a call
-# of a function that has no method, most often one without a method for a
-# `Vec`, is named before any other, and otherwise the first one is.
+# way through the kernel. Those that are all that a branch does are checks, and
+# the types that they check may be lost in a kernel that always throws, so a
+# call that is not one is named before them. Of the others, a call of
+# `kernel_problem`, which says what is wrong, or of a function that has no
+# method, most often one without a method for a `Vec`, is named before any
+# other, and otherwise the first one is.
 function throwing_call(ir::RegionIR.IR)
-    first = named = ""
+    best, found = 4, ""
     RegionIR.walk(ir) do op
-        isempty(named) || return
         k = RegionIR.kind(ir, op)
         (k == k"julia.call" || k == k"julia.invoke") || return
         RegionIR.type(ir, RegionIR.result(ir, op)) === Union{} || return
         callee = RegionIR.callee(ir, op)
         callee === nothing && return
-        types = Any[
-            o isa RegionIR.Value ? RegionIR.type(ir, o) : Core.Typeof(something(RegionIR.known_constant(ir, o), o))
-                for o in RegionIR.operands(ir, op, :args)
-        ]
-        f, types, missing_method = innermost_throw(something(callee), types)
-        arguments = join(types, ", ")
-        found = if missing_method
-            ": `$f` has no method for ($arguments)"
-        else
-            f === throw ? ": it throws a $arguments" : ": `$f` throws for ($arguments)"
-        end * source_at(ir, op)
-        missing_method && (named = found)
-        isempty(first) && (first = found)
+        rank, message = thrown_by(ir, op, something(callee))
+        rank += 2 * is_check(ir, op)
+        rank < best || return
+        best, found = rank, message * source_at(ir, op)
     end
-    return isempty(named) ? first : named
+    return found
+end
+
+# The error of the call `op` of `f`, which never returns: 0 if it says what is wrong with the
+# kernel and 1 otherwise, and its message.
+function thrown_by(ir::RegionIR.IR, op::RegionIR.Op, @nospecialize(f))
+    if f === kernel_problem
+        message = RegionIR.known_constant(ir, only(RegionIR.operands(ir, op, :args)))
+        return 0, ": " * something(message, "a function is called with arguments it does not take")
+    end
+    types = Any[
+        o isa RegionIR.Value ? RegionIR.type(ir, o) : Core.Typeof(something(RegionIR.known_constant(ir, o), o))
+            for o in RegionIR.operands(ir, op, :args)
+    ]
+    f, types, missing_method = innermost_throw(f, types)
+    arguments = join(types, ", ")
+    missing_method && return 0, ": `$f` has no method for ($arguments)"
+    return 1, f === throw ? ": it throws a $arguments" : ": `$f` throws for ($arguments)"
+end
+
+# Whether a branch does nothing but the call `op`, or making the error that it throws.
+function is_check(ir::RegionIR.IR, op::RegionIR.Op)
+    region = parent(ir, op)
+    branch = RegionIR.owner(ir, region)
+    (branch === nothing || RegionIR.kind(ir, branch) != k"core.if") && return false
+    before = Iterators.takewhile(!=(op), RegionIR.ops(ir, region))
+    return all(o -> all(r -> RegionIR.type(ir, r) <: Exception, RegionIR.results(ir, o)), before)
 end
 
 # The call that never returns inside the call of `f` with arguments of `types`,

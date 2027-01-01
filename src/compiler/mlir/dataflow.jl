@@ -688,8 +688,16 @@ mutable struct CoreContext
     # The names of the core's endpoints that have others than their FIFOs, by the
     # FIFO's: those that a memory tile's program feeds (see `kept_endpoint`).
     const endpoints::Dict{String, String}
+    # The views of tiles that the code of the core has made (see `tile_view`): for the MLIR
+    # value of each, the buffer it is a view of and the offset of its first element
+    # in that buffer, an `Int` or an MLIR value. A `memref.reinterpret_cast` places its
+    # result from the start of a buffer, not from the start of the memref it is
+    # given, so a view of a view is made from the buffer. Cursors at a place that is known
+    # when the core is compiled are here too.
+    const views::Dict{IR.Value, Tuple{IR.Value, Union{Int, IR.Value}}}
 end
-CoreContext(design::DesignContext, endpoints = Dict{String, String}()) = CoreContext(design, false, endpoints)
+CoreContext(design::DesignContext, endpoints = Dict{String, String}()) =
+    CoreContext(design, false, endpoints, Dict{IR.Value, Tuple{IR.Value, Union{Int, IR.Value}}}())
 
 # The core body of a worker: an unbounded scf.for, so the core loops forever and is
 # paced by FIFO backpressure. Each iteration either acquires one tile per endpoint,
@@ -730,6 +738,7 @@ function emit_core_body!(ctx::IR.Context, core::CoreContext, @nospecialize(w::Wo
     )
     push!(body, end_op(ctx))
     keep_low_bits!(ctx, body)
+    carry_pointers!(ctx, core, body)
 
     return region(body)
 end
@@ -1011,5 +1020,5 @@ function generate_mlir(p::Program; canonicalize::Bool = true, ctx::IR.Context = 
     )
     canonicalize && canonicalize!(mod, ctx)
 
-    return replace(string(IR.Operation(mod)), "\"$EXTERNAL_CALL\"" => "\"func.call\"")
+    return replace(string(IR.Operation(mod)), OPERATION_NAMES...)
 end

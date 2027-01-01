@@ -17,6 +17,15 @@ Filter = x -> !(x isa Union{Function, Type}) || parentmodule(x) === IRON
 Pages = ["src/array.jl", "src/runtime.jl"]
 ```
 
+## Tables of a session
+
+```@autodocs
+Modules = [IRON]
+Public = false
+Filter = x -> !(x isa Union{Function, Type}) || parentmodule(x) === IRON
+Pages = ["src/cache.jl"]
+```
+
 ## Streams of launches
 
 ```@autodocs

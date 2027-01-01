@@ -116,3 +116,14 @@ The `!aie.objectfifo<memref<...>>` type for a FIFO carrying this tile.
 """
 objectfifo_type(ctx::IR.Context, @nospecialize(T::Type{<:Tile})) =
     parse(IR.Type, "!aie.objectfifo<$(memref_type(ctx, T))>"; context = ctx)
+
+"""
+    tile_view(tile, offset, dims) -> Tile
+
+The elements of `tile` from element `offset` (0-based, in storage order) on as a
+tile of size `dims`, without a copy: a tile of another shape over the same memory,
+or a part of a tile. The view has to lie within `tile`. `dims` is a tuple of
+constants, while `offset` may be known at run time only.
+"""
+@inline tile_view(tile::Tile, offset::Int, dims::Dims) = tile_view(tile, offset, Val(dims))
+@intrinsic tile_view(tile::Tile{T}, offset::Int, ::Val{dims})::Tile{T, Tuple{dims...}} where {T, dims}

@@ -99,6 +99,44 @@ Write the lanes of the [`Vec`](@ref) or [`Mat`](@ref) `v` to `tile` starting at
 @intrinsic vstore!(v::Union{Vec, Mat}, tile::Tile, I::Int...)::Nothing
 
 """
+    Cursor{T}
+
+A place in the memory of a core that a loop moves along, as seen from inside a kernel: a
+pointer to an element of `T`. [`cursor`](@ref) makes one from a tile, [`stepped`](@ref)
+one further on, by a number of elements and not of bytes as for a `Ptr`, and [`vload`](@ref)
+and [`vstore!`](@ref) take one in place of a tile and its subscripts. The address has to be a
+multiple of 64 bytes, or of the vector's size if that is less. Only a cursor at a constant place
+that is not is noticed: its accesses are right, and slow.
+
+A load and a step of its address by a constant are one instruction of a core. The compiler
+of the cores finds that in a loop that carries a cursor, and not in one that computes
+subscripts. For subscripts that are linear in the counter of a loop IRON makes the pointers
+(see `src/compiler/pointers.jl`), so a cursor is for an address that is stepped in any other way.
+"""
+struct Cursor{T}
+    # Never read; present for the same reason as `Vec`'s field.
+    data::T
+end
+
+"""
+    cursor(tile, offset) -> Cursor
+
+The place of the element of `tile` with `offset` elements before it.
+"""
+@intrinsic cursor(tile::Tile{T}, offset::Int)::Cursor{T} where {T}
+
+"""
+    stepped(c::Cursor, n) -> Cursor
+
+The place `n` elements after `c`.
+"""
+@intrinsic stepped(c::Cursor{T}, n::Int)::Cursor{T} where {T}
+
+@intrinsic vload(::Type{Vec{N, T}}, c::Cursor{T})::Vec{N, T} where {N, T}
+@intrinsic vload(::Type{Mat{R, C, T}}, c::Cursor{T})::Mat{R, C, T} where {R, C, T}
+@intrinsic vstore!(v::Union{Vec{N, T}, Mat{N, <:Any, T}}, c::Cursor{T})::Nothing where {N, T}
+
+"""
     vbroadcast(Vec{N,T}, x) -> Vec{N,T}
     vbroadcast(Mat{R,C,T}, x) -> Mat{R,C,T}
 

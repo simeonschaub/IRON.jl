@@ -24,6 +24,93 @@ npu_present() = get(ENV, "IRON_TEST_NPU", "1") != "0" && isdir("/dev/accel") &&
 # A 7-bit microfloat, for packed storage with a single spare bit per byte.
 Microfloats.@microfloat Float7_E3M3FN exponent = 3 significand = 3 nonfinite = Microfloats.FiniteOnly
 
+# Copies parts of a tile through cursors of views: the second quarter of `a` through a view of a
+# view, and the part that `b` has the number of, which the core computes, into parts of `o`.
+function moves_parts!(a::Tile{Int32, Tuple{64}}, b::Tile{Int32, Tuple{16}}, o::Tile{Int32, Tuple{64}})
+    half = IRON.tile_view(a, 0, (32,))
+    n = Int(@inbounds b[1])
+    vstore!(vload(Vec{64, Int32}, IRON.cursor(a, 0)) * Int32(0), IRON.cursor(o, 0))
+    vstore!(vload(Vec{16, Int32}, IRON.cursor(IRON.tile_view(half, 16, (16,)), 0)), IRON.cursor(IRON.tile_view(o, 32, (16,)), 0))
+    vstore!(vload(Vec{16, Int32}, IRON.cursor(IRON.tile_view(a, 16 * n, (16,)), 0)), IRON.cursor(IRON.tile_view(o, 16 * n, (16,)), 0))
+    return nothing
+end
+
+# Loops over vectors whose addresses are those of stepped pointers: nested and stepped loops, a
+# place that the core reads from `b`, a start in the tile, accesses in an `if`, a triangle, and a
+# loop that carries a sum too, loads from a view and stores where it loads.
+function walks_tiles!(a::Tile{Int32, Tuple{64, 4}}, b::Tile{Int32, Tuple{64, 4}}, o::Tile{Int32, Tuple{64, 8}})
+    V = Vec{16, Int32}
+    n = Int(@inbounds b[1, 1])
+    for j in 1:4, i in 1:16:64
+        vstore!(vload(V, a, i, j) + vload(V, b, i, j), o, i, j)
+    end
+    for i in 1:32:64
+        vstore!(vload(V, a, i, 1) - vload(V, a, i, n), o, i, 5)
+    end
+    for i in 1:32:64
+        vstore!(vload(V, a, i, 1), o, i + 16, 5)
+    end
+    for i in 0:3
+        x = vload(V, a, 16i + 1, 2)
+        i == 2 && (x += vload(V, b, 16i + 1, 2))
+        vstore!(x, o, 16i + 1, 6)
+    end
+    for j in 7:8, i in 1:16:64
+        vstore!(zero(V), o, i, j)
+    end
+    for j in 7:8, i in 1:16:(16 * (j - 6))
+        vstore!(vload(V, a, i, j - 4), o, i, j)
+    end
+    # As often as the core reads from `b`: twice, and not at all.
+    for k in 0:(n - 2)
+        vstore!(vload(V, a, 16k + 1, 2), o, 16k + 33, 7)
+    end
+    for k in 0:(n - 4)
+        vstore!(vload(V, a, 16k + 1, 2), o, 16k + 1, 1)
+    end
+    part, sum = IRON.tile_view(b, 64, (64,)), zero(V)
+    for i in 1:16:64
+        sum += vload(V, a, i, 1)
+        vstore!(vload(V, o, i, 1) + vload(V, part, i), o, i, 1)
+    end
+    vstore!(sum, o, 33, 8)
+    return nothing
+end
+function walked_tiles(a, b)
+    o = zeros(Int32, 64, 8)
+    o[:, 1:4] = a + b
+    n = b[1, 1]
+    for i in (1, 33)
+        o[i:(i + 15), 5] = a[i:(i + 15), 1] - a[i:(i + 15), n]
+        o[(i + 16):(i + 31), 5] = a[i:(i + 15), 1]
+    end
+    o[:, 6] = a[:, 2]
+    o[33:48, 6] += b[33:48, 2]
+    o[1:16, 7] = a[1:16, 3]
+    o[1:32, 8] = a[1:32, 4]
+    o[33:64, 7] = a[1:32, 2]
+    o[:, 1] += b[:, 2]
+    o[33:48, 8] = sum(reshape(a[:, 1], 16, 4); dims = 2)
+    return o
+end
+
+# The sums of the columns of `a`, read through a cursor that a loop carries, with a step that is
+# a constant and one that the core reads from `b`.
+function sums_columns!(a::Tile{Int32, Tuple{32, 4}}, b::Tile{Int32, Tuple{16}}, o::Tile{Int32, Tuple{32}})
+    n = Int(@inbounds b[1])
+    p, q = IRON.cursor(a, 0), IRON.cursor(o, 0)
+    for _ in 1:2
+        sum, column = zero(Vec{16, Int32}), p
+        for _ in 1:4
+            sum += vload(Vec{16, Int32}, column)
+            column = IRON.stepped(column, n)
+        end
+        vstore!(sum, q)
+        p, q = IRON.stepped(p, 16), IRON.stepped(q, 16)
+    end
+    return nothing
+end
+
 function max_window!(a::Tile{Int32, Tuple{64}}, o::Tile{Int32, Tuple{64}})
     V = Vec{16, Int32}
     w = vwindow(vload(V, a, 1), vload(V, a, 17), 3)
@@ -854,6 +941,16 @@ end
             return nothing
         end
         @test_throws "always throws: it throws a DomainError" lower((a, b) -> rejects(a[1]), Tuple{Buf, Buf})
+        # What says what is wrong comes before a function without a method that is all a branch does.
+        @test_throws "always throws: the tiles do not fit at" lower(Tuple{Buf, Buf}) do a, b
+            v = vload(Vec{16, Int32}, a, 1)
+            a[1] > 0 && log(v)
+            b[1] = a[2]
+            IRON.kernel_problem("the tiles do not fit")
+        end
+        # It is an error also where the kernel calls it on some ways only.
+        problem = IRON.kernel_problem
+        @test_throws "IRON: the tiles do not fit at" lower((a, b) -> (a[1] > 0 && problem("the tiles do not fit"); nothing), Tuple{Buf, Buf})
         # A function is inlined whatever its size.
         @test count("arith.muli", lower(calls_large_function!, Tuple{Buf, Buf})) == 4000
         # A `while` loop is supported.
@@ -1866,12 +1963,33 @@ end
         run_kernel(matmul_vec!, Tuple{A, A, C}, u, v, w)
         @test w == Float32.(u) * Float32.(v)
 
+        # Views of tiles, and cursors in them and carried by loops.
+        a, o = Int32.(1:64), zeros(Int32, 64)
+        run_kernel(moves_parts!, Tuple{Tile{Int32, Tuple{64}}, Tile{Int32, Tuple{16}}, Tile{Int32, Tuple{64}}}, a, fill(Int32(3), 16), o; core = true)
+        @test o == [zeros(Int32, 32); a[17:32]; a[49:64]]
+        a, o = reshape(Int32.(1:128), 32, 4), zeros(Int32, 32)
+        run_kernel(sums_columns!, Tuple{Tile{Int32, Tuple{32, 4}}, Tile{Int32, Tuple{16}}, Tile{Int32, Tuple{32}}}, a, fill(Int32(32), 16), o; core = true)
+        @test o == vec(sum(a; dims = 2))
+
+        # Loops that carry pointers in place of their subscripts.
+        T = Tile{Int32, Tuple{64, 4}}
+        a, b, o = reshape(Int32.(1:256), 64, 4), reshape(Int32.(1000 .+ 3 .* (1:256)), 64, 4), zeros(Int32, 64, 8)
+        b[1, 1] = 3
+        pointers = 0
+        function with_pointers(ctx, block)
+            IRON.carry_pointers!(ctx, IRON.CoreContext(IRON.DesignContext()), block)
+            pointers = count(op -> IR.name(op) in (IRON.POINTER_LOAD, IRON.POINTER_STORE), IRON.nested_operations!(IR.Operation[], block))
+        end
+        run_kernel(walks_tiles!, Tuple{T, T, Tile{Int32, Tuple{64, 8}}}, a, b, o; core = true, change! = with_pointers)
+        @test o == walked_tiles(a, b) && pointers > 10
+
         # The FP8 vector kernel is checked as MLIR above but cannot be run here:
         # lowering `vector<16xf8E4M3FN>` to LLVM asks x86's DataLayout for the
         # alignment of an FP8 vector, which it has no answer for, and MLIR 18
         # crashes rather than reporting it. The scalar FP8 kernels below do run.
     end
 
+    include("cache.jl")
     include("elementwise.jl")
     include("loops.jl")
 
