@@ -200,9 +200,9 @@ A number among the operands is put in every lane, converted to the common
 type first. So `x > 0` of float lanes compares in the type of `x`. That is not
 always what the host does, which compares an integer and a float exactly:
 `x < 16777217` of `Float32` lanes compares with `16777216`. `x > 0` or `x + 1`
-of `Int32` lanes promotes to lanes of `Int64`, which a core cannot store:
-write `x > Int32(0)`. A signed integer compared with an unsigned one of the same
-width or wider is an error.
+of `Int32` lanes promotes to lanes of `Int64`, which a core can neither store
+nor multiply: write `x > Int32(0)`. A signed integer compared with an unsigned
+one of the same width or wider is an error.
 
 Few of these functions are instructions of the vector unit. The others are
 built from what it has. The table says how, with the largest error measured
