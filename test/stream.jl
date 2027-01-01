@@ -107,7 +107,7 @@ end
 IRON.run_release!(run::FakeRun) = (run.ended || error("released a run that has not ended"); run.released = true; nothing)
 
 # The device's memory of a buffer, which only a sync makes the same as the host's.
-mutable struct FakeBuffer <: IRON.SimulatedBuffer
+mutable struct FakeBuffer <: IRON.Bo
     memory::Vector{Int32}
     host::Vector{Int32}
     to_device::Int
@@ -117,7 +117,7 @@ IRON._bo_sync_to_device(b::FakeBuffer) = (copyto!(b.memory, b.host); b.to_device
 IRON._bo_sync_from_device(b::FakeBuffer) = (copyto!(b.host, b.memory); b.from_device += 1; nothing)
 
 # A buffer object that notes when it is destroyed: its address, and whether its memory is mapped then.
-mutable struct EndedBuffer <: IRON.SimulatedBuffer
+mutable struct EndedBuffer <: IRON.Bo
     log::Vector{Tuple{UInt, Bool}}
     address::UInt
     destroyed::Bool
@@ -708,7 +708,7 @@ end
             bo = EndedBuffer(ended, UInt(p), false)
             # As the wrapper of XRT's buffer object has a finalizer.
             finalizer(IRON._bo_destroy!, bo)
-            IRON.SharedBuffer(bo; mapping = (p, IRON.LARGE_PAGE))
+            IRON.SharedBuffer(bo; mapping = p => IRON.LARGE_PAGE)
             return UInt(p)
         end
         addresses = filter(!isnothing, [dropped() for _ in 1:3])

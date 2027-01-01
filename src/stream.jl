@@ -27,9 +27,7 @@
 
 # Which side has written the buffer since the caches of the host were last synced
 # with the device.
-const IN_SYNC = 0x00
-const HOST_NEWER = 0x01
-const DEVICE_NEWER = 0x02
+@enum CacheState::UInt8 IN_SYNC HOST_NEWER DEVICE_NEWER
 
 # A run on the NPU.
 mutable struct DeviceRun
@@ -115,10 +113,6 @@ failure(w::Work) = string(w.reason, w.root === w ? ": " : ", as a launch whose r
 Base.show(io::IO, w::Work) =
     print(io, "IRON.Work(", is_run(w) ? "a run" : "for the host", ", ", !isdone(w) ? "unfinished" : has_failed(w) ? failure(w) : "finished", ")")
 
-# A stand-in for a buffer object in tests, which runs no device: a subtype is all they
-# have, with methods of `_bo_sync_to_device` and `_bo_sync_from_device`.
-abstract type SimulatedBuffer end
-
 """
     SharedBuffer
 
@@ -128,7 +122,7 @@ waits for what on it.
 mutable struct SharedBuffer
     # The XRT buffer object, which the GC frees with this; `nothing` for an array
     # without elements and without a device.
-    const bo::Union{XRT.XRTWrap.BO, SimulatedBuffer, Nothing}
+    const bo::Union{XRT.XRTWrap.BO, Nothing}
     # Whether the buffer is of the memory of an `Array` of the user's (see
     # `unsafe_wrap`), which the host writes and reads without telling IRON, so
     # every launch syncs it to the device, and one that stored into it syncs it
@@ -139,14 +133,14 @@ mutable struct SharedBuffer
     const memory::NTuple{2, UInt}
     # The memory that IRON mapped for the buffer (large pages) and its size in
     # bytes, which `end_buffer!` gives back; `nothing` for any other buffer.
-    const mapping::Union{Nothing, Tuple{Ptr{Cvoid}, Int}}
+    const mapping::Union{Nothing, Pair{Ptr{Cvoid}, Int}}
     # Why its contents are not defined, or the work that failed to store them;
     # `nothing` if they are defined.
     undefined::Union{Nothing, String, Work}
     # Whether a lost run may still write it.
     lost::Bool
     # Which side has written it since the caches were synced.
-    newer::UInt8
+    newer::CacheState
     # The unfinished work that writes it last, and that reads it since.
     writer::Union{Nothing, Work}
     readers::Vector{Work}

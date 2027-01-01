@@ -188,7 +188,7 @@ function large_buffer(dev, nbytes::Int)
         @debug "IRON: no buffer in large pages" nbytes err
         return nothing
     end
-    return SharedBuffer(bo; mapping = (p, whole))
+    return SharedBuffer(bo; mapping = p => whole)
 end
 
 """
