@@ -734,6 +734,38 @@ function stream_problem(kernel::TileKernel, streams::CoreStreams)
     return nothing
 end
 
+# The tiles of a kernel while the code of a core for it is planned: `layout` says where the operations are,
+# `classes` which tiles are in the same memory, and `skipped` has the operations that are not compiled.
+struct KernelTiles
+    kernel::TileKernel
+    layout::CodeLayout
+    classes::TileClasses
+    skipped::Set{RegionIR.Op}
+end
+
+class_of!(t::KernelTiles, v::RegionIR.Value) = class_of!(t.classes, v)
+
+"""
+    SharedMemory
+
+Which copies, tiles with a part replaced and results of broadcasts are in the memory of what they are
+made from. For `kept`, `moved`, `aliases`, `readers` and `inserted` see [`CorePlan`](@ref). The others say why one is
+not: `refused` has for the new tile of a broadcast what uses the operand's memory afterwards, `uncarried`
+the new tiles that are not in the tile that a loop carries, and `exchanged` for each loop
+what reads the tile that one of these would be in.
+"""
+struct SharedMemory
+    kept::Dict{RegionIR.Op, RegionIR.Op}
+    moved::Dict{RegionIR.Op, Pair{RegionIR.Value, Bool}}
+    aliases::Dict{RegionIR.Op, RegionIR.Value}
+    readers::Dict{RegionIR.Op, RegionIR.Op}
+    inserted::Dict{RegionIR.Op, Bool}
+    refused::Dict{RegionIR.Op, RegionIR.Op}
+    uncarried::Set{RegionIR.Op}
+    exchanged::Dict{RegionIR.Op, Vector{RegionIR.Op}}
+end
+SharedMemory() = SharedMemory((T() for T in fieldtypes(SharedMemory))...)
+
 """
     core_plan(kernel, streams) -> CorePlan or nothing
 
@@ -742,144 +774,191 @@ where each of its tiles is. `nothing` if the streams have objects in strips
 that the kernel does not take in strips (see `strip_uses`).
 """
 function core_plan(kernel::TileKernel, streams::CoreStreams)
-    name = kernel.f
     problem = stream_problem(kernel, streams)
     problem === nothing || kernel_error(problem)
     ir = kernel.ir
-    access_of = Dict{RegionIR.Op, TileAccess}(a.op => a for a in kernel.accesses)
+    fields, skipped = launch_fields(kernel)
+    layout = CodeLayout(ir)
+    t = KernelTiles(kernel, layout, TileClasses(ir), skipped)
+    check_part_writes(ir, layout, t.classes)
+    shared = share_memory!(t)
+    by_class = class_uses(t, shared)
+    # The tiles that the core has memory of its own for, and the positions in the code where each is in use.
+    scratch, spans = Type[], UnitRange{Int}[]
+    loads, releases = plan_loads!(scratch, spans, t, streams, by_class)
+    tiles, stores = plan_tiles!(scratch, spans, t, streams, shared, by_class)
+    class(v) = class_of!(t, v)
+    taken = any(!=(NO_STRIPS), streams.strips) ?
+        strip_uses(ir, class, skipped, streams, Dict{RegionIR.Op, TileAccess}(a.op => a for a in kernel.accesses), loads) :
+        (; uses = Set{RegionIR.Op}(), straight = Set{RegionIR.Op}())
+    taken === nothing && return nothing
+    strips = taken.uses
+    # Tiles in strips are only used where they are taken in strips.
+    conversions = isempty(strips) ? tile_layouts(ir, class, skipped, shared.aliases) : Dict{RegionIR.Op, Vector{Pair{RegionIR.Value, Symbol}}}()
+    work = plan_work!(scratch, spans, t, strips, conversions)
+    buffer, buffers = shared_buffers(scratch, spans)
+    isempty(strips) && check_layouts(ir, class, skipped, shared.aliases, conversions)
+    plan = CorePlan(
+        core_plan_key(kernel, streams), kernel, streams, fields, skipped, loads, tiles, stores, releases, scratch,
+        buffer, buffers, shared.kept, shared.moved, shared.aliases, shared.readers, conversions, work, shared.inserted, strips,
+        taken.straight, fresh_sums(ir, layout, shared.kept, skipped, strips),
+    )
+    CORE_PLANS[plan.key] = plan
+    return plan
+end
+
+# The values of `kernel` that a core is sent when a launch starts, and the operations that are not compiled.
+function launch_fields(kernel::TileKernel)
+    ir = kernel.ir
     dead = index_only_ops(ir)
     fields, host = launch_values(ir, dead)
-    skipped = union(dead, host)
     for v in fields
         T = RegionIR.type(ir, v)
         (T === Bool || T === Float32 || (T isa DataType && T <: Integer && sizeof(T) <= 8)) || throw(
-            KernelError("the tile kernel `$name` uses a value of type $T that is known when a launch starts: a core is sent integers and `Float32` numbers")
+            KernelError("the tile kernel `$(kernel.f)` uses a value of type $T that is known when a launch starts: a core is sent integers and `Float32` numbers")
         )
     end
+    return fields, union(dead, host)
+end
 
-    layout = CodeLayout(ir)
-    classes = TileClasses(ir)
-    class(v) = class_of!(classes, v)
-    check_part_writes(ir, layout, classes)
-    # The copies and the results of broadcasts, in the order they are made:
-    # one that is the memory of an operand is one tile with it from then on,
-    # for those after it too.
+# Decide which copies and results are in the memory of what they are made from, in the order they are
+# made: one that is the memory of an operand is one tile with it from then on, for those after it too.
+function share_memory!(t::KernelTiles)
+    ir, layout = t.kernel.ir, t.layout
     copies = RegionIR.Op[]
     values = RegionIR.Value[]
     RegionIR.walk(ir) do op
-        op in skipped && return
+        op in t.skipped && return
         RegionIR.kind(ir, op) in (k"nputile.copy", k"nputile.move", k"nputile.carry", k"nputile.insert") && push!(copies, op)
         append!(values, (v for v in RegionIR.results(ir, op) if is_tile_type(RegionIR.type(ir, v))))
         for region in RegionIR.regions(ir, op)
             append!(values, (v for v in RegionIR.arguments(ir, region) if is_tile_type(RegionIR.type(ir, v))))
         end
     end
-    kept = Dict{RegionIR.Op, RegionIR.Op}()
-    moved = Dict{RegionIR.Op, Pair{RegionIR.Value, Bool}}()
-    readers = Dict{RegionIR.Op, RegionIR.Op}()
-    aliases = Dict{RegionIR.Op, RegionIR.Value}()
-    refused = Dict{RegionIR.Op, RegionIR.Op}()
-    uncarried = Set{RegionIR.Op}()
-    exchanged = Dict{RegionIR.Op, Vector{RegionIR.Op}}()
-    inserted = Dict{RegionIR.Op, Bool}()
+    shared = SharedMemory()
     for op in sort!(copies; by = op -> layout.position[op])
+        # The tiles of each class.
         members = Dict{RegionIR.Value, Vector{RegionIR.Value}}()
-        foreach(v -> push!(get!(() -> RegionIR.Value[], members, class(v)), v), values)
-        if RegionIR.kind(ir, op) == k"nputile.copy"
-            blocker = copy_blocker(ir, layout, classes, members, op)
-            if blocker === nothing
-                merge_classes!(classes, RegionIR.result(ir, op), RegionIR.operand(ir, op, :tile))
-            else
-                kept[op] = blocker
-            end
-            continue
+        foreach(v -> push!(get!(() -> RegionIR.Value[], members, class_of!(t, v)), v), values)
+        k = RegionIR.kind(ir, op)
+        if k == k"nputile.copy"
+            share_operand!(t, shared, members, op)
+        elseif k == k"nputile.insert"
+            share_insert!(t, shared, members, op)
+        else
+            share_result!(t, shared, members, op)
         end
-        if RegionIR.kind(ir, op) == k"nputile.insert"
-            # In the memory of its tile, or of a copy of it; the part is
-            # copied there unless it is computed where it is.
-            blocker = copy_blocker(ir, layout, classes, members, op; back = false)
-            if blocker === nothing
-                merge_classes!(classes, RegionIR.result(ir, op), RegionIR.operand(ir, op, :tile))
-                part = part_memory(ir, RegionIR.operand(ir, op, :value), kept, moved)
-                inserted[op] = !(
-                    part !== nothing && same_part(ir, class, part, op) &&
-                        class(RegionIR.operand(ir, op, :value)) == class(RegionIR.operand(ir, op, :tile))
-                )
-            else
-                kept[op] = blocker
-                inserted[op] = true
-            end
-            continue
-        end
-        # The result of a broadcast is the new tile it was computed in, but
-        # where a loop or a branch has made it one tile with an operand: it
-        # is then in the memory of that operand, which nothing may use
-        # afterwards.
-        result, new = RegionIR.result(ir, op), RegionIR.operand(ir, op, :tile)
-        carry = RegionIR.kind(ir, op) == k"nputile.carry"
-        if carry && class(new) == class(result)
-            # Computed in the tile that the loop carries.
-            continue
-        end
-        maker = defined_by(ir, new)
-        # The tiles that the loops around the broadcast keep its result in.
-        kept_in = Set{RegionIR.Value}(
-            class(RegionIR.operand(ir, use.op, :into)) for use in RegionIR.uses(ir, result)
-                if RegionIR.kind(ir, use.op) == k"nputile.carry" && use.index == 1
-        )
-        # The parts of tiles that it is inserted into, which it may be
-        # computed in where an operand is that part (`insert_back`).
-        inserts = RegionIR.Op[
-            use.op for use in RegionIR.uses(ir, result) if RegionIR.kind(ir, use.op) == k"nputile.insert" && use.index == 2
-        ]
-        function inserted_there(o)
-            isempty(inserts) && return false
-            part = part_memory(ir, o, kept, moved)
-            return part !== nothing && any(u -> same_part(ir, class, part, u), inserts)
-        end
-        choice, blocker = nothing, nothing
-        for o in (carry ? Any[RegionIR.operand(ir, op, :into)] : RegionIR.operands(ir, op, :into))
-            (o isa RegionIR.Value && (class(o) == class(result) || class(o) in kept_in || inserted_there(o))) || continue
-            blocker = copy_blocker(ir, layout, classes, members, op, o)
-            blocker === nothing || continue
-            choice = o
-            break
-        end
-        if choice === nothing
-            merge_classes!(classes, result, new)
-            (blocker === nothing || maker === nothing) || (refused[maker] = blocker)
-            carry && maker !== nothing && push!(uncarried, maker)
-            carry && blocker !== nothing && push!(get!(() -> RegionIR.Op[], exchanged, layout.parent[op]), blocker)
-            continue
-        end
-        # A new tile is computed in the operand's memory if nothing of that
-        # memory is used from where the tile is made to here, and copied there
-        # otherwise. A broadcast may read the operand itself: it reads an
-        # element before it writes that element.
-        position = layout.position
-        in_place = maker !== nothing && RegionIR.kind(ir, maker) == k"nputile.tile" && !haskey(aliases, maker) &&
-            all(members[class(choice)]) do u
-            (!carry && u == choice) || !any(use -> position[maker] < position[use.op] < position[op], RegionIR.uses(ir, u))
-        end
-        # The result of a broadcast that could not be computed in this memory
-        # is a tile of its own: what kept it from there is what reads the
-        # memory after the tile is made.
-        if !in_place && maker !== nothing && RegionIR.kind(ir, maker) == k"nputile.move"
-            made = defined_by(ir, RegionIR.operand(ir, maker, :tile))
-            haskey(refused, made) && (readers[op] = refused[made])
-        end
-        if in_place
-            merge_classes!(classes, new, choice)
-            aliases[maker] = choice
-        end
-        merge_classes!(classes, result, choice)
-        moved[op] = choice => !in_place
     end
-    # A loop that hands a tile of one variable to another, as `a, b = b, a`
-    # does, carries the tiles themselves and copies nothing. It cannot also
-    # write what it keeps of another variable into one of those tiles.
-    for (loop, blockers) in exchanged
-        any(op -> RegionIR.kind(ir, op) == k"nputile.carry" && layout.parent[op] == loop, keys(moved)) || continue
+    check_exchanged(t, shared)
+    return shared
+end
+
+# Make the result of `op`, a copy or an `nputile.insert`, one tile with its operand, and return
+# whether that is possible. `options` are those of `copy_blocker`.
+function share_operand!(t::KernelTiles, shared::SharedMemory, members, op::RegionIR.Op; options...)
+    blocker = copy_blocker(t.kernel.ir, t.layout, t.classes, members, op; options...)
+    if blocker === nothing
+        merge_classes!(t.classes, RegionIR.result(t.kernel.ir, op), RegionIR.operand(t.kernel.ir, op, :tile))
+        return true
+    end
+    shared.kept[op] = blocker
+    return false
+end
+
+# An `nputile.insert` is in the memory of its tile, or of a copy of it. The part is copied there unless
+# it is computed where it is.
+function share_insert!(t::KernelTiles, shared::SharedMemory, members, op::RegionIR.Op)
+    ir = t.kernel.ir
+    class(v) = class_of!(t, v)
+    in_place = share_operand!(t, shared, members, op; back = false)
+    value = RegionIR.operand(ir, op, :value)
+    part = in_place ? part_memory(ir, value, shared.kept, shared.moved) : nothing
+    shared.inserted[op] = !(part !== nothing && same_part(ir, class, part, op) && class(value) == class(RegionIR.operand(ir, op, :tile)))
+    return nothing
+end
+
+# The result of a broadcast is the new tile it was computed in, but where a loop or a branch has made it
+# one tile with an operand: it is then in the memory of that operand, which nothing may use afterwards.
+function share_result!(t::KernelTiles, shared::SharedMemory, members, op::RegionIR.Op)
+    ir = t.kernel.ir
+    (; layout, classes) = t
+    (; aliases, refused) = shared
+    class(v) = class_of!(t, v)
+    result, new = RegionIR.result(ir, op), RegionIR.operand(ir, op, :tile)
+    carry = RegionIR.kind(ir, op) == k"nputile.carry"
+    # Computed in the tile that the loop carries.
+    carry && class(new) == class(result) && return nothing
+    maker = defined_by(ir, new)
+    choice, blocker = result_memory(t, shared, members, op)
+    if choice === nothing
+        merge_classes!(classes, result, new)
+        (blocker === nothing || maker === nothing) || (refused[maker] = blocker)
+        carry && maker !== nothing && push!(shared.uncarried, maker)
+        carry && blocker !== nothing && push!(get!(() -> RegionIR.Op[], shared.exchanged, layout.parent[op]), blocker)
+        return nothing
+    end
+    # A new tile is computed in the operand's memory if nothing of that
+    # memory is used from where the tile is made to here, and copied there
+    # otherwise. A broadcast may read the operand itself: it reads an
+    # element before it writes that element.
+    position = layout.position
+    in_place = maker !== nothing && RegionIR.kind(ir, maker) == k"nputile.tile" && !haskey(aliases, maker) &&
+        all(members[class(choice)]) do u
+        (!carry && u == choice) || !any(use -> position[maker] < position[use.op] < position[op], RegionIR.uses(ir, u))
+    end
+    # The result of a broadcast that could not be computed in this memory
+    # is a tile of its own: what kept it from there is what reads the
+    # memory after the tile is made.
+    if !in_place && maker !== nothing && RegionIR.kind(ir, maker) == k"nputile.move"
+        made = defined_by(ir, RegionIR.operand(ir, maker, :tile))
+        haskey(refused, made) && (shared.readers[op] = refused[made])
+    end
+    if in_place
+        merge_classes!(classes, new, choice)
+        aliases[maker] = choice
+    end
+    merge_classes!(classes, result, choice)
+    shared.moved[op] = choice => !in_place
+    return nothing
+end
+
+# The operand whose memory the result of the broadcast `op` is kept in, or `nothing`, and then
+# what uses that memory afterwards, if there is such an operand.
+function result_memory(t::KernelTiles, shared::SharedMemory, members, op::RegionIR.Op)
+    ir = t.kernel.ir
+    class(v) = class_of!(t, v)
+    result = RegionIR.result(ir, op)
+    # The tiles that the loops around the broadcast keep its result in.
+    kept_in = Set{RegionIR.Value}(
+        class(RegionIR.operand(ir, use.op, :into)) for use in RegionIR.uses(ir, result)
+            if RegionIR.kind(ir, use.op) == k"nputile.carry" && use.index == 1
+    )
+    # The parts of tiles that it is inserted into, which it may be
+    # computed in where an operand is that part (`insert_back`).
+    inserts = RegionIR.Op[
+        use.op for use in RegionIR.uses(ir, result) if RegionIR.kind(ir, use.op) == k"nputile.insert" && use.index == 2
+    ]
+    function inserted_there(o)
+        isempty(inserts) && return false
+        part = part_memory(ir, o, shared.kept, shared.moved)
+        return part !== nothing && any(u -> same_part(ir, class, part, u), inserts)
+    end
+    blocker = nothing
+    for o in (RegionIR.kind(ir, op) == k"nputile.carry" ? Any[RegionIR.operand(ir, op, :into)] : RegionIR.operands(ir, op, :into))
+        (o isa RegionIR.Value && (class(o) == class(result) || class(o) in kept_in || inserted_there(o))) || continue
+        blocker = copy_blocker(ir, t.layout, t.classes, members, op, o)
+        blocker === nothing && return o, nothing
+    end
+    return nothing, blocker
+end
+
+# A loop that hands a tile of one variable to another, as `a, b = b, a`
+# does, carries the tiles themselves and copies nothing. It cannot also
+# write what it keeps of another variable into one of those tiles.
+function check_exchanged(t::KernelTiles, shared::SharedMemory)
+    ir = t.kernel.ir
+    for (loop, blockers) in shared.exchanged
+        any(op -> RegionIR.kind(ir, op) == k"nputile.carry" && t.layout.parent[op] == loop, keys(shared.moved)) || continue
         throw(
             KernelError(
                 "the loop at $(kernel_line(ir, loop)) carries tiles that it computes from each other: what it keeps \
@@ -889,166 +968,174 @@ function core_plan(kernel::TileKernel, streams::CoreStreams)
             )
         )
     end
-    made(op) = (RegionIR.kind(ir, op) == k"nputile.tile" && !haskey(aliases, op)) || haskey(kept, op)
-    # What every class of tiles has: the loads and new tiles in it, the
-    # operations that use it, and the loops that carry it around.
+    return nothing
+end
+
+# Whether `op` makes a tile, a new one or a copy, that is not in the memory of another.
+makes_tile(t::KernelTiles, shared::SharedMemory, op::RegionIR.Op) =
+    (RegionIR.kind(t.kernel.ir, op) == k"nputile.tile" && !haskey(shared.aliases, op)) || haskey(shared.kept, op)
+
+# What every class of tiles has: the loads and new tiles in it (`roots`), the
+# operations that use it (`users`), and the loops that carry it around (`carriers`).
+function class_uses(t::KernelTiles, shared::SharedMemory)
+    ir = t.kernel.ir
+    (; moved) = shared
     roots = Dict{RegionIR.Value, Vector{RegionIR.Op}}()
     users = Dict{RegionIR.Value, Vector{RegionIR.Op}}()
     carriers = Dict{RegionIR.Value, Vector{RegionIR.Op}}()
+    note!(list, v, op) = push!(get!(() -> RegionIR.Op[], list, class_of!(t, v)), op)
     RegionIR.walk(ir) do op
-        op in skipped && return
+        op in t.skipped && return
         k = RegionIR.kind(ir, op)
-        if k == k"nputile.load" || made(op)
-            push!(get!(() -> RegionIR.Op[], roots, class(RegionIR.result(ir, op))), op)
-        end
+        (k == k"nputile.load" || makes_tile(t, shared, op)) && note!(roots, RegionIR.result(ir, op), op)
         for (i, o) in enumerate(RegionIR.operands(ir, op))
             (o isa RegionIR.Value && is_tile_type(RegionIR.type(ir, o))) || continue
             # The result of a broadcast uses the operand it is written into only.
             ((k == k"nputile.move" || k == k"nputile.carry") && i >= 2 && (!haskey(moved, op) || first(moved[op]) != o)) && continue
-            push!(get!(() -> RegionIR.Op[], users, class(o)), op)
+            note!(users, o, op)
         end
         if is_loop(ir, op)
             for region in RegionIR.regions(ir, op), a in RegionIR.arguments(ir, region)
-                is_tile_type(RegionIR.type(ir, a)) && push!(get!(() -> RegionIR.Op[], carriers, class(a)), op)
+                is_tile_type(RegionIR.type(ir, a)) && note!(carriers, a, op)
             end
         end
     end
-    stream_ops(kind, slot) = sort!(
-        RegionIR.Op[a.op for a in kernel.accesses if a.kind === kind && access_slot(a) == slot];
-        by = op -> layout.position[op],
-    )
-    scratch = Type[]
-    loads = Dict{RegionIR.Op, LoadPlan}()
-    tiles = Dict{RegionIR.Op, Int}()
-    stores = Dict{RegionIR.Op, StorePlan}()
-    releases = Dict{RegionIR.Op, Vector{Int}}()
+    return (; roots, users, carriers)
+end
 
-    for a in kernel.accesses
+# The accesses of kind `kind` (`:load` or `:store`) on stream `slot`, in the order of the code.
+stream_ops(t::KernelTiles, kind::Symbol, slot::Int) = sort!(
+    RegionIR.Op[a.op for a in t.kernel.accesses if a.kind === kind && access_slot(a) == slot];
+    by = op -> t.layout.position[op],
+)
+
+# Give the tile that `op` makes memory of its own, and return its number in `scratch`.
+function own_tile!(scratch::Vector{Type}, spans::Vector{UnitRange{Int}}, t::KernelTiles, by_class, op::RegionIR.Op)
+    v = RegionIR.result(t.kernel.ir, op)
+    push!(scratch, RegionIR.type(t.kernel.ir, v))
+    push!(spans, tile_span(t.layout, op, class_of!(t, v), by_class.roots, by_class.users, by_class.carriers))
+    return length(scratch)
+end
+
+# Where each tile that is loaded is: in the object of its stream if that is not needed for the next
+# load before the last use of the tile, and copied out of it otherwise. Also after which operations
+# the objects that are used in place are given back.
+function plan_loads!(scratch::Vector{Type}, spans::Vector{UnitRange{Int}}, t::KernelTiles, streams::CoreStreams, by_class)
+    ir, layout = t.kernel.ir, t.layout
+    loads = Dict{RegionIR.Op, LoadPlan}()
+    releases = Dict{RegionIR.Op, Vector{Int}}()
+    for a in t.kernel.accesses
         a.kind === :load || continue
         op, slot = a.op, access_slot(a)
-        T = RegionIR.type(ir, RegionIR.result(ir, op))
-        c = class(RegionIR.result(ir, op))
+        c = class_of!(t, RegionIR.result(ir, op))
         chunks = cld(tile_bytes(a), streams.chunks[slot] * sizeof(streams.eltypes[slot]))
         region = layout.region[op]
         # The operations of the load's region that the tile is used in, or in
         # something inside of: a loop that uses it does so until it ends.
-        tops = Any[top_in(layout, u, region) for u in get(users, c, RegionIR.Op[])]
+        tops = Any[top_in(layout, u, region) for u in get(by_class.users, c, RegionIR.Op[])]
         escapes = any(isnothing, tops)
-        after = (isempty(tops) || escapes) ? op : argmax(t -> layout.last[t], tops)
+        after = (isempty(tops) || escapes) ? op : argmax(top -> layout.last[top], tops)
         until = max(layout.last[after], layout.position[op])
-        in_place = chunks == 1 && stored_type(a.eltype) === streams.eltypes[slot] && length(roots[c]) == 1 && !escapes &&
-            !any(loop -> inside(layout, op, loop), get(carriers, c, RegionIR.Op[])) &&
+        in_place = chunks == 1 && stored_type(a.eltype) === streams.eltypes[slot] && length(by_class.roots[c]) == 1 && !escapes &&
+            !any(loop -> inside(layout, op, loop), get(by_class.carriers, c, RegionIR.Op[])) &&
             !RegionIR.isterminator(RegionIR.kind(ir, after)) &&
-            !any(other -> layout.position[op] < layout.position[other] <= until, stream_ops(:load, slot))
-        if in_place
-            loads[op] = LoadPlan(slot, chunks, 0)
-            push!(get!(() -> Int[], releases, after), slot)
-        else
-            push!(scratch, T)
-            loads[op] = LoadPlan(slot, chunks, length(scratch))
-        end
+            !any(other -> layout.position[op] < layout.position[other] <= until, stream_ops(t, :load, slot))
+        in_place && push!(get!(() -> Int[], releases, after), slot)
+        loads[op] = LoadPlan(slot, chunks, in_place ? 0 : own_tile!(scratch, spans, t, by_class, op))
     end
+    return loads, releases
+end
 
-    out_stores = stream_ops(:store, OUT_STREAM)
+# Where each tile that the kernel makes is: 0 for the object of the output stream that it is
+# stored in, or its number in `scratch`. Also how each store moves its tile.
+function plan_tiles!(scratch::Vector{Type}, spans::Vector{UnitRange{Int}}, t::KernelTiles, streams::CoreStreams, shared::SharedMemory, by_class)
+    ir = t.kernel.ir
+    tiles = Dict{RegionIR.Op, Int}()
+    out_stores = stream_ops(t, :store, OUT_STREAM)
     bound = Set{RegionIR.Op}()
     RegionIR.walk(ir) do op
-        (!(op in skipped) && made(op)) || return
-        T = RegionIR.type(ir, RegionIR.result(ir, op))
-        c = class(RegionIR.result(ir, op))
-        loops = RegionIR.Op[loop for loop in get(carriers, c, RegionIR.Op[]) if inside(layout, op, loop)]
-        isempty(loops) || throw(
-            KernelError(
-                "the tile made at $(kernel_line(ir, op)) is kept for the next iteration of the loop at \
-                $(kernel_line(ir, first(loops))): a tile that a loop carries is made before the loop" *
-                    (
-                    haskey(kept, op) ? ". It is a copy, because what it is computed from is still used at \
-                    $(kernel_line(ir, kept[op])): a function without `!`, such as `muladd`, leaves its arguments as they are" :
-                        op in uncarried ? ". It cannot be copied to the tile that the loop carries at the end of an \
-                    iteration, because that tile is still used then, at $(kernel_line(ir, refused[op])): what a loop \
-                    carries in two variables is one of them computed from the other. Copy one of them in the loop" :
-                        haskey(refused, op) ? ". It is the result of a broadcast, a new tile, because what it is computed \
-                    from is still used at $(kernel_line(ir, refused[op]))" : ""
-                )
+        (!(op in t.skipped) && makes_tile(t, shared, op)) || return
+        check_carried(t, shared, by_class, op)
+        store = direct_store(t, streams, by_class, out_stores, op)
+        store === nothing || push!(bound, store)
+        tiles[op] = store === nothing ? own_tile!(scratch, spans, t, by_class, op) : 0
+    end
+    object = streams.chunks[OUT_STREAM] * sizeof(streams.eltypes[OUT_STREAM])
+    stores = Dict{RegionIR.Op, StorePlan}(
+        a.op => StorePlan(cld(tile_bytes(a), object), a.op in bound) for a in t.kernel.accesses
+            if a.kind === :store && access_slot(a) == OUT_STREAM
+    )
+    return tiles, stores
+end
+
+# Throw an error if a loop carries the tile that `op` makes inside of it.
+function check_carried(t::KernelTiles, shared::SharedMemory, by_class, op::RegionIR.Op)
+    ir = t.kernel.ir
+    c = class_of!(t, RegionIR.result(ir, op))
+    loops = RegionIR.Op[loop for loop in get(by_class.carriers, c, RegionIR.Op[]) if inside(t.layout, op, loop)]
+    isempty(loops) && return nothing
+    throw(
+        KernelError(
+            "the tile made at $(kernel_line(ir, op)) is kept for the next iteration of the loop at \
+            $(kernel_line(ir, first(loops))): a tile that a loop carries is made before the loop" *
+                (
+                haskey(shared.kept, op) ? ". It is a copy, because what it is computed from is still used at \
+                $(kernel_line(ir, shared.kept[op])): a function without `!`, such as `muladd`, leaves its arguments as they are" :
+                    op in shared.uncarried ? ". It cannot be copied to the tile that the loop carries at the end of an \
+                iteration, because that tile is still used then, at $(kernel_line(ir, shared.refused[op])): what a loop \
+                carries in two variables is one of them computed from the other. Copy one of them in the loop" :
+                    haskey(shared.refused, op) ? ". It is the result of a broadcast, a new tile, because what it is computed \
+                from is still used at $(kernel_line(ir, shared.refused[op]))" : ""
             )
         )
-        region = layout.region[op]
-        using_stores = RegionIR.Op[
-            s for s in out_stores if (t = RegionIR.operand(ir, s, :tile); t isa RegionIR.Value && class(t) == c)
-        ]
-        direct = false
-        if length(using_stores) == 1 && length(roots[c]) == 1
-            s = only(using_stores)
-            S = RegionIR.type(ir, RegionIR.operand(ir, s, :tile))
-            position = layout.position
-            direct = layout.region[s] == region && length(T) == length(S) <= streams.chunks[OUT_STREAM] &&
-                stored_type(eltype(T)) === streams.eltypes[OUT_STREAM] &&
-                !any(other -> other != s && position[op] < position[other] < position[s], out_stores) &&
-                all(users[c]) do u
-                top = top_in(layout, u, region)
-                top !== nothing && position[top] <= position[s]
-            end
-            direct && push!(bound, s)
-        end
-        if direct
-            tiles[op] = 0
-        else
-            push!(scratch, T)
-            tiles[op] = length(scratch)
-        end
+    )
+end
+
+# The store whose object of the output stream the tile made by `op` can be made in, or `nothing`: the tile has
+# this one store, and no other store and no use of the tile comes between the two or after the store.
+function direct_store(t::KernelTiles, streams::CoreStreams, by_class, out_stores::Vector{RegionIR.Op}, op::RegionIR.Op)
+    ir, layout = t.kernel.ir, t.layout
+    position = layout.position
+    T = RegionIR.type(ir, RegionIR.result(ir, op))
+    c = class_of!(t, RegionIR.result(ir, op))
+    using_stores = RegionIR.Op[
+        s for s in out_stores if (v = RegionIR.operand(ir, s, :tile); v isa RegionIR.Value && class_of!(t, v) == c)
+    ]
+    (length(using_stores) == 1 && length(by_class.roots[c]) == 1) || return nothing
+    s = only(using_stores)
+    S = RegionIR.type(ir, RegionIR.operand(ir, s, :tile))
+    region = layout.region[op]
+    direct = layout.region[s] == region && length(T) == length(S) <= streams.chunks[OUT_STREAM] &&
+        stored_type(eltype(T)) === streams.eltypes[OUT_STREAM] &&
+        !any(other -> other != s && position[op] < position[other] < position[s], out_stores) &&
+        all(by_class.users[c]) do u
+        top = top_in(layout, u, region)
+        top !== nothing && position[top] <= position[s]
     end
-    for s in out_stores
-        object = streams.chunks[OUT_STREAM] * sizeof(streams.eltypes[OUT_STREAM])
-        stores[s] = StorePlan(cld(tile_bytes(access_of[s]), object), s in bound)
-    end
-    # The tiles that the code of products and of conversions works in, in
-    # use while it runs.
-    taken = any(!=(NO_STRIPS), streams.strips) ? strip_uses(ir, class, skipped, streams, access_of, loads) :
-        (; uses = Set{RegionIR.Op}(), straight = Set{RegionIR.Op}())
-    taken === nothing && return nothing
-    strips = taken.uses
-    # Tiles in strips are only used where they are taken in strips.
-    conversions = isempty(strips) ? tile_layouts(ir, class, skipped, aliases) : Dict{RegionIR.Op, Vector{Pair{RegionIR.Value, Symbol}}}()
+    return direct ? s : nothing
+end
+
+# The tiles that the code of products and of conversions works in, by their numbers in `scratch`. They are in
+# use while it runs.
+function plan_work!(scratch::Vector{Type}, spans::Vector{UnitRange{Int}}, t::KernelTiles, strips, conversions)
+    ir = t.kernel.ir
     work = Dict{Any, Vector{Int}}()
-    worked_at = Dict{Int, RegionIR.Op}()
     function work!(key, op, types)
-        work[key] = Int[]
-        for W in types
-            push!(scratch, W)
-            worked_at[length(scratch)] = op
-            push!(work[key], length(scratch))
-        end
+        at = t.layout.position[op]
+        work[key] = collect(Int, length(scratch) .+ eachindex(types))
+        append!(scratch, types)
+        append!(spans, (at:at for _ in types))
         return
     end
     RegionIR.walk(ir) do op
-        (!(op in skipped) && !(op in strips) && RegionIR.kind(ir, op) == k"nputile.mac") || return
+        (!(op in t.skipped) && !(op in strips) && RegionIR.kind(ir, op) == k"nputile.mac") || return
         operand_type(name) = RegionIR.type(ir, RegionIR.operand(ir, op, name))
         work!(op, op, mac_work(operand_type(:c), operand_type(:a), operand_type(:b), Val(RegionIR.attributes(ir, op).coded), Val(mac_rows(ir, op))))
     end
     for (op, list) in conversions, (tile, _) in list
         work!((op, tile), op, layout_work(RegionIR.type(ir, tile)))
     end
-    # Where each tile of its own is made, which is what is in use of its memory.
-    made_at = Dict{Int, RegionIR.Op}()
-    for (op, l) in loads
-        l.hold > 0 && (made_at[l.hold] = op)
-    end
-    for (op, n) in tiles
-        n > 0 && (made_at[n] = op)
-    end
-    spans = UnitRange{Int}[
-        haskey(worked_at, n) ? (p = layout.position[worked_at[n]]; p:p) :
-            tile_span(layout, made_at[n], class(RegionIR.result(ir, made_at[n])), roots, users, carriers)
-            for n in eachindex(scratch)
-    ]
-    buffer, buffers = shared_buffers(scratch, spans)
-    isempty(strips) && check_layouts(ir, class, skipped, aliases, conversions)
-    plan = CorePlan(
-        core_plan_key(kernel, streams), kernel, streams, fields, skipped, loads, tiles, stores, releases, scratch,
-        buffer, buffers, kept, moved, aliases, readers, conversions, work, inserted, strips,
-        taken.straight, fresh_sums(ir, layout, kept, skipped, strips),
-    )
-    CORE_PLANS[plan.key] = plan
-    return plan
+    return work
 end
 
 """
