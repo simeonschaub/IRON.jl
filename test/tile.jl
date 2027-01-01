@@ -2096,6 +2096,20 @@ module TileKernels
         return nothing
     end
 
+    # One of two loaded tiles, which `ifelse` picks by a number of the launch, times 32.
+    # It is read many times, so that another tile would arrive in its place if it were given back.
+    function picked!(y, x, w, n::Int, tiles)
+        j = nt.bid(1)
+        a, b = nt.load(x, (1, j), tiles), nt.load(w, (1, 1), tiles)
+        t = ifelse(n > 2, a, b)
+        sums = zeros(BFloat16, tiles)
+        for _ in 1:32
+            sums .+= t
+        end
+        nt.store(y, (1, j), sums)
+        return nothing
+    end
+
     # Products of factors that are rounded to block floating point.
     function block_product!(y, a, b, parts::Int, tiles)
         tm, tn, Kp = tiles
@@ -3906,6 +3920,13 @@ end
         @test !isempty(starts) && !any(o -> o isa IRON.RegionIR.Absent, starts)
     end
 
+    @testset "a tile that `ifelse` picks" begin
+        # It may be either, so neither object is given back before the last use of what is picked.
+        picked = IRON.tile_kernel(TileKernels.picked!, Tuple{A(2), A(2), A(2), Int, typeof(nt.Constant((32, 16)))})
+        core = IRON.core_plan(picked, IRON.design_streams([picked]))
+        @test length(core.loads) == 2 && all(l -> l.hold > 0, values(core.loads)) && allunique(core.buffer)
+    end
+
     @testset "rows of a tile that are inserted" begin
         # Rows are copied in the longest vectors that both tiles are multiples of, from 16 bytes on, others an element at a time.
         lanes(T, rows, blocks) = IRON.part_lanes(nt.Tile{T, Tuple{rows * blocks, 16}}, nt.Tile{T, Tuple{rows, 16}})
@@ -5201,6 +5222,16 @@ if npu_present()
             for repeats in (0, 1, 3)
                 quiet(() -> @npu grid = (4,) TileKernels.made_anew!(y, x, w, repeats, nt.Constant((32, 16))))
                 @test Array(y) == (repeats == 0 ? zeros(Float32, 32, 64) : 2 .* (Float32.(W) * Float32.(X)))
+            end
+        end
+
+        @testset "a tile that `ifelse` picks" begin
+            # Each core computes 8 tiles, and gets the next ones while it does.
+            X, W = ints(32, 4096), ints(32, 16)
+            y, x, w = NPUArray{BFloat16}(undef, 32, 4096), NPUArray(X), NPUArray(W)
+            for n in (2, 3)
+                quiet(() -> @npu grid = (256,) TileKernels.picked!(y, x, w, n, nt.Constant((32, 16))))
+                @test Array(y) == (n > 2 ? X : repeat(W, 1, 256)) .* 32
             end
         end
 

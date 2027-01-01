@@ -369,8 +369,8 @@ function inside(layout::CodeLayout, op::RegionIR.Op, owner::RegionIR.Op)
     return
 end
 
-# The tiles of an IR that may be one tile: a view and what it is a view of, and
-# what a loop or a branch passes on.
+# The tiles of an IR that may be one tile: what a call returns and the tiles it is
+# given, and what a loop or a branch passes on.
 struct TileClasses
     parent::Dict{RegionIR.Value, RegionIR.Value}
 end
@@ -395,8 +395,11 @@ function TileClasses(ir::RegionIR.IR)
         regions = collect(RegionIR.regions(ir, op))
         if k == k"julia.pi" || k == k"julia.value"
             join!(Any[RegionIR.result(ir, op), RegionIR.operand(ir, op, :value)])
-        elseif called(ir, op) === tile_view
-            join!(Any[RegionIR.result(ir, op), collect(Any, RegionIR.operands(ir, op, :args))[2]])
+        elseif is_call(ir, op)
+            # A tile that a call returns may be any that it is given: a view is, and so is what
+            # `ifelse` picks.
+            v = RegionIR.result(ir, op)
+            tile(v) && join!(Any[v; collect(Any, RegionIR.operands(ir, op, :args))])
         elseif k == k"nputile.mac"
             # A product is added to its sums where they are.
             join!(Any[RegionIR.result(ir, op), RegionIR.operand(ir, op, :c)])
