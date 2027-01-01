@@ -68,7 +68,7 @@ import RegionIR
 using RegionIR: @k_str
 using Adapt: Adapt, adapt
 using BFloat16s: BFloat16
-using CompilerCaching: ObjCache
+using CompilerCaching: ObjCache, get_source, typeinf!
 using GPUArraysCore: GPUArraysCore, AbstractGPUArray, @allowscalar
 using LinearAlgebra: LinearAlgebra, mul!
 

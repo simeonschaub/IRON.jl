@@ -110,11 +110,11 @@ function convert_calls!(ir::RegionIR.IR)
 end
 
 # The kernel argument that operand `o` is, or `nothing`: its position among the
-# arguments of the root, which start with `kernel_entry` and the kernel itself.
+# arguments of the root, the first of which is the kernel itself.
 function root_argument(ir::RegionIR.IR, o)
     o isa RegionIR.Value || return nothing
     d = RegionIR.def(ir, o)
-    return (d isa RegionIR.ArgumentOf && d.region == RegionIR.ROOT) ? Int(d.k) - 2 : nothing
+    return (d isa RegionIR.ArgumentOf && d.region == RegionIR.ROOT) ? Int(d.k) - 1 : nothing
 end
 
 is_tile_type(@nospecialize(T)) = T isa DataType && T <: Tile

@@ -351,16 +351,42 @@ end
 
 # --- the front end ----------------------------------------------------------------------
 
-@inline constant_value(x) = x
-@inline constant_value(::Constant{T, V}) where {T, V} = V
+# The code of the tile kernel `f`, inferred with the values of its `nt.Constant` arguments, and the
+# type of what it returns. The arguments of the code are `f` and those in `argtypes`, one by one.
+function infer_kernel(@nospecialize(f), @nospecialize(argtypes))
+    interp = IRONInterpreter()
+    known = Any[T <: Constant ? Core.Const(T.parameters[2]) : T for T in argtypes.parameters]
+    signature = Tuple{Core.Typeof(f), map(CC.widenconst, known)...}
+    method, _ = CC.findsup(signature, CC.method_table(interp))
+    if method === nothing
+        arguments = join(map(latest_string, argtypes.parameters), ", ")
+        throw(KernelError("the tile kernel `$(latest_string(f))` has no method for ($arguments)"))
+    end
+    instance = CC.specialize_method(method)
+    inferred = typeinf!(interp, instance, Any[Core.Const(f); known])
+    code = CC.inflate_ir(get_source(inferred), instance)
+    instance.def.isva && (code = split_trailing(code, known[(instance.def.nargs - 1):end]))
+    return code, CC.widenconst(inferred.rettype)
+end
 
-# A kernel as it is inferred: called with the values of its `nt.Constant` arguments,
-# which inference then knows. A method for every number of arguments, so that
-# the arguments of the kernel are those of the code.
-const MAX_ARGUMENTS = 32
-for n in 0:MAX_ARGUMENTS
-    arguments = [Symbol(:a, i) for i in 1:n]
-    @eval @inline kernel_entry(f::F, $(arguments...)) where {F} = f($((:(constant_value($a)) for a in arguments)...))
+# `code` with an argument for each of the `types` in its last one, the tuple of a method with trailing
+# `args...`. The code makes that tuple itself then, and Julia's passes remove it where it is indexed
+# by constants. This is done before the code is structured, as RegionIR cannot change the arguments of
+# the root.
+function split_trailing(code::CC.IRCode, types::Vector{Any})
+    trailing = Core.Argument(length(code.argtypes))
+    arguments = (Core.Argument(trailing.n + i - 1) for i in eachindex(types))
+    T = pop!(code.argtypes)
+    append!(code.argtypes, types)
+    made = CC.insert_node!(code, 1, CC.NewInstruction(Expr(:call, tuple, arguments...), T))
+    for (i, statement) in enumerate(code.stmts.stmt)
+        uses = CC.userefs(statement)
+        for use in uses
+            use[] === trailing && (use[] = made)
+        end
+        code.stmts.stmt[i] = uses[]
+    end
+    return CC.compact!(CC.sroa_pass!(CC.compact!(code)))
 end
 
 # A sentence that names the first call in `ir` whose result has no concrete type, or "" if there is
@@ -436,14 +462,13 @@ run time, a [`nt.Constant`](@ref) or a singleton for what is part of the type),
 with the tile intrinsics as operations of the `nputile` dialect.
 """
 function tile_kernel_ir(@nospecialize(f), @nospecialize(argtypes))
-    n, name = length(argtypes.parameters), "the tile kernel `$(latest_string(f))`"
-    n <= MAX_ARGUMENTS ||
-        throw(KernelError("a tile kernel takes at most $MAX_ARGUMENTS arguments, with those in structs counted one by one; `$(latest_string(f))` is given $n"))
+    name = "the tile kernel `$(latest_string(f))`"
     Base.issingletontype(Core.Typeof(f)) ||
         throw(KernelError("$name captures values. Give them to it as arguments: a function that captures values can be one"))
     at(ir, op) = (line = kernel_line(ir, op); line == UNKNOWN_LINE ? "" : " ($line)")
-    signature = Tuple{Core.Typeof(f), argtypes.parameters...}
-    ir = structure_kernel(kernel_entry, signature; name, at, check = ir -> (check_types(f, ir); check_try(f, ir)))
+    code, rettype = infer_kernel(f, argtypes)
+    ir = RegionIR.structurize(code; profile = :single_exit)
+    structure_kernel!(ir, rettype; name, at, check = ir -> (check_types(f, ir); check_try(f, ir)))
     RegionIR.batch!(() -> convert_calls!(ir), ir)
     problems = String[]
     RegionIR.walk(ir) do op

@@ -293,6 +293,7 @@ module TileKernels
     struct_layer!(y, l, x, tiles) = layer!(y, l.W, l.b, l.scale, l.f, l.parts, l.on, x, tiles)
     tuple_layer!(y, l, x, tiles) = layer!(y, l.W, l.rest[1], l.rest[2][1], first_of, l.rest[2][2], true, x, tiles)
     trailing!(y, xs...) = copy_columns!(y, xs[1], xs[2])
+    chosen_trailing!(y, xs...) = copy_columns!(y, xs[Int(nt.bid(1))], (16, 16))
     first_of(a, b, scale) = a
     # A function that captures a number.
     further_on(n) = j -> j + n
@@ -441,7 +442,7 @@ end
         @test occursin("a tile has at least one element", rejected(TileKernels.copy_columns!, (0, 16)))
         @test occursin("a store of an array of Int8 moves a tile of Int8, not of Int32", kernel_error(() -> analyzed(TileKernels.copy_columns!, A(2, Int8), A(2), C((64, 16)))))
         @test occursin("the array of a load is an argument of the kernel", kernel_error(() -> analyzed(TileKernels.chosen_array!, A(2), A(2), Int, C((64, 16)))))
-        @test occursin("takes at most 32 arguments", kernel_error(() -> analyzed(TileKernels.trailing!, fill(Int, 33)...)))
+        @test occursin("the array of a load is an argument of the kernel", kernel_error(() -> analyzed(TileKernels.chosen_trailing!, A(2), A(2), A(2))))
 
         problem = rejected(TileKernels.counts_down!)
         @test occursin("A loop over a range must count up", problem) && occursin("($(@__FILE__):$(TileKernels.DOWN_LINE))", problem)

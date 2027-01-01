@@ -1101,14 +1101,18 @@ function count_iterations!(ir::RegionIR.IR)
     return ir
 end
 
-# The structured code of `f` for `argtypes`, in the form that the code of a core is made from. In
-# errors, `name` is what the kernel is called and `at` tells the place of an operation. `check` is
-# called with the code before the loops and branches that a core cannot run are refused.
-function structure_kernel(@nospecialize(f), @nospecialize(argtypes); name = "kernel $f", at = source_at, check = Returns(nothing))
+# The structured code of `f` for `argtypes`, in the form that the code of a core is made from.
+function structure_kernel(@nospecialize(f), @nospecialize(argtypes))
     results = RegionIR.code_structured(f, argtypes; profile = :single_exit, interp = IRONInterpreter())
     length(results) == 1 ||
         throw(KernelError("expected exactly one method of $f for $argtypes, found $(length(results))"))
-    ir, rettype = only(results)
+    return structure_kernel!(only(results)...; name = "kernel $f", at = source_at)
+end
+
+# Bring the structured code `ir` of a kernel that returns a `rettype` into that form. In errors,
+# `name` is what the kernel is called and `at` tells the place of an operation. `check` is called
+# with the code before the loops and branches that a core cannot run are refused.
+function structure_kernel!(ir::RegionIR.IR, @nospecialize(rettype); name, at, check = Returns(nothing))
     rettype === Union{} && throw(KernelError("$name always throws$(throwing_call(ir, at))"))
     rettype === Nothing ||
         throw(KernelError("$name must return nothing, got $rettype"))
