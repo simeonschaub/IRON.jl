@@ -88,16 +88,13 @@ end
     @test occursin(r"arith\.fptosi .* : f32 to i64", ir) && occursin(r"arith\.index_cast .* : i64 to index", ir)
 
     @testset "in the cores of a design" begin
-        # Comparisons of `Float16`s are calls of compiler-rt for `Float32` there, as Peano reads them
-        # as `BFloat16`s. Those of other floats are its own.
+        # `Float16`s are compared as `Float32`s there, as Peano reads them as `BFloat16`s.
         core(fs, T) = generate_mlir(
             kernel_program(OnElements{Tuple{map(typeof, fs)...}}(), Tile{T, Tuple{16}}, Tile{T, Tuple{16}}, Tile{T, Tuple{16 * length(fs)}})
         )
         compared = ((x, y) -> ifelse(x < y, x, y), (x, y) -> ifelse(x == y, x, 2y))
         ir = core(compared, Float16)
-        @test all(routine -> occursin("@$routine", ir), ("__ltsf2", "__eqsf2")) && !occursin("arith.cmpf", ir)
-        ir = core(compared, Float32)
-        @test occursin("arith.cmpf olt", ir) && occursin("arith.cmpf oeq", ir) && !occursin("__ltsf2", ir)
+        @test occursin("@__extendhfsf2", ir) && occursin(r"arith\.cmpf olt, .* : f32", ir) && !occursin(r"arith\.cmpf .* : f16", ir)
         # The core compiler reads a `Float16` as a `BFloat16`, and has no `max` of a `Float64`.
         ir = core((max,), Float16)
         @test occursin(r"arith\.maximumf .*: f32", ir) && occursin("@__truncsfhf2", ir)
@@ -148,11 +145,10 @@ end
             x, y = T.(FLOATS), T.(reverse(FLOATS))
             @test agrees(on_host(CLASS_FUNCTIONS, x, y), CLASS_FUNCTIONS, x, y)
         end
-        # Of a `Float16` they are a subtraction and comparisons, and not the comparisons that
-        # LLVM makes of those of the bits.
-        HT = Tile{Float16, Tuple{16}}
-        ir = lower((a, b) -> (b[1] = ifelse(isinf(a[1]) | isfinite(a[2]), a[1], a[2]); nothing), Tuple{HT, HT})
-        @test count("arith.subf", ir) == 2
+        # Of a `Float16` they are those of a `Float32`.
+        BT = Tile{Float16, Tuple{16}}
+        ir = lower((a, b) -> (b[1] = ifelse(isinf(a[1]) | isfinite(a[2]), a[1], a[2]); nothing), Tuple{BT, BT})
+        @test count("arith.extf", ir) == 2
         # Of equal zeros `max` and `min` give the one that they give on the host.
         zeros1, zeros2 = Float32[0, -0.0, 0, -0.0], Float32[0, 0, -0.0, -0.0]
         @test isequal(on_host((max, min), zeros1, zeros2), [max.(zeros1, zeros2), min.(zeros1, zeros2)])

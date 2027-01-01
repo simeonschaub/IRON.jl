@@ -120,6 +120,5 @@ Base.Experimental.@overlay IRONMethodTable Base.isequal(x::T, y::T) where {T <: 
 
 # Base's `isinf` compares the bits of `abs(x)` with those of an infinity, which LLVM makes a
 # comparison of floats. For a `Float16` that goes wrong, as Peano reads it as a `BFloat16`.
-# A subtraction and a comparison of `Float16`s are calls of compiler-rt on a core.
-Base.Experimental.@overlay IRONMethodTable Base.isinf(x::Float16) = !isnan(x) & isnan(x - x)
-Base.Experimental.@overlay IRONMethodTable Base.isfinite(x::Float16) = !isnan(x - x)
+Base.Experimental.@overlay IRONMethodTable Base.isinf(x::Float16) = isinf(Float32(x))
+Base.Experimental.@overlay IRONMethodTable Base.isfinite(x::Float16) = isfinite(Float32(x))
