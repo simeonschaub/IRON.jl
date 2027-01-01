@@ -255,7 +255,7 @@ Four things differ from the host:
 - The unit's arithmetic takes a subnormal number as zero, and a function of
   `BFloat16` lanes may give zero where its value is near `floatmin`.
 - An infinity does not stay one through a product of `Float32` lanes, which
-  gives a NaN.
+  gives a NaN. `max`, `min` and `exp2` take infinities as the host does.
 - Nothing is an error: `sqrt` of a negative lane is a NaN, and a float that an
   integer type cannot hold converts to an unspecified integer.
 
