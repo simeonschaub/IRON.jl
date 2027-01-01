@@ -201,7 +201,7 @@ function large_buffer(dev, nbytes::Int)
     end
     # The driver has all pages in place from here on, and they stay as they are.
     warn_small_pages(p, whole)
-    return SharedBuffer(bo; mapping = (p, whole))
+    return SharedBuffer(bo; mapping = p => whole)
 end
 
 # The argument of the system call `PAGEMAP_SCAN`, which finds the pages of memory that are of
