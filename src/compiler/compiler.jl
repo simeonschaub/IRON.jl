@@ -700,8 +700,8 @@ function emit_scalar!(kc::KernelContext, block::IR.Block, T, fn, ops)
         x = push_result!(block, arith.index_cast(x; out = wide, location = loc(kc.ctx)))
         n = push_result!(block, BIT_COUNTS[fn](x; result = wide, location = loc(kc.ctx)))
         return push_result!(block, arith.index_cast(n; out = index, location = loc(kc.ctx)))
-    elseif fn in FLOAT_COMPARISONS && in_core(kc) && value_type(kc, ops[1]) in ROUTINE_COMPARED
-        return core_comparison!(kc, block, fn, value_type(kc, ops[1]), lookup!(kc, block, ops[1]), lookup!(kc, block, ops[2]))
+    elseif fn in FLOAT_COMPARISONS && in_core(kc) && value_type(kc, ops[1]) === Float16
+        return core_comparison!(kc, block, fn, lookup!(kc, block, ops[1]), lookup!(kc, block, ops[2]))
     elseif fn === Base.max_float || fn === Base.min_float
         return emit_float_order!(kc, block, T, fn === Base.max_float ? arith.maximumf : arith.minimumf, ops)
     elseif fn === Base.muladd_float
@@ -733,16 +733,10 @@ const COMPARISON_ROUTINES = Dict{Any, Tuple{String, Int}}(
     Base.eq_float => ("__eqsf2", 0), Base.ne_float => ("__nesf2", 1),
 )
 
-# The floats that a core compares with those routines.
-const ROUTINE_COMPARED = (Float32, NARROW_FLOATS...)
-
-# A comparison of floats on a core, as compiler-rt's routine for `Float32`, which
-# the narrow floats are widened to, exactly. It is called here and not left to the
-# core compiler, which narrows an `arith.cmpf` of widened operands to a comparison
-# of the narrow type again. `!=` and the unordered comparisons of `BFloat16` it makes
-# calls in a hardware loop, and such a loop gave wrong numbers.
-function core_comparison!(kc::KernelContext, block::IR.Block, fn, S, x::IR.Value, y::IR.Value)
-    x, y = (convert_core_float!(kc, block, v, S, Float32) for v in (x, y))
+# A comparison of `Float16`s on a core, as compiler-rt's routine for `Float32`, which
+# they are widened to, exactly: the core compiler reads a `Float16` as a `BFloat16`.
+function core_comparison!(kc::KernelContext, block::IR.Block, fn, x::IR.Value, y::IR.Value)
+    x, y = (convert_core_float!(kc, block, v, Float16, Float32) for v in (x, y))
     routine, predicate = COMPARISON_ROUTINES[fn]
     order = external_call!(kc, block, routine, IR.Value[x, y], mlir_type(kc.ctx, Int32))
     return compare!(kc, block, arith.cmpi, predicate, order, lookup!(kc, block, Int32(0)))
