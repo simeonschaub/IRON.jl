@@ -568,9 +568,37 @@ end
         a = fake_array(x0)
         w1 = fake_run!(add_one, one, fake_array(), a; slow = true)
         w2 = fake_run!(add_one, two, fake_array(), a; slow = true)
-        IRON.finish_context!(one)
+        foreach(IRON.finish!, IRON.unfinished_runs(one))
         @test IRON.isdone(w1) && !IRON.isdone(w2)
         IRON.synchronize()
+    end
+
+    @testset "other tasks can launch while a closed design is waited for" begin
+        # A design that is not open, and a slow run on it that notes whether another
+        # task gets the lock that a launch takes while it is waited for.
+        design = IRON.CompiledProgram(stream_program(add_one), UInt8[], UInt32[])
+        free = Bool[]
+        on_wait() = push!(free, fetch(Threads.@spawn trylock(IRON.DEVICE_LOCK) && (unlock(IRON.DEVICE_LOCK); true)))
+        a = fake_array(x0)
+        start(_, _) = (fake_start(one, Returns(nothing); slow = true, fail = false, on_wait), Any[])
+        launch() = IRON.submit_run!(Returns(nothing), start, design, [ArrayUse(a, true, false)]; reason = "it failed")
+        w = launch()
+        IRON.close_design!(design)
+        @test IRON.isdone(w) && free == [true]
+        # A launch that closes it to make room.
+        saved = copy(IRON.OPEN_DESIGNS)
+        try
+            w = launch()
+            push!(empty!(IRON.OPEN_DESIGNS), WeakRef(design))
+            full = ErrorException(IRON.DEVICE_FULL)
+            prepare() = IRON.open_evicting(() -> isempty(IRON.OPEN_DESIGNS) ? :opened : throw(full))
+            b = fake_array()
+            fake_run!(add_two, two, b, a; prepare)
+            @test IRON.isdone(w) && free == [true, true]
+            @test Array(b) == x0 .+ 2
+        finally
+            append!(empty!(IRON.OPEN_DESIGNS), saved)
+        end
     end
 
     @testset "rotate! keeps a plan's buffers apart from unfinished runs" begin

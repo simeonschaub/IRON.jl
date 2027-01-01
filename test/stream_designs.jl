@@ -24,11 +24,12 @@ elementwise(f::F) where {F} = function (a, b)
     return nothing
 end
 
-function stream_design(f)
+function stream_program(f)
     of_in, of_out = ObjectFifo{StreamBuf}("in"), ObjectFifo{StreamBuf}("out")
     rt = Runtime()
     start!(rt, Worker(elementwise(f), [consumer(of_in), producer(of_out)]))
     fill!(rt, producer(of_in), 1)
     drain!(rt, consumer(of_out), 2)
-    return IRON.compile(Program(npu2, rt, [StreamBuf, StreamBuf]))
+    return Program(npu2, rt, [StreamBuf, StreamBuf])
 end
+stream_design(f) = IRON.compile(stream_program(f))

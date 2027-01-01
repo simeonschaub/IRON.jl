@@ -59,10 +59,10 @@ end
         empty!(designs)
         # Designs the GC has collected are skipped, also the last one.
         push!(designs, WeakRef(), WeakRef())
-        @test !IRON.close_oldest_design!() && isempty(designs)
+        @test IRON.close_oldest_design!() === nothing && isempty(designs)
         a, b = unopened(), unopened()
         push!(designs, WeakRef(), WeakRef(a), WeakRef(b))
-        @test IRON.close_oldest_design!() && [w.value for w in designs] == [b]
+        @test isempty(IRON.close_oldest_design!()) && [w.value for w in designs] == [b]
         # A full device closes the oldest design and tries again; any other
         # error, or one with no design left to close, is passed on.
         full = ErrorException("open: hwctx: $(IRON.DEVICE_FULL)")

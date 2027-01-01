@@ -113,8 +113,7 @@ const LAUNCH_FAILED = "the launch that was to store into it did not complete"
 const _DEVICE = Ref{Union{XRT.XRTWrap.Device, Nothing}}(nothing)
 
 # Held while the device is opened, while a design is opened or closed, and while
-# a run is submitted (see `submit_run!`); not while a run is waited for. A design
-# that is closed has its unfinished runs waited for first.
+# a run is submitted (see `submit_run!`); not while a run is waited for.
 const DEVICE_LOCK = ReentrantLock()
 
 function _device!()
@@ -758,24 +757,35 @@ design stays compiled, and opens again when it or one of them is next run.
 Unfinished runs on it are waited for first.
 """
 function close_design!(c::CompiledProgram)
-    @lock DEVICE_LOCK begin
-        finish_context!(c)
-        forget_open!(c)
-        # What a lost run may still use is not freed.
-        (@lock STATE_LOCK any(w -> runs_on(w, c), LOST)) && return nothing
-        c.open === nothing || close(c.open)
-        c.open = nothing
+    while true
+        runs = @lock DEVICE_LOCK close_finished!(c)
+        isempty(runs) && return nothing
+        # Another task may submit more of them meanwhile.
+        foreach(finish!, runs)
     end
-    return nothing
+    return
+end
+
+# Close `c` if no unfinished run is on it, and return those that are. With
+# `DEVICE_LOCK` held, under which runs are submitted, so none is added before it is closed.
+function close_finished!(c::CompiledProgram)
+    runs = unfinished_runs(c)
+    isempty(runs) || return runs
+    forget_open!(c)
+    # What a lost run may still use is not freed.
+    (@lock STATE_LOCK any(w -> runs_on(w, c), LOST)) && return runs
+    c.open === nothing || close(c.open)
+    c.open = nothing
+    return runs
 end
 
 # The most designs a session keeps open. The device has a limited number of
 # hardware contexts (16 on an NPU2) for all the processes that use it.
 const MAX_OPEN_DESIGNS = 8
 
-# Close the least recently run design of this session that is still open, if there
-# is one, and say whether there was. A design the GC has collected in the meantime
-# is skipped: its context went with it.
+# Close the least recently run design of this session that is still open, and return
+# the unfinished runs that keep it open, if any, or `nothing` if no design is open.
+# A design the GC has collected in the meantime is skipped: its context went with it.
 function close_oldest_design!()
     while !isempty(OPEN_DESIGNS)
         design = first(OPEN_DESIGNS).value
@@ -783,11 +793,10 @@ function close_oldest_design!()
             popfirst!(OPEN_DESIGNS)
             continue
         end
-        # This takes it out of the list, once its runs have ended.
-        close_design!(design)
-        return true
+        # This takes it out of the list if it has no unfinished runs.
+        return close_finished!(design)
     end
-    return false
+    return nothing
 end
 
 # The message, the only thing XRT's error has to tell it by, with which opening a
@@ -797,15 +806,20 @@ const DEVICE_FULL = "No space left on device"
 is_device_full(err) = occursin(DEVICE_FULL, sprint(showerror, err))
 
 # Call `open` until it does not fail for want of a hardware context, closing the
-# least recently run design of this session before each new try. Any other error,
-# or this one with no design of the session left to close, is rethrown.
+# least recently run design of this session before each new try. If that has
+# unfinished runs, they are returned. Any other error, or this one with no design of
+# the session left to close, is rethrown.
 function open_evicting(open)
-    try
-        return open()
-    catch err
-        (is_device_full(err) && close_oldest_design!()) || rethrow()
+    while true
+        try
+            return open()
+        catch err
+            runs = is_device_full(err) ? close_oldest_design!() : nothing
+            runs === nothing && rethrow()
+            isempty(runs) || return runs
+        end
     end
-    return open_evicting(open)
+    return
 end
 
 # Take `c` out of the designs that are open, and those that the GC has collected.
@@ -814,13 +828,19 @@ forget_open!(c::CompiledProgram) = filter!(w -> w.value !== nothing && w.value !
 # What `c` holds on the device, opened on its first use. Beyond
 # `MAX_OPEN_DESIGNS`, or when the device has no hardware context left, the least
 # recently run design of this session is closed to make room, and opens again
-# when it is next run.
+# when it is next run. If that has unfinished runs, `c` is not opened, and they are
+# returned: `submit_run!` waits for them without `DEVICE_LOCK` and calls this again.
 function open!(c::CompiledProgram)
     forget_open!(c)
     if c.open === nothing
-        while length(OPEN_DESIGNS) >= MAX_OPEN_DESIGNS && close_oldest_design!()
+        while length(OPEN_DESIGNS) >= MAX_OPEN_DESIGNS
+            runs = close_oldest_design!()
+            runs === nothing && break
+            isempty(runs) || return runs
         end
-        c.open = open_evicting(() -> OpenDesign(_device!(), c.xclbin, KERNEL_NAME))
+        opened = open_evicting(() -> OpenDesign(_device!(), c.xclbin, KERNEL_NAME))
+        opened isa OpenDesign || return opened
+        c.open = opened
     end
     push!(OPEN_DESIGNS, WeakRef(c))
     return c.open::OpenDesign
@@ -838,9 +858,10 @@ end
 
 # The kernel of the open design of `owner` (a `CompiledProgram` or one of its
 # `Sequence`s) and the buffer of the owner's instructions on it, uploaded once
-# for each time that the design is opened.
+# for each time that the design is opened; or the runs to wait for first (see `open!`).
 function kernel_and_instructions!(owner::Union{CompiledProgram, Sequence})
     design = open!(compiled(owner))
+    design isa OpenDesign || return design
     return design.kernel, get!(() -> upload_instructions(design.kernel, owner.insts), design.instructions, owner)
 end
 
