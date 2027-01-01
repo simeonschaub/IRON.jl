@@ -843,10 +843,13 @@ function emit_runtime_sequence!(ctx::IR.Context, p::Program, kept = nothing)
         end
     end
 
+    # `aiecc` gives both ways of a link channels that share their descriptors, with those of the
+    # rings that the design runs by itself.
+    most = NPU2_MEMORY_TILE.channel_descriptors
     for (name, program) in programs
-        program.descriptors <= MEMORY_CHANNEL_DESCRIPTORS || error(
+        program.descriptors <= most || error(
             "IRON: the transfers of \"$name\" take $(program.descriptors) buffer descriptors, \
-            and the memory tile has $MEMORY_CHANNEL_DESCRIPTORS for both ways of a link"
+            and the memory tile has $most for both ways of a link"
         )
     end
 

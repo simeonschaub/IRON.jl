@@ -655,9 +655,9 @@ end
     for repeat in 1:200, elements in (512, 1024 * 16, 1024 * 48, 1024 * 128)
         program = kept_sequence(link)
         IRON.kept_transfer!(program, elements, repeat)
-        program.queued == IRON.kept_sends(link, elements, repeat) <= IRON.CHANNEL_QUEUE || error("$elements elements $repeat times: $(program.queued) tasks")
+        program.queued == IRON.kept_sends(link, elements, repeat) <= IRON.NPU2_MEMORY_TILE.queued_tasks || error("$elements elements $repeat times: $(program.queued) tasks")
     end
-    @test IRON.kept_sends(link, 1024 * 16, 64) == IRON.CHANNEL_QUEUE
+    @test IRON.kept_sends(link, 1024 * 16, 64) == IRON.NPU2_MEMORY_TILE.queued_tasks
     # What is sent once is in the task that sends the piece before for the last time, so rounds
     # of one such piece and one that is sent again start two tasks each.
     program = kept_sequence(link)
