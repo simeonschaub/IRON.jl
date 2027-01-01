@@ -29,7 +29,7 @@ fold a load to a constant and remove the arithmetic that reads it.
 Modules = [IRON]
 Public = false
 Filter = x -> !(x isa Union{Function, Type}) || parentmodule(x) === IRON
-Pages = ["src/compiler/compiler.jl", "src/compiler/interpreter.jl", "src/compiler/intrinsics.jl", "src/compiler/pointers.jl", "src/device/intrinsics.jl"]
+Pages = ["src/compiler/compiler.jl", "src/compiler/interpreter.jl", "src/compiler/intrinsics.jl", "src/compiler/builder.jl", "src/compiler/pointers.jl", "src/device/intrinsics.jl"]
 ```
 
 ## Tiles, FIFO handles and vectors

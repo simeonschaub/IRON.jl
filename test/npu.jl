@@ -1051,6 +1051,79 @@ if npu_present()
         end
     end
 
+    @testset "one core runs a tile kernel" begin
+        arrays(T, dims...) = map(N -> nt.TileArray{T, N}, dims)
+        planned(f, types...) = core_plan(IRON.tile_kernel(f, Tuple{types...}))
+        compiled(plan, objects) = redirect_stdio(() -> IRON.compile(core_program(plan, objects)); stdout = devnull, stderr = devnull)
+        # An object of `n` elements with the header, for a stream of `T`.
+        function header(T, n, arguments...)
+            words = reinterpret(T, header_words(arguments...))
+            return [words; zeros(T, n - length(words))]
+        end
+        # A matrix as its tiles of `M` rows for `points` grid points, those of a point one after the other.
+        in_tiles(a, M, points) = vec(permutedims(reshape(a, M, :, 4, points), (1, 3, 2, 4)))
+
+        # Tiles that are used in their objects. An object for the header, and six tiles.
+        plan = planned(TileKernels.scale!, arrays(Float32, 2, 2)..., Float32, typeof(nt.Constant((32, 4))))
+        design = compiled(plan, (7, 1, 6))
+        # Arrays of three columns of two tiles, and of two columns of three: one core program for both.
+        integers(dims...) = Float32.(rand(-99:99, dims...))
+        for (s, points, numbers) in ((0.5f0, 3, integers), (-3.0f0, 2, integers), (0.5f0, 3, (dims...) -> randn(Float32, dims...)))
+            x = numbers(32 * 6 ÷ points, 4 * points)
+            y = NPUArray{Float32}(undef, length(x))
+            own = [header(Float32, 128, plan, points, (1 => size(x), 2 => size(x)), (3 => s,)); in_tiles(x, 32, points)]
+            IRON.run!(design, NPUArray(own), y)
+            added = repeat(Float32.(1:points); inner = 4)'
+            want = in_tiles(x .* s .+ added, 32, points)
+            if numbers === integers
+                @test Array(y) == want
+            else
+                # The adder of a core rounds the smaller number to the last place of the larger one before it
+                # adds them. Of 115200 such sums, 13% differ from the host's, by at most one unit in that place,
+                # and a core program with `vload` and `vstore!` alone gives the same bits. The sum is then
+                # rounded, which could make it two.
+                @test all(abs.(Array(y) .- want) .<= 2 .* in_tiles(eps.(max.(abs.(x .* s), added)), 32, points))
+            end
+        end
+        IRON.close_design!(design)
+
+        # A tile that `ifelse` picks, for more grid points than a stream has objects: the next tiles arrive
+        # while the core computes.
+        M, points = 128, 8
+        plan = planned(TileKernels.picked!, arrays(BFloat16, 2, 2, 2)..., Int, typeof(nt.Constant((M, 4))))
+        design = compiled(plan, (1 + points, points, points))
+        x, w = BFloat16.(rand(-4:4, M, 4points)), BFloat16.(rand(-4:4, M, 4))
+        for n in (2, 3)
+            own = [header(BFloat16, 4M, plan, points, (1 => size(x), 2 => size(x), 3 => size(w)), (4 => n,)); in_tiles(x, M, points)]
+            y = NPUArray{BFloat16}(undef, length(x))
+            IRON.run!(design, NPUArray(own), NPUArray(repeat(vec(w), points)), y)
+            @test Array(y) == in_tiles((n > 2 ? x : repeat(w, 1, points)) .* 32, M, points)
+        end
+        IRON.close_design!(design)
+
+        # Tiles that are copied, from two objects, in buffers that they share, in vectors of 32 and of 64 lanes.
+        M, points, n = 64, 2, 3
+        for T in (BFloat16, Int8)
+            kernel = IRON.tile_kernel(TileKernels.bounded!, Tuple{arrays(T, 2, 2, 1, 2)..., Int, typeof(nt.Constant((M, 4)))})
+            plan = IRON.core_plan(kernel, IRON.CoreStreams((T, T, T), (2M, 64, 4M)))
+            @test length(plan.buffers) < length(plan.scratch) && !all(s -> s.bound, values(plan.stores))
+            # The header, and for each point its column and two objects a tile. The row once for each point.
+            design = compiled(plan, (1 + points * (1 + 2n), points, 2n * points))
+            x, columns, row = T.(rand(-9:9, M * n, 4points)), T.(rand(-9:9, M, points)), T.(rand(-9:9, 1, 4))
+            own = header(T, 2M, plan, points, (1 => (2M * n, 4points), 2 => size(x), 3 => (M * points,), 4 => (1, 4)), (5 => n,))
+            want = T[]
+            for j in 1:points
+                tiles = [x[((i - 1) * M + 1):(i * M), (4j - 3):4j] for i in 1:n]
+                append!(own, columns[:, j], zeros(T, M), vec.(tiles)...)
+                foreach(t -> append!(want, in_tiles(TileKernels.bounded(t, columns[:, j], row), M, 1)), tiles)
+            end
+            y = NPUArray{T}(undef, length(want))
+            IRON.run!(design, NPUArray(own), NPUArray(repeat([vec(row); zeros(T, 60)], points)), y)
+            @test Array(y) == want
+            IRON.close_design!(design)
+        end
+    end
+
     @testset "designs on the NPU" begin
         @testset "a memory tile that sends what it keeps" begin
             rng = Xoshiro(29)

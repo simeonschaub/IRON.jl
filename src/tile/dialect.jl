@@ -29,7 +29,7 @@ when it is loaded.
 | `nputile.size` | `array`, `axis` | | the size of a host array along `axis` |
 | `nputile.load` | `array`, `index...` | `step` | the tile whose origin is `(index - 1) * step` |
 | `nputile.store` | `array`, `tile`, `index...` | `step`, `overlap` | `overlap` says that grid points may store the same elements |
-| `nputile.tile` | | | a tile of the core's own |
+| `nputile.tile` | `fill...` | | a tile of the core's own, with every element `fill` if that is given |
 
 `array` is an argument of the kernel, a [`nt.TileArray`](@ref).
 """
@@ -43,7 +43,7 @@ function register_nputile_dialect!()
     index = Symbol("index...")
     RegionIR.register_kind!(:nputile, :load; operands = [:array, index], results = 1, attributes = [:step => Tuple])
     RegionIR.register_kind!(:nputile, :store; operands = [:array, :tile, index], attributes = [:step => Tuple, :overlap => Bool])
-    RegionIR.register_kind!(:nputile, :tile; results = 1, summary = (; pure..., repeatable = false))
+    RegionIR.register_kind!(:nputile, :tile; operands = [Symbol("fill...")], results = 1, summary = (; pure..., repeatable = false))
     return nothing
 end
 
@@ -104,6 +104,8 @@ function convert_calls!(ir::RegionIR.IR)
             RegionIR.replace!(ir, op, k"nputile.store", args[1], args[2], args[5:end]...; types = (), attributes = (; step, overlap))
         elseif f === new_tile
             RegionIR.replace!(ir, op, k"nputile.tile")
+        elseif f === filled_tile
+            RegionIR.replace!(ir, op, k"nputile.tile", args[2])
         end
     end
     return ir
@@ -140,6 +142,7 @@ function tile_problem(ir::RegionIR.IR, op::RegionIR.Op)
         root_argument(ir, array) === nothing && return "the array of a $what is an argument of the kernel"
         A, T = type(array), load ? RegionIR.type(ir, RegionIR.result(ir, op)) : type(RegionIR.operand(ir, op, :tile))
         is_tile_type(T) || return "a $what moves a tile of constant sizes, not a $T"
+        eltype(T) === Bool && return "a $what moves no `Bool`s: a core has no tiles of them"
         eltype(T) === eltype(A) || return "a $what of an array of $(eltype(A)) moves a tile of $(eltype(A)), not of $(eltype(T))"
         N, indices = ndims(A), length(RegionIR.operands(ir, op, :index))
         ndims(T) == N == indices ||
@@ -149,6 +152,15 @@ function tile_problem(ir::RegionIR.IR, op::RegionIR.Op)
     elseif k == k"nputile.tile"
         T = RegionIR.type(ir, RegionIR.result(ir, op))
         is_tile_type(T) || return "a tile of a core has constant sizes; got a $T"
+        eltype(T) === Bool && return "a core has no tiles of `Bool`: write a comparison inside of the \
+            expression that uses it, as in `ifelse.(a .> b, a, b)`"
+        fill = RegionIR.operands(ir, op, :fill)
+        all(o -> type(o) === eltype(T), fill) || return "a tile is filled with an element of its type, $(eltype(T))"
     end
     return nothing
 end
+
+"Whether `k` is a kind of the `nputile` dialect."
+is_tile_kind(k::RegionIR.Kind) =
+    k == k"nputile.bid" || k == k"nputile.num_blocks" || k == k"nputile.size" || k == k"nputile.load" ||
+    k == k"nputile.store" || k == k"nputile.tile"
