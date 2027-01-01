@@ -744,6 +744,14 @@ if npu_present()
             fs = ((x, y) -> -x, (x, y) -> abs(x), (x, y) -> ifelse(x < y, x, y), (x, y) -> ifelse(x == y, x, -y))
             got = on_core(fs, x, y)
             @test agrees(got, fs, x, y)
+            # Each alone in its loop: Peano makes calls of those that hold for a NaN.
+            # The smallest number is subnormal as a `Float16`.
+            values = [0, -0.0, 1, -1, 3.0e-6, Inf, -Inf, NaN]
+            pairs = vec([(x, y) for x in values, y in values])
+            for T in (Float16, BFloat16, Float32, Float64), f in ((x, y) -> ifelse(!(x < y), x, one(x)), (x, y) -> ifelse(x != y, y, one(x)), (x, y) -> ifelse(isinf(x), y, one(x)))
+                x, y = T.(first.(pairs)), T.(last.(pairs))
+                @test agrees(on_core((f,), x, y), (f,), x, y)
+            end
             x, y = rand(rng, Int32, 16), rand(rng, Int32(0):Int32(40), 16)
             fs = (
                 (x, y) -> -x, (x, y) -> abs(x), (x, y) -> flipsign(y, x), (x, y) -> x << (y % UInt32),
@@ -1020,7 +1028,11 @@ if npu_present()
             fs = ((x, y) -> Float32(Int(x) << 7 + Int(y)), (x, y) -> Float32(Int(x) << 31 + Int(y)))
             @test agrees(on_core(fs, x, reverse(x), Float32), fs, x, reverse(x))
             x, y = BFloat16.(COUNTS), Float32.(INTEGERS)
-            fs = ((x, y) -> Float32(Int(unsafe_trunc(Int32, x)) + 1),)
+            fs = (
+                (x, y) -> Float32(Int(unsafe_trunc(Int32, x)) + 1), (x, y) -> Float32(unsafe_trunc(Int, x) + 1),
+                (x, y) -> Float32(unsafe_trunc(Int, y)), (x, y) -> Float32(unsafe_trunc(Int, y * 4096.0f0) + 1),
+                (x, y) -> Float32(unsafe_trunc(UInt64, abs(y) * 4096.0f0)),
+            )
             @test agrees(on_core(fs, x, y, Float32), fs, x, y)
         end
     end

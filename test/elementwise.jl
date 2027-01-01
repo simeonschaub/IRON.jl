@@ -206,12 +206,13 @@ end
     @test occursin(r"arith\.fptosi .* : f32 to i64", ir) && occursin(r"arith\.index_cast .* : i64 to index", ir)
 
     @testset "in the cores of a design" begin
-        # Comparisons and sums of floats are calls of compiler-rt there.
+        # `Float16`s are compared as `Float32`s there, as Peano reads them as `BFloat16`s.
         core(fs, T) = generate_mlir(
             kernel_program(OnElements{Tuple{map(typeof, fs)...}}(), Tile{T, Tuple{16}}, Tile{T, Tuple{16}}, Tile{T, Tuple{16 * length(fs)}})
         )
-        ir = core(((x, y) -> ifelse(x < y, x, y), (x, y) -> ifelse(x == y, x, 2y)), Float32)
-        @test all(routine -> occursin("@$routine", ir), ("__ltsf2", "__eqsf2")) && !occursin("arith.cmpf", ir)
+        compared = ((x, y) -> ifelse(x < y, x, y), (x, y) -> ifelse(x == y, x, 2y))
+        ir = core(compared, Float16)
+        @test occursin("@__extendhfsf2", ir) && occursin(r"arith\.cmpf olt, .* : f32", ir) && !occursin(r"arith\.cmpf .* : f16", ir)
         # The core compiler reads a `Float16` as a `BFloat16`, and has no `max` of a `Float64`.
         ir = core((max,), Float16)
         @test occursin(r"arith\.maximumf .*: f32", ir) && occursin("@__truncsfhf2", ir)
@@ -220,10 +221,9 @@ end
         @test occursin("@__addsf3", ir) && !occursin("arith.addf", ir)
         ir = core(((x, y) -> muladd(x, y, x),), BFloat16)
         @test occursin("@__addsf3", ir) && occursin("@__truncsfbf2", ir) && !occursin(r"arith\.(add|mul)f .* : bf16", ir)
-        # Peano has no routine that converts a float to 64 bits.
         for T in (Float32, BFloat16)
-            @test_throws "unsafe_trunc(Int32, x)" core(((x, y) -> y + (unsafe_trunc(Int, x) == 3),), T)
             @test occursin(r"arith\.fptosi .* : f32 to i32", core(((x, y) -> y + (unsafe_trunc(Int32, x) == 3),), T))
+            @test occursin(r"arith\.fptosi .* : f32 to i64", core(((x, y) -> y + (unsafe_trunc(Int64, x) == 3),), T))
         end
     end
 
@@ -263,11 +263,10 @@ end
             x, y = T.(FLOATS), T.(reverse(FLOATS))
             @test agrees(on_host(CLASS_FUNCTIONS, x, y), CLASS_FUNCTIONS, x, y)
         end
-        # Of a `BFloat16` as well, they are a subtraction and comparisons: Peano
-        # cannot compile what LLVM makes of BFloat16s' comparisons of the bits.
-        BT = Tile{BFloat16, Tuple{16}}
+        # Of a `Float16` they are those of a `Float32`.
+        BT = Tile{Float16, Tuple{16}}
         ir = lower((a, b) -> (b[1] = ifelse(isinf(a[1]) | isfinite(a[2]), a[1], a[2]); nothing), Tuple{BT, BT})
-        @test count("arith.subf", ir) == 2
+        @test count("arith.extf", ir) == 2
         # Of equal zeros `max` and `min` give the one that they give on the host.
         zeros1, zeros2 = Float32[0, -0.0, 0, -0.0], Float32[0, 0, -0.0, -0.0]
         @test isequal(on_host((max, min), zeros1, zeros2), [max.(zeros1, zeros2), min.(zeros1, zeros2)])

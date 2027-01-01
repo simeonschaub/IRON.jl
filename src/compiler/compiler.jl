@@ -449,11 +449,6 @@ function convert_number!(kc::KernelContext, block::IR.Block, fn, x::IR.Value, T)
         (out == index || IR.type(x) == index) || return cast(builder, x, out)
         return cast(fn === Base.zext_int ? arith.index_castui : arith.index_cast, x, out)
     end
-    # Peano's compiler-rt has no routine for this one.
-    in_core(kc) && fn in (Base.fptosi, Base.fptoui) && bitwidth(T) == 64 && kernel_error(
-        "a core cannot convert a float to a $T, which has 64 bits: convert it to an \
-        integer of 32 bits first, as `unsafe_trunc(Int32, x)` does"
-    )
     IR.type(x) == index && (x = cast(arith.index_cast, x, wide))
     out == index && return cast(arith.index_cast, cast(builder, x, wide), out)
     return cast(builder, x, out)
@@ -648,8 +643,10 @@ function emit_scalar!(kc::KernelContext, block::IR.Block, T, fn, ops)
         x = push_result!(block, arith.index_cast(x; out = wide, location = loc(kc.ctx)))
         n = push_result!(block, BIT_COUNTS[fn](x; result = wide, location = loc(kc.ctx)))
         return push_result!(block, arith.index_cast(n; out = index, location = loc(kc.ctx)))
-    elseif fn in FLOAT_COMPARISONS && in_core(kc) && value_type(kc, ops[1]) in ROUTINE_COMPARED
-        return core_comparison!(kc, block, fn, value_type(kc, ops[1]), lookup!(kc, block, ops[1]), lookup!(kc, block, ops[2]))
+    elseif fn in FLOAT_COMPARISONS && in_core(kc) && value_type(kc, ops[1]) === Float16
+        # The core compiler reads a `Float16` as a `BFloat16`, so it is widened, which is exact.
+        x, y = (convert_core_float!(kc, block, lookup!(kc, block, o), Float16, Float32) for o in ops)
+        return compare!(kc, block, ARITH_OPS[fn]..., x, y)
     elseif fn === Base.max_float || fn === Base.min_float
         return emit_float_order!(kc, block, T, fn === Base.max_float ? arith.maximumf : arith.minimumf, ops)
     elseif fn === Base.muladd_float
@@ -684,29 +681,6 @@ end
 const BIT_COUNTS = Dict{Any, Any}(
     Base.ctpop_int => math.ctpop, Base.ctlz_int => math.ctlz, Base.cttz_int => math.cttz,
 )
-
-# compiler-rt's comparison of two `Float32` for each of Julia's, and the
-# predicate of `arith.cmpi` that its result has with zero where the comparison
-# holds: 0 eq, 1 ne, 2 slt, 3 sle. Each gives a result for which it does not hold
-# when an operand is a NaN.
-const COMPARISON_ROUTINES = Dict{Any, Tuple{String, Int}}(
-    Base.lt_float => ("__ltsf2", 2), Base.le_float => ("__lesf2", 3),
-    Base.eq_float => ("__eqsf2", 0), Base.ne_float => ("__nesf2", 1),
-)
-
-# The floats that a core compares with those routines.
-const ROUTINE_COMPARED = (Float32, NARROW_FLOATS...)
-
-# A comparison of floats on a core, as compiler-rt's routine for `Float32`, which
-# the narrow floats are widened to, exactly. It is called here and not left to the
-# core compiler, which narrows an `arith.cmpf` of widened operands to a comparison
-# of the narrow type again, and that one takes negative zero as less than zero.
-function core_comparison!(kc::KernelContext, block::IR.Block, fn, S, x::IR.Value, y::IR.Value)
-    x, y = (convert_core_float!(kc, block, v, S, Float32) for v in (x, y))
-    routine, predicate = COMPARISON_ROUTINES[fn]
-    order = external_call!(kc, block, routine, IR.Value[x, y], mlir_type(kc.ctx, Int32))
-    return compare!(kc, block, arith.cmpi, predicate, order, lookup!(kc, block, Int32(0)))
-end
 
 # `max` or `min` of two floats as IEEE 754 defines them, which is what Julia's
 # are: a NaN if either is one, and negative zero below zero. The core compiler

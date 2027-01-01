@@ -52,7 +52,7 @@ Array(b) == Int32.(1:1024)
 
 `examples/add_one.jl` is this design end to end. `compile` takes a `flags`
 keyword that is passed to `aiecc`, and `workdir` to keep the build. IRON needs
-`mlir_aie_jll` 1.5.0+3 and `AIE_LLVM_Toolchain_jll` 22.0.0+3 or later, and
+`mlir_aie_jll` 1.5.0+3 and `AIE_LLVM_Toolchain_jll` 22.0.0+5 or later, and
 `compile` says so if one is older.
 
 ## What a kernel can do
