@@ -12,6 +12,7 @@ What `@fuse` builds on: lazy products and the functions fused into them
 
 ```@docs
 Base.copy(::MatMul{S}) where {S}
+NPUArray(::MatMul)
 Base.Array(::MatMul)
 ```
 ```@autodocs

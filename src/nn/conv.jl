@@ -123,14 +123,16 @@ Base.copy(p::Pooled) = copy(Broadcast.broadcasted(identity, p))
 """
     NPUArray(c::Conv) -> NPUArray
 
-The same as `copy(c)`, also of a [`Pooled`](@ref).
+The same as [`copy`](@ref Base.copy(::IRON.Conv{S}) where {S}) of `c`, also of a
+[`Pooled`](@ref).
 """
 NPUArray(c::Union{Conv, Pooled}) = copy(c)
 
 """
     Array(c::Conv) -> Array
 
-Compute the convolution, or a [`Pooled`](@ref) one, on the NPU and read it.
+Compute the convolution, or a [`Pooled`](@ref) one, on the NPU, as
+[`copy`](@ref Base.copy(::IRON.Conv{S}) where {S}) does, and read it.
 """
 Base.Array(c::Union{Conv, Pooled}) = Array(copy(c))
 Base.collect(c::Union{Conv, Pooled}) = Array(c)

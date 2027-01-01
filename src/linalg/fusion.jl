@@ -699,14 +699,15 @@ Base.copy(p::MatMul{S}) where {S} = mul!(_npu_empty(S, size(p)), p.a, p.b)
 """
     NPUArray(p::MatMul) -> NPUArray
 
-The same as `copy(p)`.
+The same as [`copy`](@ref Base.copy(::MatMul{S}) where {S}) of `p`.
 """
 NPUArray(p::MatMul) = copy(p)
 
 """
     Array(p::MatMul) -> Array
 
-Compute the product on the NPU and read it.
+Compute the product on the NPU, as [`copy`](@ref Base.copy(::MatMul{S}) where {S})
+does, and read it.
 """
 Base.Array(p::MatMul) = Array(copy(p))
 Base.collect(p::MatMul) = Array(p)
@@ -1144,7 +1145,8 @@ Base.sum(x::LazyMatrix; dims = :) = dims == 1 ? ColumnReduction(+, x) : host_red
 """
     maximum(x; dims = 1) -> ColumnReduction
 
-The largest elements of the columns of `x`, for the same `x` and `dims` as `sum`.
+The largest elements of the columns of `x`, for the same `x` and `dims` as
+[`sum`](@ref Base.sum(::Union{IRON.ColumnReduction, MatMul, IRON.Unevaluated{<:Any, 2}})).
 """
 Base.maximum(x::LazyMatrix; dims = :) = dims == 1 ? ColumnReduction(max, x) : host_reduction(maximum, x, dims)
 
