@@ -485,7 +485,7 @@ end
 # are those of the arrays, and `numbers` the other arguments, by their positions in the call.
 function header_words(plan, points::Int, sizes, numbers)
     kernel = plan.kernel
-    integers = Dict{Int, Int}(i => n for (i, n) in numbers if n isa Int)
+    integers = Dict{Int, Integer}(i => n for (i, n) in numbers if n isa Integer)
     env = IRON.LaunchValues(kernel, Dict(sizes), (points,), integers, Dict{IRON.RegionIR.Value, Any}())
     words = Int32[1, points, 1, 1, 1, 0]
     for v in plan.fields
@@ -594,7 +594,7 @@ core_code(kernel) = first(split(generate_mlir(core_program(core_plan(kernel))), 
                 y, x = (NPUArray{Int32, N}(nothing, zeros(Int32, dims)) for dims in sizes)
                 g, leaves = IRON.flat_arguments(f, (y, x, integers..., nt.Constant(tiles)))
                 kernel = IRON.tile_kernel(g, Tuple{map(IRON.kernel_argtype, leaves)...})
-                plan = IRON.plan_launch(kernel; sizes, grid, integers = filter(a -> a isa Int, leaves))
+                plan = IRON.plan_launch(kernel; sizes, grid, integers = filter(a -> a isa Integer, leaves))
                 @test !isempty(plan.mappings) && all(CartesianIndices(grid)) do point
                     sort(planned(plan, Tuple(point))) == sort(run(f, sizes, grid, Tuple(point), integers, tiles))
                 end
@@ -604,7 +604,7 @@ core_code(kernel) = first(split(generate_mlir(core_program(core_plan(kernel))), 
 
     @testset "what a launch computes" begin
         kernel = analyzed(TileKernels.launch_values!, A(2), A(2), Int32, C((32, 16)))
-        launch(n, columns = 64) = IRON.plan_launch(kernel; sizes = [(320, columns), (320, columns)], grid = (4,), integers = (n,))
+        launch(n, columns = 64) = IRON.plan_launch(kernel; sizes = [(320, columns), (320, columns)], grid = (4,), integers = (Int32(n),))
         rows(plan) = map(filter(m -> !isempty(m.counters), plan.mappings)) do m
             loop, trips = counter(only(m.counters)), only(m.trips)
             [first(IRON.tile_corner(m, merge(m.values, Dict(axis(1) => 1, loop => t)))) ÷ 32 + 1 for t in 0:(trips - 1)]
@@ -632,7 +632,7 @@ core_code(kernel) = first(split(generate_mlir(core_program(core_plan(kernel))), 
         # A number that the launch computes has the line of its last step, a constant range that of its `end`.
         printed = sprint(
             show, MIME("text/plain"),
-            IRON.plan_launch(analyzed(TileKernels.launch_values!, A(2), A(2), Int32, C((32, 16))); sizes = [(64, 64), (64, 64)], grid = (4,), integers = (1,)),
+            IRON.plan_launch(analyzed(TileKernels.launch_values!, A(2), A(2), Int32, C((32, 16))); sizes = [(64, 64), (64, 64)], grid = (4,), integers = (Int32(1),)),
         )
         @test occursin(r"at \(4\*t\d \+ n(\d+), .*; 1 tile along loop \d at tile.jl:\d+; n\1 = 1 \(tile.jl:\d+\)", printed)
         again = IRON.plan_launch(analyzed(TileKernels.interleaved!, A(2), A(2), C((64, 16))); sizes = [(64, 1600000), (64, 48)], grid = (1000,))
@@ -910,25 +910,22 @@ core_code(kernel) = first(split(generate_mlir(core_program(core_plan(kernel))), 
             return leaves, IRON.tile_kernel(g, Tuple{map(IRON.kernel_argtype, leaves)...})
         end
         apart = TileKernels.layer!
-        @test IRON.flat_arguments(apart, (y, W, tiles)) === (apart, (y, W, tiles))
+        @test IRON.flat_arguments(apart, (y, W, Int32(2), true, tiles)) === (apart, (y, W, Int32(2), true, tiles))
         layer = TileKernels.Layer(W, b, 2.0f0, f, Int32(2), true)
         leaves, kernel = flat(TileKernels.struct_layer!, y, layer, x, tiles)
         # The leaves are the arguments, and the arrays are the kernel's.
-        @test leaves === (y, W, b, 2.0f0, 2, 1, x, tiles) && kernel.arrays == [1, 2, 3, 7] && kernel.integers == [5, 6]
+        @test leaves === (y, W, b, 2.0f0, Int32(2), true, x, tiles) && kernel.arrays == [1, 2, 3, 7] && kernel.integers == [5, 6]
         @test accesses(kernel) == [(:load, 3, [32]), (:load, 2, [32, 16]), (:load, 7, [32, 16]), (:store, 1, [32, 16])]
         @test string(kernel.f) == string(TileKernels.struct_layer!) == repr("text/plain", kernel.f)
         # Integers in a struct are known when a launch starts.
-        plan(parts, on) = IRON.plan_launch(kernel; sizes = [(64, 64), (64, 64), (64,), (64, 64)], grid = (4,), integers = (parts, on))
-        @test plan(2, 1).mappings[1].trips == [2] && length(plan(2, 0).mappings) == 3 && isempty(plan(0, 1).mappings)
+        plan(parts, on) = IRON.plan_launch(kernel; sizes = [(64, 64), (64, 64), (64,), (64, 64)], grid = (4,), integers = (Int32(parts), on))
+        @test plan(2, true).mappings[1].trips == [2] && length(plan(2, false).mappings) == 3 && isempty(plan(0, true).mappings)
         @test IRON.argument_names(kernel.f, kernel.argtypes) == ["y", "l.W", "l.b", "l.scale", "l.parts", "l.on", "x", "tiles"]
         leaves, kernel = flat(TileKernels.tuple_layer!, y, (; W, rest = (b, (2.0f0, Int32(2)))), x, tiles)
-        @test leaves === (y, W, b, 2.0f0, 2, x, tiles) && IRON.argument_names(kernel.f, kernel.argtypes)[3:5] == ["l.rest[1]", "l.rest[2][1]", "l.rest[2][2]"]
+        @test leaves === (y, W, b, 2.0f0, Int32(2), x, tiles) && IRON.argument_names(kernel.f, kernel.argtypes)[3:5] == ["l.rest[1]", "l.rest[2][1]", "l.rest[2][2]"]
         # A function that captures values is one kernel for every value.
         further = [flat(TileKernels.applied!, y, x, TileKernels.further_on(n), tiles) for n in (1, 2)]
         @test further[1][2].f === further[2][2].f && [leaves[3] for (leaves, _) in further] == [1, 2]
-        # An integer has its own type in the kernel, also as an argument by itself.
-        leaves, kernel = flat(apart, y, W, b, 2.0f0, f, Int32(2), true, x, tiles)
-        @test leaves === (y, W, b, 2.0f0, f, 2, 1, x, tiles) && kernel.integers == [6, 7]
         # A kernel is a function of its arguments alone.
         captures = let n = 2
             (y, x, tiles) -> (nt.store(y, (n, nt.bid(1)), nt.load(x, (1, nt.bid(1)), tiles)); nothing)
@@ -939,7 +936,7 @@ core_code(kernel) = first(split(generate_mlir(core_program(core_plan(kernel))), 
         @test occursin("the field `W` is an `NPUArray` that `Adapt.adapt` leaves as it is", problem(TileKernels.Unadapted(W)))
         @test occursin("the field `scale` is a `Float64`", problem(TileKernels.Layer(W, b, 2.0, f, Int32(1), true)))
         @test occursin("the field `a[2].f` is a `Symbol`", problem((; a = (1, TileKernels.Layer(W, b, 2.0f0, :relu, Int32(1), true)))))
-        @test occursin("does not hold it", problem((typemax(UInt64), W)))
+        @test occursin("the field `[1]` is the integer 18446744073709551615, and an `Int` does not hold it", problem((typemax(UInt64), W)))
         @test occursin("the field `n` can hold any `Integer`", problem(TileKernels.AnyInteger(1)))
     end
 end

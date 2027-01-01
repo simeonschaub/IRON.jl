@@ -565,7 +565,9 @@ struct LaunchValues
     kernel::TileKernel
     sizes::Dict{Int, Dims}      # kernel argument -> the size of its array
     grid::Dims
-    integers::Dict{Int, Int}    # kernel argument -> its value
+    # Kernel argument -> its value, of its own type. Only integers: loops and transfers depend on
+    # them, and never on a `Float32` argument.
+    integers::Dict{Int, Integer}
     memo::Dict{RegionIR.Value, Any}
 end
 
@@ -578,8 +580,7 @@ end
 function launch_value_of(env::LaunchValues, v::RegionIR.Value)
     ir = env.kernel.ir
     arg = root_argument(ir, v)
-    # An integer argument, given as an `Int`, in its own type.
-    arg === nothing || return env.integers[arg] % RegionIR.type(ir, v)
+    arg === nothing || return env.integers[arg]
     d = RegionIR.def(ir, v)
     op = d.op
     k = RegionIR.kind(ir, op)
@@ -688,7 +689,7 @@ function plan_launch(kernel::TileKernel; sizes, grid, integers = ())
         N = ndims(kernel.argtypes.parameters[arg])
         length(dims) == N || throw(KernelError("argument $arg of `$name` is an array of $N dimensions, and its size is given as $dims"))
     end
-    env = LaunchValues(kernel, by_arg, grid, Dict{Int, Int}(zip(kernel.integers, integers)), Dict{RegionIR.Value, Any}())
+    env = LaunchValues(kernel, by_arg, grid, Dict{Int, Integer}(zip(kernel.integers, integers)), Dict{RegionIR.Value, Any}())
     trips = Dict{Int, Int}()
     accesses = taken!(trips, TileAccess[], env, kernel.order)
     mappings = TileMapping[tile_mapping(env, a, trips) for a in accesses]

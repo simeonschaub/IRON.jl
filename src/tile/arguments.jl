@@ -1,10 +1,9 @@
 # The arguments of tile kernels, and structs among them.
 #
-# A launch has arrays, `Int`s and `Float32` numbers for its kernels, each an
-# argument of its own. A struct, a tuple, a `NamedTuple` or a function that
+# A launch has arrays, integers and `Float32` numbers for its kernels, each an
+# argument of its own type. A struct, a tuple, a `NamedTuple` or a function that
 # captures values is taken apart into those on the host, its *leaves*, and the
-# kernel is wrapped in a function that puts it together again. An integer of
-# another type is sent as an `Int` in the same way, and is of its type in the kernel:
+# kernel is wrapped in a function that puts it together again:
 #
 #     kernel(y, layer, tiles)  ->  RebuiltArguments(kernel)(y, layer.W, layer.b, layer.scale, tiles)
 #
@@ -15,10 +14,15 @@
 # What a type is on a core, Adapt.jl says: `Adapt.@adapt_structure Layer`, as
 # for the kernels of the other back ends.
 
+# The numbers that a launch has for a kernel. Its loops and transfers are computed with `Int`s, so
+# an integer has to fit one.
+const LaunchNumber = Union{Float32, Bool, Base.BitInteger}
+fits_launch(x::LaunchNumber) = x isa Float32 || typemin(Int) <= x <= typemax(Int)
+
 "The type that a tile kernel is compiled for with the argument `a`, which is not taken apart."
 kernel_argtype(::NPUArray{T, N}) where {T, N} = TileArray{T, N}
-kernel_argtype(::Int) = Int
-kernel_argtype(::Float32) = Float32
+kernel_argtype(a::LaunchNumber) = fits_launch(a) ? typeof(a) :
+    throw(KernelError("an integer argument of a tile kernel is $a, and an `Int` does not hold it"))
 kernel_argtype(a) = is_constant_type(Core.Typeof(a)) ? Core.Typeof(a) : throw(
         KernelError(
             "an argument of a tile kernel is an `NPUArray`, an integer, a `Float32`, a function, an \
@@ -28,13 +32,12 @@ kernel_argtype(a) = is_constant_type(Core.Typeof(a)) ? Core.Typeof(a) : throw(
 
 # Whether a kernel has a value of type `T` for each launch: an array or a number. What
 # `is_constant_type` says of is a part of the kernel instead: a function, a type or an `nt.Constant`.
-is_leaf(@nospecialize(T)) = T <: TileArray || T <: Integer || T === Float32
+is_leaf(@nospecialize(T)) = T <: TileArray || T <: LaunchNumber
 is_constant_type(@nospecialize(T)) = T <: Constant || isghost(T)
 
-# Whether the argument `a` of a launch is taken apart, as an integer of another type than `Int` is:
-# it is sent as an `Int` and is of its type in the kernel. A host array and a number that no core
-# is sent are errors of `kernel_argtype`.
-is_struct_argument(a) = a isa Integer ? !(a isa Int) : !(a isa Union{Number, AbstractArray, AbstractString, Symbol}) && !is_constant_type(Core.Typeof(a))
+# Whether the argument `a` of a launch is taken apart. A host array and a number that no core is
+# sent are errors of `kernel_argtype`.
+is_struct_argument(a) = !(a isa Union{Number, AbstractArray, AbstractString, Symbol}) && !is_constant_type(Core.Typeof(a))
 
 """
     TileAdaptor
@@ -70,8 +73,6 @@ Base.show(io::IO, ::MIME"text/plain", k::RebuiltArguments) = show(io, k)
     leaf() = :(leaves[$(next += 1)])
     function rebuild(@nospecialize(T))
         Base.issingletontype(T) && return T.instance
-        T === Bool && return :($(leaf()) != 0)
-        T <: Integer && return :($(leaf()) % $T)
         is_leaf(T) && return leaf()
         return Expr(:new, T, map(rebuild, fieldtypes(T))...)
     end
@@ -114,10 +115,8 @@ function push_leaves!(leaves::Vector{Any}, arrays::Vector{NPUArray}, x, what, pa
     problem(message) = throw(KernelError(string(what(), isempty(path) ? "" : ": the field `$(lstrip(path, '.'))`", message)))
     if x isa TileArray
         push!(leaves, arrays[x.slot])
-    elseif x isa Integer && isbits(x)
-        typemin(Int) <= x <= typemax(Int) || problem(": the integer $x is sent to a core as an `Int`, which does not hold it")
-        push!(leaves, Int(x))
-    elseif x isa Float32
+    elseif x isa LaunchNumber
+        fits_launch(x) || problem(" is the integer $x, and an `Int` does not hold it")
         push!(leaves, x)
     elseif Base.issingletontype(T)
     elseif x isa NPUArray
