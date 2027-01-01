@@ -85,6 +85,8 @@ Base.atanh(::Vec{N, Float32}) where {N}
 Base.tanh(::Vec{N, Float32}) where {N}
 Base.FastMath.tanh_fast(::Vec{N, Float32}) where {N}
 Base.FastMath.tanh_fast(::IRON.ShortLanes)
+Base.FastMath.exp2_fast(::IRON.ShortLanes)
+Base.FastMath.exp_fast(::IRON.ShortLanes)
 IRON.logistic
 IRON.erf
 IRON.erfc

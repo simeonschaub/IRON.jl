@@ -8,29 +8,44 @@
 
 """
     @fastmath tanh(x::Vec{N,BFloat16})
-    @fastmath exp(x::Vec{N,BFloat16})
-    @fastmath exp2(x::Vec{N,BFloat16})
 
-The approximations that the vector unit has instructions for, which are many times as fast as
-the functions without `@fastmath` and right to about four bits, for 16 or 32 lanes:
+The approximation that the vector unit has an instruction for, which is many times as fast as
+`tanh` without `@fastmath`, for 16 or 32 lanes. It is right to about four bits: within 8.2% of the
+value, for a small `x` too, and within 1.8% beyond one.
 
-- `tanh` is within 8.2% of its value, for a small `x` too, and within 1.8% beyond one.
-- `exp2` is within 6.2% of its value for `x` up to 126 in magnitude.
-- `exp` is within 8.6% of its value up to 10 in magnitude, and within 36% up to 87. The error
-  grows with the magnitude, as the instruction keeps eight bits of `x * log2(e)`.
+Next to zero it gives `x`, and it is never above one in magnitude. Infinities give the limits, and a
+NaN gives a NaN.
 
-Next to zero `exp` and `exp2` give one or the `BFloat16` below it, and `tanh` gives `x`. From 128 on
-`exp2` is infinite, and from -126 down it is some number below `floatmin(Float32)`, or zero. `exp` is
-infinite from 89 on, and below -87 it is such a number, or zero. `tanh` is never above one in
-magnitude. Infinities give the limits, and a NaN gives a NaN.
-
-A softmax or a `sigmoid` made of them has no more bits than they do. Of vectors `@fastmath`
-changes one more function,
-[`tanh` of `Float32` lanes](@ref Base.FastMath.tanh_fast(::Vec{N, Float32}) where {N}), and of
-numbers the `tanh` of a `Float32`, which is computed as one of those lanes.
+Of `Float32` lanes `@fastmath` changes only the `tanh` as well
+([`tanh_fast`](@ref Base.FastMath.tanh_fast(::Vec{N, Float32}) where {N})), and of numbers that of a
+`Float32`, which is computed as one of those lanes.
 """
 Base.FastMath.tanh_fast(x::ShortLanes) = by_halves(v -> unit_tanh(widened(v)), x)
+
+"""
+    @fastmath exp2(x::Vec{N,BFloat16})
+
+The approximation that the vector unit has an instruction for, which is many times as fast as
+`exp2` without `@fastmath`, for 16 or 32 lanes. It is right to about four bits: within 6.2% of the
+value for `x` up to 126 in magnitude.
+
+Next to zero it gives one or the `BFloat16` below it. From 128 on it is infinite, and from -126 down
+it is some number below `floatmin(Float32)`, or zero. Infinities give the limits, and a NaN gives a
+NaN.
+"""
 Base.FastMath.exp2_fast(x::ShortLanes) = by_halves(v -> unit_exp2(widened(v)), x)
+
+"""
+    @fastmath exp(x::Vec{N,BFloat16})
+
+The vector unit's approximation of `2^(x * log2(e))`, which is many times as fast as `exp` without
+`@fastmath`, for 16 or 32 lanes. It is within 8.6% of the value for `x` up to 10 in magnitude, and
+within 36% up to 87. The error grows with the magnitude, as the instruction keeps eight bits of
+`x * log2(e)`. A softmax or a `sigmoid` made of it has no more bits than it does.
+
+Next to zero it gives one or the `BFloat16` below it. From 89 on it is infinite, and below -87 it is
+some number below `floatmin(Float32)`, or zero. Infinities give the limits, and a NaN gives a NaN.
+"""
 Base.FastMath.exp_fast(x::ShortLanes) = by_halves(x) do v
     return unit_exp2(muladd(v, Vec{16, BFloat16}(LOG2_E[1]), zero(Vec{16, Float32})))
 end
