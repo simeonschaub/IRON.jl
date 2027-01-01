@@ -632,12 +632,13 @@ end
         @test finalized[] == 5
     end
 
-    @testset "closing a design waits for its runs" begin
+    @testset "the unfinished runs of a design" begin
         a = fake_array(x0)
         w1 = fake_run!(add_one, one, fake_array(), a; slow = true)
         w2 = fake_run!(add_one, two, fake_array(), a; slow = true)
-        foreach(IRON.finish!, IRON.unfinished_runs(one))
-        @test IRON.isdone(w1) && !IRON.isdone(w2)
+        @test IRON.unfinished_runs(one) == [w1] && IRON.unfinished_runs(two) == [w2]
+        IRON.finish!(w1)
+        @test isempty(IRON.unfinished_runs(one)) && !IRON.isdone(w2)
         IRON.synchronize()
     end
 

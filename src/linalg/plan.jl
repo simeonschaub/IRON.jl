@@ -497,13 +497,14 @@ can call this to release what they hold. The next launch of each kind makes its
 plan again, from the design kept on disk if there is one.
 """
 function empty_plans!()
-    lock(MATMUL_PLANS_LOCK) do
-        for plan in values(MATMUL_PLANS)
-            @lock plan.lock close_design!(plan.compiled)
-        end
+    plans = lock(MATMUL_PLANS_LOCK) do
+        plans = collect(values(MATMUL_PLANS))
         empty!(MATMUL_PLANS)
         empty!(FUSED_WORLDS)
+        plans
     end
+    # Other tasks can launch while this waits for the runs of the plans.
+    foreach(plan -> @lock(plan.lock, close_design!(plan.compiled)), plans)
     return nothing
 end
 

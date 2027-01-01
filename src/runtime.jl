@@ -705,13 +705,13 @@ const OPEN_DESIGNS = WeakRef[]
 Release the hardware context of `compiled` and what was opened with it: its
 instruction buffer and those of the [`Sequence`](@ref)s that ran on it. The
 design stays compiled, and opens again when it or one of them is next run.
-Unfinished runs on it are waited for first.
+Unfinished runs on it are waited for first, also those that other tasks submit
+meanwhile.
 """
 function close_design!(c::CompiledProgram)
     while true
         runs = @lock DEVICE_LOCK close_finished!(c)
         isempty(runs) && return nothing
-        # Another task may submit more of them meanwhile.
         foreach(finish!, runs)
     end
     return
@@ -719,6 +719,7 @@ end
 
 # Close `c` if no unfinished run is on it, and return those that are. With
 # `DEVICE_LOCK` held, under which runs are submitted, so none is added before it is closed.
+# A design that a lost run used is only taken out of the list of open ones.
 function close_finished!(c::CompiledProgram)
     runs = unfinished_runs(c)
     isempty(runs) || return runs
@@ -781,6 +782,7 @@ forget_open!(c::CompiledProgram) = filter!(w -> w.value !== nothing && w.value !
 # recently run design of this session is closed to make room, and opens again
 # when it is next run. If that has unfinished runs, `c` is not opened, and they are
 # returned: `submit_run!` waits for them without `DEVICE_LOCK` and calls this again.
+# That can take several rounds while another task keeps all open designs busy.
 function open!(c::CompiledProgram)
     forget_open!(c)
     if c.open === nothing

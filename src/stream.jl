@@ -552,9 +552,9 @@ Unfinished work that it depends on (it reads or writes what that writes, or writ
 what that reads) is waited for first, unless it is a run on the same context, which
 the device runs first. That what it reads has defined contents is checked then, and
 that no lost run may still write what it writes, or used the context.
-`prepare()` is called with `DEVICE_LOCK` held, to open the design, again after a wait.
-It may return a `Vector{Work}` instead, which is waited for first;
-`start(prepared, bos)` with the buffers locked too, to start the run on the
+`prepare()` is called with `DEVICE_LOCK` held, to open the design, and again after a
+wait. If it returns a `Vector{Work}`, that is waited for first. `start(prepared, bos)`
+is called with the buffers locked too, to start the run on the
 buffer objects `bos` (in the order of `uses`, `nothing` for none) and return it
 with a `Vector{Any}` of what else it is to keep alive. Buffers that the host has
 written since, or may have, are synced to the device first, and all of them with
