@@ -109,9 +109,8 @@ Base.Experimental.@overlay IRONMethodTable Base.cmp(x::T, y::T) where {T <: Base
 Base.Experimental.@overlay IRONMethodTable Base.isequal(x::T, y::T) where {T <: Base.IEEEFloat} =
     (isnan(x) & isnan(y)) | (Base._fpint(x) == Base._fpint(y))
 
-# Base's `isinf` compares the bits of `abs(x)` with those of an infinity, and so do
-# the `isinf` and `isfinite` of BFloat16s; LLVM makes that one `llvm.is.fpclass`,
-# and Peano cannot compile that. A subtraction and a comparison of floats are calls
-# of compiler-rt on a core.
-Base.Experimental.@overlay IRONMethodTable Base.isinf(x::Union{Base.IEEEFloat, BFloat16}) = !isnan(x) & isnan(x - x)
-Base.Experimental.@overlay IRONMethodTable Base.isfinite(x::Union{Base.IEEEFloat, BFloat16}) = !isnan(x - x)
+# Base's `isinf` compares the bits of `abs(x)` with those of an infinity, which LLVM makes a
+# comparison of floats. For a `Float16` that goes wrong, as Peano reads it as a `BFloat16`.
+# A subtraction and a comparison of `Float16`s are calls of compiler-rt on a core.
+Base.Experimental.@overlay IRONMethodTable Base.isinf(x::Float16) = !isnan(x) & isnan(x - x)
+Base.Experimental.@overlay IRONMethodTable Base.isfinite(x::Float16) = !isnan(x - x)
