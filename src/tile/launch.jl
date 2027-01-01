@@ -763,7 +763,10 @@ needed_padding(@nospecialize(f), kernel::TileKernel, arg::Int) = 1:ndims(kernel.
     stores_zeros(f, kernel::TileKernel) -> Bool
 
 Whether `kernel`, written as the function `f`, stores zeros in the rows past the end
-of its result.
+of its result. A later stage that loads them then needs no launch of its own (see
+`padding_reloads`). The products of `@fuse` do so for a result of `BFloat16` with weights
+that are stored with rows of zeros. A result of `Float32` and a softmax keep what their
+function gives there.
 """
 stores_zeros(@nospecialize(f), kernel::TileKernel) = false
 
@@ -772,7 +775,8 @@ stores_zeros(@nospecialize(f), kernel::TileKernel) = false
 
 Where the stages of `plans` cannot be one launch, as one loads the padding of an
 array after an earlier one has stored there: the host pads arrays between
-launches only. For each such stage: `(; stage, earlier, load)`, with the number
+launches only. Rows that the earlier one stored zeros in are not such padding
+(see `stores_zeros`). For each such stage: `(; stage, earlier, load)`, with the number
 of the stage that stores and the [`TileMapping`](@ref) of the load. The search
 starts over at each, as if it were the first stage of a launch. `buffers` and
 `memory` are those of `padded_plans`.
@@ -796,7 +800,9 @@ function padding_reloads(plans, buffers::Vector{Dict{Int, Int}}, memory)
         for (m, b) in reaches(:store)
             _, c, ends = get(stored, memory[b], (0, b, collect(m.dims)))
             reached = tiles_end(m)
-            # The padding of an array that such a kernel stores is zeros for every load of it.
+            # Rows of zeros are what a later stage loads there with the padding mode `Zero`. Only
+            # products store them, and no stage of a launch of theirs loads with another mode
+            # that says what the padding is.
             zero_rows && (reached[1] = m.dims[1])
             stored[memory[b]] = (s, b, b == c ? max.(ends, reached) : reached)
         end

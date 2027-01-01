@@ -1832,20 +1832,21 @@ if npu_present()
             IRON.empty_plans!()
         end
 
-        @testset "a run whose arrays the host pads between its launches" begin
+        @testset "layers that are a launch each, and one of them alone" begin
             # Three layers on MX weights. The second and the third read a
-            # `reshape` of what the layer before stored, whose rows are no
-            # whole tiles: the host pads it first, so each is a launch.
+            # `reshape` of what the layer before stored, and a launch has no
+            # two arrays on the same memory, so each is a launch. The second
+            # alone has other tiles, on a design of its own.
             IRON.empty_plans!()
             F6 = Microfloats.Float6_E2M3FN
             mx(W) = IRON.QuantizedMatrix{MX{F6}}(W)
-            Ws = [Float32.(rand(rng, -2:2, o, i)) for (o, i) in ((300, 784), (100, 150), (10, 50))]
+            Ws = [Float32.(rand(rng, -2:2, o, i)) for (o, i) in ((300, 784), (100, 100), (10, 50))]
             X, vs = ints(784, 1000), [ints(o) for o in (300, 100, 10)]
             w, b, x = map(mx, Ws), map(NPUArray, vs), NPUArray(X)
-            h1, h2, y = (NPUArray(zeros(BFloat16, d)) for d in ((300, 1000), (100, 2000), (10, 4000)))
+            h1, h2, y = (NPUArray(zeros(BFloat16, d)) for d in ((300, 1000), (100, 3000), (10, 6000)))
             layers!() = @fuse begin
                 h1 .= BFloat16.(relu.(w[1] * x .+ b[1]))
-                h2 .= BFloat16.(relu.(w[2] * reshape(h1, 150, :) .+ b[2]))
+                h2 .= BFloat16.(relu.(w[2] * reshape(h1, 100, :) .+ b[2]))
                 y .= BFloat16.(w[3] * reshape(h2, 50, :) .+ b[3])
             end
             @test length(IRON.launches_of(IRON.statements_of(layers!))) == 3
@@ -1857,12 +1858,14 @@ if npu_present()
             near(got, want) = all(abs.(Float32.(Array(got)) .- want) .<= abs.(want) ./ 128 .+ 1.0f-5 * maximum(abs, want))
             layer(i, input; f = identity) = f.(held[i] * Float32.(Array(input)) .+ exact(vs[i]))
             @test near(h1, layer(1, x; f = v -> max(v, 0)))
-            @test near(h2, layer(2, reshape(Array(h1), 150, :); f = v -> max(v, 0)))
+            @test near(h2, layer(2, reshape(Array(h1), 100, :); f = v -> max(v, 0)))
             @test near(y, layer(3, reshape(Array(h2), 50, :)))
-            alone = quiet(() -> @fuse BFloat16.(relu.(w[2] * reshape(h1, 150, :) .+ b[2])))
+            built = length(IRON.TILE_DESIGNS)
+            alone = quiet(() -> @fuse BFloat16.(relu.(w[2] * reshape(h1, 100, :) .+ b[2])))
+            @test length(IRON.TILE_DESIGNS) == built + 1
             @test Array(alone) == Array(h2)
             # A call that only collects its stages leaves nothing that a call which runs takes.
-            again!(h) = @fuse h .= BFloat16.(relu.(w[2] * reshape(h1, 150, :) .+ b[2]))
+            again!(h) = @fuse h .= BFloat16.(relu.(w[2] * reshape(h1, 100, :) .+ b[2]))
             fill!(h2, 0)
             @test length(IRON.statements_of(again!, h2)) == 1 && iszero(Array(h2))
             quiet(() -> again!(h2))

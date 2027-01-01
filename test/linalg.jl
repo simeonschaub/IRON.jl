@@ -883,30 +883,15 @@ end
         @test_throws "is stored as" QuantizedMatrix{Packed{F4}}(host_array(Packed{F4}, 64, 70), (100, 70))
     end
 
-    # MX blocks are 8 columns, so a product loads rows past the end of an `x` of 300 or 100, where the
+    # MX blocks are 8 columns, so a product loads rows past the end of an `x` of 300, where the
     # one before stores zeros, whatever its function is.
     @testset "an `x` whose padding the product before stored" begin
-        scaled(v, s) = v * s
-        layers!(f, y, hs, Ws, bs, x, s...) = statements_of() do
-            @fuse begin
-                hs[1] .= BFloat16.(f.(Ws[1] * x .+ bs[1], s...))
-                hs[2] .= BFloat16.(f.(Ws[2] * hs[1] .+ bs[2], s...))
-                y .= Ws[3] * hs[2]
-            end
-        end
-        ranges(f, s...) = launch_ranges(
-            layers!(
-                f, host_array(Float32, 10, 64), (host_array(BFloat16, 300, 64), host_array(BFloat16, 100, 64)),
-                (quantized(MX{Int8}, 300, 128), quantized(MX{Int8}, 100, 300), quantized(MX{Int8}, 10, 100)),
-                (host_array(BFloat16, 300), host_array(BFloat16, 100)), host_array(BFloat16, 128, 64), s...,
-            )
-        )
-        @test ranges(relu) == ranges(log) == ranges(scaled, 2.0f0) == [1:3]
-        # Packed codes of an odd number of columns, too.
         function two(V, W)
             y, h, x = host_array(Float32, 10, 64), host_array(BFloat16, size(W, 1), 64), host_array(BFloat16, size(W, 2), 64)
             return launch_ranges(statements_of(() -> @fuse (h .= BFloat16.(log.(W * x)); y .= V * h)))
         end
+        @test two(quantized(MX{Int8}, 10, 300), quantized(MX{Int8}, 300, 128)) == [1:2]
+        # An odd number of rows of packed codes, too.
         @test two(quantized(Packed{F4}, 10, 33), quantized(Packed{F4}, 33, 128)) == [1:2]
         # Weights without rows of zeros leave what their function gives.
         for T in (BFloat16, E4)

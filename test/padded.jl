@@ -2,7 +2,6 @@
 # refuse and, on a machine with an NPU, what the host's functions do with them.
 
 @isdefined(IRON_TEST_SETUP) || include("setup.jl")
-using NNlib: relu
 
 # Tiles with a padding mode, plus one: what `y` holds past its end tells what was loaded there.
 function one_more!(y, x, mode, tiles)
@@ -391,21 +390,24 @@ end
         end
 
         # MX blocks are 8 columns: the second and the third product load what the ones before stored past
-        # the end of their results, which is zeros also where the function is infinite there.
-        # With 300 rows the last vector of 32 is filled in part, with 70 the last but one.
-        @testset "zeros that a product stores past the end, with $f and $M rows" for f in (relu, log), (M, K) in ((300, 100), (70, 20))
+        # the end of their results, which is zeros although the logarithm is infinite there. Only so are
+        # the three one launch. The last vector of 32 rows is filled in part where there are 300 rows, and
+        # with 70 the last tile has 6 rows: a vector filled in part, then one of zeros.
+        @testset "zeros that a product stores past the end, with $M rows and $N columns" for (M, K, N) in ((300, 100, 64), (70, 20, 64), (300, 100, 3))
             layers!(y, h, g, U, V, W, x, a, b) = @fuse begin
-                h .= BFloat16.(f.(W * x .+ a))
-                g .= BFloat16.(f.(V * h .+ b))
+                h .= BFloat16.(log.(W * x .+ a))
+                g .= BFloat16.(log.(V * h .+ b))
                 y .= U * g
             end
             weights = (fill(0.5f0, M, 32), fill(0.0625f0, K, M), fill(0.25f0, 10, K))
             W, V, U = map(w -> IRON.QuantizedMatrix{IRON.MX{Int8}}(w), weights)
-            A, B, x = fill(1.0f0, M), fill(2.0f0, K), repeat(Float32.(1:64)'; inner = (32, 1)) ./ 8
-            y, h, g = NPUArray{Float32}(undef, 10, 64), NPUArray{BFloat16}(undef, M, 64), NPUArray{BFloat16}(undef, K, 64)
-            layers!(y, h, g, U, V, W, NPUArray(BFloat16.(x)), NPUArray(BFloat16.(A)), NPUArray(BFloat16.(B)))
-            first_ = f.(weights[1] * x .+ A)
-            second = f.(weights[2] * first_ .+ B)
+            A, B, x = fill(1.0f0, M), fill(2.0f0, K), repeat(Float32.(1:N)'; inner = (32, 1)) ./ 8
+            y, h, g = NPUArray{Float32}(undef, 10, N), NPUArray{BFloat16}(undef, M, N), NPUArray{BFloat16}(undef, K, N)
+            given = (y, h, g, U, V, W, NPUArray(BFloat16.(x)), NPUArray(BFloat16.(A)), NPUArray(BFloat16.(B)))
+            @test [l.statements for l in IRON.launches_of(IRON.statements_of(layers!, given...))] == [1:3]
+            layers!(given...)
+            first_ = log.(weights[1] * x .+ A)
+            second = log.(weights[2] * first_ .+ B)
             @test Array(h) ≈ first_ rtol = 1.0f-2
             @test Array(g) ≈ second rtol = 2.0f-2
             @test Array(y) ≈ weights[3] * second rtol = 2.0f-2

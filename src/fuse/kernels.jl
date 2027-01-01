@@ -152,7 +152,8 @@ end
 # What is past the columns of a factor, or the rows of an argument of the function, is computed with
 # for what is past the end of the result. The rows of a factor past its end are multiplied by columns
 # of the weights that are zeros, which gives zeros unless they are infinite or not a number, as
-# `log.(W * x)` has them there. The weights are the first of the two arrays of every term, which come
+# `log.(W * x)` has them there. A product that stores zeros there keeps the two in one launch (see
+# `stores_zeros`). The weights are the first of the two arrays of every term, which come
 # after the result.
 const ProductTemplates = Union{
     map(
@@ -170,11 +171,10 @@ function needed_padding(f::ProductTemplates, kernel::TileKernel, arg::Int)
     iseven(place) && return (1, 2)
     return eltype(kernel.argtypes.parameters[arg]) <: AbstractFloat ? (1,) : ()
 end
-# The result can be the `x` of the next product (see `zero_padding`).
+# The result is the first array of a template, and the weights are the second.
 function stores_zeros(::ProductTemplates, kernel::TileKernel)
-    types = source_types(kernel.f, kernel.argtypes)
-    weights = types[findfirst(T -> T <: Union{TileArray, QuantizedTileArray}, types[2:end]) + 1]
-    return eltype(first(types)) === BFloat16 && pads_rows(weights)
+    arrays = filter(T -> T <: Union{TileArray, QuantizedTileArray}, source_types(kernel.f, kernel.argtypes))
+    return zeroes_rows(arrays[2], eltype(arrays[1]))
 end
 # A function of columns is told how many rows they have.
 needed_padding(::Union{typeof(fused_column_pass!), typeof(fused_spread_pass!)}, ::TileKernel, ::Int) = ()
