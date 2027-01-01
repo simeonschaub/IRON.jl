@@ -32,9 +32,8 @@ end
 # Copies one of two parts of `a`, through a cursor or not: a branch gives the view, so where it
 # is in `a` is lost.
 function chosen_view!(a, b, Cursor)
-    part = Tile{Int32, Tuple{16}}
-    v = b[1] > 3 ? IRON.tile_view(part, a, 16) : IRON.tile_view(part, a, 32)
-    x = Cursor ? vload(Vec{16, Int32}, IRON.cursor(v, 0)) : vload(Vec{16, Int32}, IRON.tile_view(part, v, 0), 1)
+    v = b[1] > 3 ? IRON.tile_view(a, 16, (16,)) : IRON.tile_view(a, 32, (16,))
+    x = Cursor ? vload(Vec{16, Int32}, IRON.cursor(v, 0)) : vload(Vec{16, Int32}, IRON.tile_view(v, 0, (16,)), 1)
     vstore!(x, b, 1)
     return nothing
 end
@@ -42,15 +41,15 @@ end
 # Loops that carry views: of two places, and of one that is not the start of the tile.
 const CARRIED_VIEW_LINE = @__LINE__() + 6
 function carries_views!(a, b, c)
-    v = IRON.tile_view(Tile{Int32, Tuple{32}}, a, 0)
+    v = IRON.tile_view(a, 0, (32,))
     for i in 1:4
         c[i, 1] = v[i]
-        v = IRON.tile_view(Tile{Int32, Tuple{32}}, a, 32)
+        v = IRON.tile_view(a, 32, (32,))
     end
     return nothing
 end
 function carries_view!(a, b, c)
-    v = w = IRON.tile_view(Tile{Int32, Tuple{32}}, a, 32)
+    v = w = IRON.tile_view(a, 32, (32,))
     for i in 1:4
         c[i, 1] = v[i]
         v = b[i, 1] > 3 ? v : w
@@ -60,7 +59,7 @@ end
 
 # A load `N` elements after the start of a view that starts `Offset` elements into `a`.
 loads_in_view(::Val{Offset}, ::Val{N}) where {Offset, N} = function (a, b, c)
-    start = IRON.cursor(IRON.tile_view(Tile{Int32, Tuple{32}}, a, Offset), 0)
+    start = IRON.cursor(IRON.tile_view(a, Offset, (32,)), 0)
     vstore!(vload(Vec{16, Int32}, IRON.stepped(start, N)), IRON.cursor(c, 0))
     return nothing
 end
@@ -127,7 +126,7 @@ end
 # loads from a view and stores where it loads.
 function sums_column!(a::Tile{Int32, Tuple{M, N}}, b, c) where {M, N}
     j = Int(@inbounds b[1, 1])
-    part = IRON.tile_view(Tile{Int32, Tuple{32}}, a, 32)
+    part = IRON.tile_view(a, 32, (32,))
     sum = zero(Vec{16, Int32})
     for i in 1:16:32
         sum += vload(Vec{16, Int32}, a, i, j)
@@ -461,21 +460,17 @@ end
     end
     # An access by subscripts of such a view says nothing, and is not given a pointer.
     ir = core_code(Tile{Int32, Tuple{64}}) do a, b, c
-        part = IRON.tile_view(Tile{Int32, Tuple{32}}, a, 8)
+        part = IRON.tile_view(a, 8, (32,))
         for i in 1:16:32
             vstore!(vload(Vec{16, Int32}, part, i), c, i)
         end
         return nothing
     end
     @test count("vector.load", ir) == 1 && !occursin("llvm.load", ir) && count("llvm.store", ir) == 1
-    # A view that is not within its tile is refused too, or one of other elements.
+    # A view that is not within its tile is refused too.
     T = Tile{Int32, Tuple{32}}
     @test_throws "does not lie within a tile of 32" core_code(T) do a, b, c
-        IRON.tile_view(Tile{Int32, Tuple{16}}, c, 24)[1] = a[1]
-        return nothing
-    end
-    @test_throws "has elements of that type" core_code(T) do a, b, c
-        IRON.tile_view(Tile{Float32, Tuple{16}}, c, 0)[1] = 1.0f0
+        IRON.tile_view(c, 24, (16,))[1] = a[1]
         return nothing
     end
 end

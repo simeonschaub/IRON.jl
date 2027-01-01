@@ -27,12 +27,11 @@ Microfloats.@microfloat Float7_E3M3FN exponent = 3 significand = 3 nonfinite = M
 # Copies parts of a tile through cursors of views: the second quarter of `a` through a view of a
 # view, and the part that `b` has the number of, which the core computes, into parts of `o`.
 function moves_parts!(a::Tile{Int32, Tuple{64}}, b::Tile{Int32, Tuple{16}}, o::Tile{Int32, Tuple{64}})
-    part = Tile{Int32, Tuple{16}}
-    half = IRON.tile_view(Tile{Int32, Tuple{32}}, a, 0)
+    half = IRON.tile_view(a, 0, (32,))
     n = Int(@inbounds b[1])
     vstore!(vload(Vec{64, Int32}, IRON.cursor(a, 0)) * Int32(0), IRON.cursor(o, 0))
-    vstore!(vload(Vec{16, Int32}, IRON.cursor(IRON.tile_view(part, half, 16), 0)), IRON.cursor(IRON.tile_view(part, o, 32), 0))
-    vstore!(vload(Vec{16, Int32}, IRON.cursor(IRON.tile_view(part, a, 16 * n), 0)), IRON.cursor(IRON.tile_view(part, o, 16 * n), 0))
+    vstore!(vload(Vec{16, Int32}, IRON.cursor(IRON.tile_view(half, 16, (16,)), 0)), IRON.cursor(IRON.tile_view(o, 32, (16,)), 0))
+    vstore!(vload(Vec{16, Int32}, IRON.cursor(IRON.tile_view(a, 16 * n, (16,)), 0)), IRON.cursor(IRON.tile_view(o, 16 * n, (16,)), 0))
     return nothing
 end
 

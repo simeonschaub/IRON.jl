@@ -196,13 +196,9 @@ function emit_view!(kc::KernelContext, block::IR.Block, @nospecialize(T::Type{<:
 end
 
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(tile_view), ops)
-    S = value_type(kc, ops[2])
-    (T isa DataType && S isa DataType && S <: Tile) ||
-        throw(KernelError("a view of a $S as a $T: both are tiles of constant sizes"))
-    eltype(T) === eltype(S) ||
-        throw(KernelError("a view of a tile of $(eltype(S)) has elements of that type, not of $(eltype(T))"))
-    source = lookup!(kc, block, ops[2])
-    offset = ops[3]
+    S = value_type(kc, ops[1])
+    (T isa DataType && S isa DataType) || throw(KernelError("a view of a $S as a $T: both are tiles of constant sizes"))
+    source, offset = lookup!(kc, block, ops[1]), ops[2]
     if offset isa Integer
         0 <= offset && offset + length(T) <= length(S) || throw(
             KernelError("a view of $(length(T)) elements from element $offset on does not lie within a tile of $(length(S))")
