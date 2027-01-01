@@ -196,32 +196,67 @@ function large_buffer(dev, nbytes::Int)
         @debug "IRON: no buffer in large pages" nbytes err
         return nothing
     end
+    # The driver has all pages in place from here on, and they stay as they are.
+    warn_small_pages(p, whole)
     return SharedBuffer(bo; mapping = p => whole)
+end
+
+# Of Linux: the system call that finds the pages of memory that are of some kind, and the kind of large pages.
+const PAGEMAP_SCAN = Culong(0xc0606610)
+const PAGE_IS_HUGE = UInt64(1) << 6
+
+# How many of the `nbytes` from `p` on are in large pages, or `nothing` if the system does not say:
+# Linux does from 6.7 on, in some microseconds.
+function large_page_bytes(p::Ptr, nbytes::Int)
+    # The runs of large pages that are found, each its start, its end and its kind.
+    runs = Vector{NTuple{3, UInt64}}(undef, cld(nbytes, LARGE_PAGE) + 1)
+    count = GC.@preserve runs open("/proc/self/pagemap") do io
+        # `struct pm_scan_arg`: its size, flags, the start and the end of the memory, where the scan ended, the runs and
+        # how many there is room for, no limit of pages, and the masks: none inverted, all of the second, any of the third,
+        # and the kinds to return.
+        scan = UInt64[96, 0, UInt(p), UInt(p) + nbytes, 0, UInt(pointer(runs)), length(runs), 0, 0, PAGE_IS_HUGE, 0, PAGE_IS_HUGE]
+        @ccall ioctl(fd(io)::Cint, PAGEMAP_SCAN::Culong; scan::Ptr{UInt64})::Cint
+    end
+    return count < 0 ? nothing : sum(((start, stop, _),) -> Int(stop - start), view(runs, 1:count); init = 0)
 end
 
 """
     IRON.part_in_large_pages(a::NPUArray) -> Float64
 
-How much of the memory of `a` is in large pages (2 MiB), from 0 to 1. IRON asks for
-them for arrays of 2 MiB or more, but the system gives small ones without a word when
-it has none left, and a launch may then take much longer: worth a look when a
-launch is timed. Linux says it of whole mappings, so for an array that shares its
-mapping with other memory this is the most it can be.
+How much of the memory of `a` is in large pages, from 0 to 1. IRON asks the system for them for
+arrays of 2 MiB and more, and it gives small ones where it has no large ones free. A launch with
+such an array may take much longer. Of an array whose size is not a multiple of 2 MiB, the rest
+is always in small pages. An error on Linux before 6.7.
 """
 function part_in_large_pages(a::NPUArray)
     isempty(a) && return 0.0
+    # The system call is of whole pages.
     start, stop = memory_range(a.data)
-    kilobytes, inside = 0, false
-    for line in eachline("/proc/self/smaps")
-        range = match(r"^([0-9a-f]+)-([0-9a-f]+) ", line)
-        if range !== nothing
-            from, to = parse.(UInt, range.captures; base = 16)
-            inside = from < stop && start < to
-        elseif inside && startswith(line, "AnonHugePages:")
-            kilobytes += parse(Int, split(line)[2])
-        end
-    end
-    return min(1.0, 1024 * kilobytes / sizeof(a.data))
+    from = start - start % PAGE_SIZE
+    bytes = large_page_bytes(Ptr{Cvoid}(from), Int(cld(stop - from, PAGE_SIZE) * PAGE_SIZE))
+    bytes === nothing && error("IRON: the system does not say which pages an array is in, as Linux does from 6.7 on")
+    return min(1.0, bytes / sizeof(a.data))
+end
+
+# Whether the system gives large pages to those that ask.
+function large_pages_given()
+    file = "/sys/kernel/mm/transparent_hugepage/enabled"
+    return isfile(file) && !occursin("[never]", read(file, String))
+end
+
+# Whether the warning about small pages has been given, which is once in a session.
+const SMALL_PAGES_TOLD = Threads.Atomic{Bool}(false)
+
+# Warn, the first time, if less than half of the `nbytes` from `p` on, for which IRON asked for large
+# pages, are in them. An array that got all it could has more than half in them, whatever its size.
+function warn_small_pages(p::Ptr, nbytes::Int)
+    (SMALL_PAGES_TOLD[] || !large_pages_given()) && return nothing
+    bytes = large_page_bytes(p, nbytes)
+    (bytes === nothing || 2 * bytes >= nbytes || Threads.atomic_xchg!(SMALL_PAGES_TOLD, true)) && return nothing
+    @warn "IRON: the system has no large pages free for an array of $(Base.format_bytes(nbytes)), which is now in \
+    small ones. Launches with such arrays can take much longer. It helps to free memory, or to allocate the arrays \
+    early in the session. `IRON.part_in_large_pages(a)` says how much of an array is in large pages. This is said once."
+    return nothing
 end
 
 # Allocate an NPU-resident, host-mapped buffer of shape `dims`, its contents left

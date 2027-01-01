@@ -21,8 +21,8 @@ and what a call costs besides its launch.
 - **Keep and reuse large arrays.** IRON asks for large pages for arrays of 2 MiB
   and more, but the system gives small ones when free memory is scattered, and
   a launch on such an array can take much longer: a product of two 1024x1024
-  `Int8` matrices took 250 µs instead of 180. [`IRON.part_in_large_pages`](@ref)
-  says how much of an array is in them.
+  `Int8` matrices took 250 µs instead of 180. IRON warns of the first such array, and
+  [`IRON.part_in_large_pages`](@ref) says how much of an array is in large pages.
 - **What crosses the array costs time.** A result that is converted to
   `BFloat16` in the cores is half the data of the `Float32` product.
 - **The clock varies.** The driver scales the NPU's clock between about 1 and
