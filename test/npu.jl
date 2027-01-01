@@ -745,7 +745,8 @@ if npu_present()
             got = on_core(fs, x, y)
             @test agrees(got, fs, x, y)
             # Each alone in its loop: Peano makes calls of those that hold for a NaN.
-            values = [0, -0.0, 1, -1, 2.5, Inf, -Inf, NaN]
+            # The smallest number is subnormal as a `Float16`.
+            values = [0, -0.0, 1, -1, 3.0e-6, Inf, -Inf, NaN]
             pairs = vec([(x, y) for x in values, y in values])
             for T in (Float16, BFloat16, Float32, Float64), f in ((x, y) -> ifelse(!(x < y), x, one(x)), (x, y) -> ifelse(x != y, y, one(x)), (x, y) -> ifelse(isinf(x), y, one(x)))
                 x, y = T.(first.(pairs)), T.(last.(pairs))
