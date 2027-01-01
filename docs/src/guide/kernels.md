@@ -95,7 +95,9 @@ does not round every scalar float operation correctly, so where it does not,
 IRON emits calls of library routines (compiler-rt) instead. Arithmetic on
 `BFloat16` and `Float16` is done in `Float32` and rounded once. A scalar
 kernel therefore computes what the same Julia code computes on the host, bit
-for bit, at the cost of a function call for each operation.
+for bit, at the cost of a function call for each operation. `max` and
+`min` of `Float32` and `Float16` are an exception: of a zero and a negative zero
+they give the second.
 
 The vector unit is where floating point is fast.
 
