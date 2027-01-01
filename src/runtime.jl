@@ -462,8 +462,6 @@ end
 
 # What identifies the design that `aiecc` builds of `mlir` with `flags` and the Peano
 # in `peano`, in the on-disk cache; `nothing` if part of the toolchain has no identity.
-# The number of the checks of its assembly is part of it: a design from the cache has
-# passed the checks there are.
 function design_key(mlir::AbstractString, peano, flags)
     # aiecc, the Peano tools it runs, and xclbinutil from XRT all shape the output.
     toolchain = map(artifact_identity, (mlir_aie_jll.artifact_dir, peano, xrt_jll.artifact_dir))
