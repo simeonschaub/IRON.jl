@@ -441,6 +441,8 @@ end
     # `aiecc` would take a store that says nothing of its alignment apart.
     ir = core_code(adds_through_cursors!, Tile{BFloat16, Tuple{32}})
     @test count("llvm.load", ir) == 2 && count(r"\"llvm.store\".*alignment = 64", ir) == 1
+    # The address of a tile is not an integer on the way to its pointer.
+    @test count("llvm.extractvalue", ir) == 3 && !occursin("inttoptr", ir)
     # A view whose place in its buffer is lost is refused.
     for cursors in (true, false)
         fa, fb = ObjectFifo{Tile{Int32, Tuple{64}}}("a"), ObjectFifo{Tile{Int32, Tuple{16}}}("b")

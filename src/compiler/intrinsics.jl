@@ -222,10 +222,14 @@ end
 as_i64!(add!, ctx::IR.Context, n::IR.Value, at) =
     add!(arith.index_cast(n; out = parse(IR.Type, "i64"; context = ctx), location = at))
 
-# The pointer to the start of the buffer that the tile `tile` is in.
+# The pointer to the start of the buffer that the tile `tile` is in: the second field of what a memref is
+# lowered to. The cast to that is gone once the lowering of the memref gives a value of the same type.
 function buffer_pointer!(add!, ctx::IR.Context, tile::IR.Value, at)
-    address = add!(memref.extract_aligned_pointer_as_index(tile; aligned_pointer = IR.IndexType(; context = ctx), location = at))
-    return add!(create_op("llvm.inttoptr", at; operands = IR.Value[as_i64!(add!, ctx, address, at)], results = IR.Type[pointer_type(ctx)]))
+    pointer, n = pointer_type(ctx), ndims(IR.type(tile))
+    lowered = parse(IR.Type, "!llvm.struct<(ptr, ptr, i64, array<$n x i64>, array<$n x i64>)>"; context = ctx)
+    fields = add!(create_op("builtin.unrealized_conversion_cast", at; operands = IR.Value[tile], results = IR.Type[lowered]))
+    position = "position" => parse(IR.Attribute, "array<i64: 1>"; context = ctx)
+    return add!(create_op("llvm.extractvalue", at; operands = IR.Value[fields], results = IR.Type[pointer], properties = [position]))
 end
 
 # The pointer `n` elements of `T` after `p`. A constant is part of the operation, which is
@@ -233,9 +237,9 @@ end
 function pointer_step!(kc::KernelContext, block::IR.Block, p::IR.Value, n, ::Type{T}) where {T}
     ctx = kc.ctx
     constant = n isa Integer
-    index = constant ? Int32(n * sizeof(T)) : STEP_OPERAND
+    index = constant ? Int32(n * Base.aligned_sizeof(T)) : STEP_OPERAND
     operands = constant ? IR.Value[p] : IR.Value[p, as_i64!(op -> push_result!(block, op), ctx, n isa IR.Value ? n : lookup!(kc, block, n), loc(ctx))]
-    return push_result!(block, pointer_step_op(ctx, operands, index, constant ? "i8" : "i$(8 * sizeof(T))"))
+    return push_result!(block, pointer_step_op(ctx, operands, index, constant ? "i8" : "i$(8 * Base.aligned_sizeof(T))"))
 end
 
 # What stands for an operand among the constant steps of a `llvm.getelementptr`.
