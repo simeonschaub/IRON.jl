@@ -472,6 +472,20 @@ module TileKernels
     end
     applied_to!(y, x, f, tiles) = (nt.store(y, (1, nt.bid(1)), f(nt.load(x, (1, nt.bid(1)), tiles))); nothing)
     scaled!(y, x, s, tiles) = (nt.store(y, (1, nt.bid(1)), nt.load(x, (1, nt.bid(1)), tiles) .* s); nothing)
+    # Tiles of two arrays that take turns on a stream, the second of which are smaller.
+    function turns!(y, x, w, tiles)
+        for i in 1:nt.num_tiles(x, 1, tiles)
+            a, b = nt.load(x, (i, nt.bid(1)), tiles), nt.load(w, (i, nt.bid(1)), (8, 8))
+            nt.store(y, (i, nt.bid(1)), a .+ b[1, 1])
+        end
+        return nothing
+    end
+    # Tiles of two element types on a stream.
+    function narrow!(y, x, w, tiles)
+        a, b = nt.load(x, (1, nt.bid(1)), tiles), nt.load(w, (1, nt.bid(1)), tiles)
+        nt.store(y, (1, nt.bid(1)), a .+ ifelse(b[1, 1] > 0, Int8(1), Int8(0)))
+        return nothing
+    end
     # A point of a grid with three axes.
     function three_axes!(y, x)
         nt.store(y, (nt.bid(1), nt.bid(2), nt.bid(3)), nt.load(x, (nt.bid(1), nt.bid(2), nt.bid(3)), (16, 1, 1)))
@@ -890,6 +904,93 @@ core_code(kernel) = first(split(generate_mlir(core_program(core_plan(kernel))), 
         end
         code = core_code(analyzed(TileKernels.infinite!, F(2), F(2), C(TileKernels.INFINITE)))
         @test occursin("0xFF800000", code) && occursin("0x7F800000", code)
+    end
+
+    @testset "the transfers of a launch" begin
+        dealt(grid) = [(s.column, s.base, s.count) for s in IRON.column_rounds(grid)]
+        # The last column ends with the grid, and computes three points that the one before it has too.
+        @test dealt((13,)) == [(1, 0, 1), (2, 4, 1), (3, 8, 1), (4, 9, 1)]
+        @test dealt((4, 11)) == [(1, 0, 2), (2, 2, 2), (3, 4, 2), (4, 6, 1), (5, 7, 1), (6, 8, 1), (7, 9, 1), (8, 10, 1)]
+        @test occursin("has 4 points, one for each core", kernel_error(() -> IRON.column_rounds((3, 5))))
+        @test occursin("at least 4 points", kernel_error(() -> IRON.column_rounds((3,))))
+
+        # The elements that the transfers of a column move, one after the other, against the tiles that its
+        # cores load and store in turn: as (host buffer, element), with 0 for what fills up an object.
+        for (f, types, tiles, sizes, grids) in (
+                    (TileKernels.copy_columns!, (A(2), A(2)), (64, 16), ((64, 2080), (64, 2080)), ((4,), (13,), (130,))),
+                    (TileKernels.blocks!, (A(2), A(2)), (16, 8), ((64, 88), (64, 88)), ((4, 11),)),
+                    (TileKernels.stepped!, (A(2), A(2)), (16, 8), ((192, 80), (192, 80)), ((10,),)),
+                    (TileKernels.dense_columns!, (F(2), F(2), F(2), F(1)), (32, 16, 64), ((96, 640), (96, 64), (64, 640), (96,)), ((16,), (40,))),
+                    (TileKernels.crossed!, (F(2), F(2)), (16, 4), ((48, 80), (16, 80)), ((20,), (13,))),
+                    (TileKernels.turns!, (A(2), A(2), A(2)), (16, 8), ((32, 64), (32, 64), (16, 64)), ((8,),)),
+                    (TileKernels.narrow!, (A(2, Int8), A(2, Int8), F(2)), (16, 8), ((64, 64), (64, 64), (16, 64)), ((8,),)),
+                ), grid in grids
+            kernel = analyzed(f, types..., C(tiles))
+            design = IRON.TileDesign([kernel])
+            plan = IRON.plan_launch(kernel; sizes, grid)
+            arrays = eachindex(sizes)
+            stage = IRON.StageLaunch(1, plan, Dict(a => a for a in arrays), Dict(a => 0 for a in arrays))
+            lengths = [collect(Int, map(prod, sizes)); zeros(Int, 15 - length(sizes)); 2^20]
+            for rounds in IRON.column_rounds(grid), slot in 1:3
+                parts, times = IRON.stream_parts(IRON.ColumnContext(design, stage, rounds, lengths, 0), slot)
+                moved = repeat([(b, b == 16 ? 0 : e) for (b, p) in parts for e in IRON.positions(p)], times)
+                wanted = Tuple{Int, Int}[]
+                # All tiles of a stream are in the same loop, or in none.
+                nodes = [m for m in plan.mappings if IRON.access_slot(m.access) == slot]
+                for t in 0:(rounds.count - 1), i in 0:(isempty(nodes) ? -1 : prod(first(nodes).trips) - 1), m in nodes, r in 1:(slot == 2 ? 1 : 4)
+                    a = m.access
+                    values = merge(IRON.round_point(grid, rounds, r, t), Dict(counter(l) => i for l in a.loops))
+                    whole = LinearIndices(m.dims)
+                    corner = IRON.tile_corner(m, merge(m.values, values))
+                    append!(wanted, [(a.arg, whole[i] - 1) for i in CartesianIndices(Tuple(range(c + 1; length = n) for (c, n) in zip(corner, a.shape)))])
+                    bytes = design.streams.chunks[slot] * sizeof(design.streams.eltypes[slot]) - IRON.tile_bytes(a)
+                    append!(wanted, fill((16, 0), bytes ÷ sizeof(design.streams.eltypes[1])))
+                end
+                # A tile may be filled up with the elements after it.
+                @test length(moved) == length(wanted) && all(((m, w),) -> m == w || w[1] == 16, zip(moved, wanted))
+            end
+        end
+
+        # The header of each core, as it reads it: the objects of four cores take turns on the stream of a column.
+        kernel = analyzed(TileKernels.scale!, F(2), F(2), Float32, C((16, 4)))
+        design = IRON.TileDesign([analyzed(TileKernels.copy_columns!, F(2), F(2), C((16, 4))), kernel])
+        sizes = ((64, 52), (64, 52))
+        stage(grid) = IRON.StageLaunch(2, IRON.plan_launch(kernel; sizes, grid), Dict(1 => 1, 2 => 2), Dict(1 => 0, 2 => 0))
+        words, floats = IRON.header_words(design, [stage((13,)), stage((4,))])
+        objects = reshape(words[1:(2 * 8 * IRON.header_elements(design))], design.streams.chunks[1], 4, :, 8, 2)
+        # Kind, rounds, the first point and its step, the same for the second axis, whether the loop runs and
+        # its iterations, and `s`, which each run of the launch fills in.
+        for (c, base) in ((1, 0), (4, 9)), r in 1:4
+            header = vec(objects[:, r, :, c, 1])
+            @test header[1:9] == [2, 1, base + r, 4, 1, 0, 1, 4, 0]
+        end
+        @test objects[1:6, 2, 1, 1, 2] == [2, 1, 2, 4, 1, 0] && all(iszero, objects[:, :, :, 2, 2])
+        @test length.(only.(floats)) == [16, 4] && all(iszero, words[only(floats[1])])
+
+        # Both stages in one sequence, for which the design need not be made again.
+        types, lengths = fill!(Vector{Type}(undef, 16), Float32), fill(64 * 52, 16)
+        lengths[16] = IRON.header_layout(design, 2).length
+        launch(stages...; lengths = lengths) = IRON.launch_program(design, collect(stages), lengths, types; stack = IRON.bank_stack(design))
+        program = launch(stage((13,)), stage((4,)))
+        @test occursin("runtime_sequence", IRON.generate_sequence(program))
+        # The second kernel copies a tile of its stream's element type, and one of another type as its bits.
+        kernels = [kernel, analyzed(TileKernels.narrow!, A(2, Int8), A(2, Int8), F(2), C((16, 8)))]
+        @test count("aie.core", generate_mlir(IRON.canonical_program(IRON.TileDesign(kernels)))) == 32
+
+        # What a launch cannot do yet.
+        problem(f, types, sizes, grid; buffers = eachindex(sizes)) = kernel_error() do
+            kernel = analyzed(f, types..., C((16, 8)))
+            design = IRON.TileDesign([kernel])
+            stage = IRON.StageLaunch(1, IRON.plan_launch(kernel; sizes, grid), Dict(zip(eachindex(sizes), buffers)), Dict(a => 0 for a in eachindex(sizes)))
+            lengths = [collect(Int, map(prod, sizes)); zeros(Int, 15 - length(sizes)); IRON.header_layout(design, 1).length]
+            IRON.launch_program(design, [stage], lengths, fill!(Vector{Type}(undef, 16), Int32); stack = 2048)
+        end
+        two, three = (A(2), A(2)), (A(2), A(2), A(2))
+        @test problem(TileKernels.copy_columns!, two, ((64, 64), (64, 64)), (8,)) == ""
+        @test occursin("tiles past the end of its array, which is 64 x 60", problem(TileKernels.copy_columns!, two, ((64, 60), (64, 60)), (8,)))
+        @test occursin("a multiple of 4 points; got 9", problem(TileKernels.copy_columns!, two, ((64, 72), (64, 72)), (9,); buffers = (1, 1)))
+        @test occursin("at most 16 are possible", problem(TileKernels.turns!, three, ((320, 64), (320, 64), (160, 64)), (8,)))
+        @test occursin("bytes of its 65536: ", kernel_error(() -> IRON.TileDesign([analyzed(TileKernels.copy_columns!, two..., C((128, 64)))])))
     end
 
     @testset "the language on the host" begin

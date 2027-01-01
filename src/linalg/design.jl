@@ -42,10 +42,6 @@
 #     one shuffle instruction (`transpose`) turns it back.
 #   * Each column drains its C through both of its shim channels.
 
-# The memory of a compute tile, which its FIFO buffers, its own buffers and its
-# stack share.
-const CORE_MEMORY = 64 * 1024
-
 # The stack of a core of the staged design. A fused function keeps more vector
 # registers live than the multiply alone, and they are spilled there; `aiecc`
 # measures what a core needs and rejects a design that has less.
