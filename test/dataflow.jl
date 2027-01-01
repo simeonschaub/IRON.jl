@@ -947,9 +947,9 @@ end
         for repeat in 1:200, elements in (512, 1024 * 16, 1024 * 48, 1024 * 128)
             program = IRON.KeptProgram(link)
             started = count(i -> last(program.tasks[i]).way === :send, IRON.kept_transfer!(program, elements, repeat))
-            started == IRON.kept_sends(link, elements, repeat) <= IRON.CHANNEL_QUEUE || error("$elements elements $repeat times: $started tasks")
+            started == IRON.kept_sends(link, elements, repeat) <= IRON.NPU2_MEMORY_TILE.queued_tasks || error("$elements elements $repeat times: $started tasks")
         end
-        @test IRON.kept_sends(link, 1024 * 16, 64) == IRON.CHANNEL_QUEUE
+        @test IRON.kept_sends(link, 1024 * 16, 64) == IRON.NPU2_MEMORY_TILE.queued_tasks
     end
     # What does not fit goes through the halves in chunks that leave nothing over: here of 48 of
     # the 55 objects that a half has room for.
@@ -1015,7 +1015,7 @@ end
     end
     # The descriptors of a memory tile's channel, and more of them.
     let link = only(kept(1024, 5).runtime.links), used(n) = maximum(IRON.kept_descriptors_used(link, [(1024 * 16, i) for i in 5:(4 + n)]))
-        fits = last(filter(n -> used(n) <= IRON.MEMORY_CHANNEL_DESCRIPTORS, 1:20))
+        fits = last(filter(n -> used(n) <= IRON.NPU2_MEMORY_TILE.channel_descriptors, 1:20))
         @test occursin("a_in_send", IRON.generate_sequence(several(fits; wait = true)))
         @test_throws "buffer descriptors, and a channel has 24" IRON.generate_sequence(several(fits + 1; wait = true))
     end

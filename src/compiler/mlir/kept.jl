@@ -24,15 +24,11 @@ is_kept(l::Link) = l.kept > 0
 # tile's program feeds.
 kept_endpoint(fifo::ObjectFifo, worker::Int) = "$(fifo.name)_core$worker"
 
-# The most that a lock of a memory tile counts to. More hangs the launch.
-const LOCK_MOST = 63
 # The most times that a memory tile sends a piece: `full` counts those of the piece that is sent,
 # of which the first has begun, and of the next one, which can have arrived (see `count_full!`).
-const KEPT_REPEATS = (LOCK_MOST + 1) ÷ 2
-# The most times that a task runs.
-const TASK_RUNS = 256
+const KEPT_REPEATS = (NPU2_MEMORY_TILE.lock_count + 1) ÷ 2
 # The most steps of a counter of a memory tile's DMA, of which the innermost counts 32-bit words.
-const KEPT_COUNT = 1023
+const KEPT_COUNT = minimum(NPU2_MEMORY_TILE.dma.wraps)
 
 # Whether a memory tile can send tiles of `columns` in strips of `strip` rows out of a longer
 # matrix, of which each strip of a tile is a run of `bytes` bytes.
@@ -174,10 +170,6 @@ mutable struct KeptProgram
 end
 KeptProgram(l::Link) = KeptProgram(l, Pair{Any, KeptTask}[], 0, 0, 0, 0)
 
-# The buffer descriptors that a channel of a memory tile can have, with every other channel. Those
-# of the rings that the design runs by itself are among them.
-const MEMORY_CHANNEL_DESCRIPTORS = 24
-
 # How many descriptors the tasks of `p` take that receive and that send. They are in use until the
 # sequence ends.
 function descriptors_used(p::KeptProgram)
@@ -200,21 +192,18 @@ end
 # left of the piece before once that is being sent. No piece after it arrives before that is over.
 function count_full!(p::KeptProgram, times::Int)
     most = max(p.times - 1, 0) + times
-    most <= LOCK_MOST || error("IRON: the memory tile of \"$(only(p.link.inputs).name)\" would send two pieces $(p.times) and $times times, and its lock counts to $LOCK_MOST")
+    lock_count = NPU2_MEMORY_TILE.lock_count
+    most <= lock_count || error("IRON: the memory tile of \"$(only(p.link.inputs).name)\" would send two pieces $(p.times) and $times times, and its lock counts to $lock_count")
     p.times = times
     return nothing
 end
-
-# The most transfers that a DMA channel queues besides the one that it runs. The sequence does
-# not wait for a place in the queue, and one that has none is lost.
-const CHANNEL_QUEUE = 4
 
 # In how many pieces the host sends what is taken `repeat` times: all are sent `KEPT_REPEATS` times
 # but the last.
 kept_pieces(repeat::Int) = cld(repeat, KEPT_REPEATS)
 kept_times(repeat::Int, piece::Int) = min(KEPT_REPEATS, repeat - KEPT_REPEATS * (piece - 1))
 # The most pieces of a transfer. Each is one or two tasks of the channel that sends them.
-const KEPT_PIECES = CHANNEL_QUEUE ÷ 2
+const KEPT_PIECES = NPU2_MEMORY_TILE.queued_tasks ÷ 2
 
 # Whether the memory tile of `l` keeps `elements` that the cores take `repeat` times.
 kept_again(l::Link, elements::Int, repeat::Int) = kept_fits(l, elements) && kept_pieces(repeat) <= KEPT_PIECES
@@ -242,7 +231,7 @@ end
 # tasks: what is left over needs a task and buffer descriptors of its own.
 function ring_sends(total::Int, chunk::Int)
     rounds, left = divrem(total, 2 * chunk)
-    return cld(rounds, TASK_RUNS) + cld(left, chunk)
+    return cld(rounds, NPU2_MEMORY_TILE.task_runs) + cld(left, chunk)
 end
 function ring_chunk(l::Link, total::Int)
     room, object = kept_room(l, 1), length(tiletype(only(l.outputs)))
@@ -303,7 +292,7 @@ function kept_transfer!(p::KeptProgram, elements::Int, repeat::Int, next = Tuple
     rounds, left = divrem(total, 2 * chunk)
     both = [(p.half * half, chunk, 1, false), ((1 - p.half) * half, chunk, 1, false)]
     while rounds > 0
-        n = min(rounds, TASK_RUNS)
+        n = min(rounds, NPU2_MEMORY_TILE.task_runs)
         count_full!(p, 1)
         push!(started, start_task!(p, :recv, both, n, 1), start_task!(p, :last, both, n))
         rounds -= n
@@ -322,9 +311,12 @@ end
 # time that they are sent (`:last`, not `:again`) frees the halves.
 function start_task!(p::KeptProgram, way::Symbol, pieces::Vector{Tuple{Int, Int, Int, Bool}}, runs::Int, times::Int = 0)
     name = only(p.link.inputs).name
-    if way !== :recv && (p.queued += 1) > CHANNEL_QUEUE + 1
+    # The sequence does not wait for a place in the queue of the channel, and a task that has
+    # none is lost.
+    at_once = NPU2_MEMORY_TILE.queued_tasks + 1
+    if way !== :recv && (p.queued += 1) > at_once
         error(
-            "IRON: the sequence starts more than $(CHANNEL_QUEUE + 1) transfers of the memory tile of \"$name\" to the cores, \
+            "IRON: the sequence starts more than $at_once transfers of the memory tile of \"$name\" to the cores, \
             which its channel takes at once, without waiting for a result: wait for a `drain!` between them, \
             and make several of a `fill!` that is too much by itself"
         )

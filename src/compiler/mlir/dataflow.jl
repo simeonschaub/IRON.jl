@@ -2,13 +2,10 @@
 # assembled into an `aie.device` module. Mirrors the structure of the Python IRON
 # API.
 
-# The most words of zeros that a memory tile sends behind a run.
-const PAD_MOST = 63
-
 # Whether a memory tile can send `runs` runs of `words.first` words as `words.second` each: the
 # counters of its DMA have a limit too.
 resizes(words::Pair{Int, Int}, runs::Int) =
-    runs <= KEPT_COUNT && minimum(words) <= KEPT_COUNT && last(words) - first(words) <= PAD_MOST
+    runs <= KEPT_COUNT && minimum(words) <= KEPT_COUNT && last(words) - first(words) <= NPU2_MEMORY_TILE.pad_words
 
 """
     ObjectFifo{T<:Tile}(name; depth=2, to_stream=nothing, from_stream=nothing,
@@ -62,7 +59,7 @@ the output of a [`link!`](@ref).
 object as `to` elements: with zeros behind it if `to` is larger, and without its
 last elements if it is smaller. `T` has runs of the larger number. The FIFO must
 be the output of a [`link!`](@ref) and has no order of its own (`to_stream`). A run is a
-whole number of 32-bit words before and after, with at most $PAD_MOST words of zeros:
+whole number of 32-bit words before and after, with at most $(NPU2_MEMORY_TILE.pad_words) words of zeros:
 
     # Columns of 28 elements from the host, columns of 64 at the core.
     ObjectFifo{Tile{Float32, Tuple{64, 8}}}("a"; resize = 28 => 64)
@@ -934,11 +931,13 @@ function emit_runtime_sequence!(ctx::IR.Context, p::Program, kept = nothing)
         )
     end
 
+    # Those of the rings that the design runs by itself are among the descriptors of a channel.
+    (; channel_descriptors) = NPU2_MEMORY_TILE
     for (name, program) in programs
         most = maximum(descriptors_used(program))
-        most <= MEMORY_CHANNEL_DESCRIPTORS || error(
+        most <= channel_descriptors || error(
             "IRON: the transfers of the memory tile of \"$name\" in one direction take $most buffer descriptors, \
-            and a channel has $MEMORY_CHANNEL_DESCRIPTORS"
+            and a channel has $channel_descriptors"
         )
     end
 

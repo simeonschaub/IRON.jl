@@ -346,7 +346,7 @@ function border_problem(streams::CoreStreams, m::TileMapping)
     (object % core == 0 && tile_bytes(a) % object == 0) || return "the objects of its stream are not whole columns of it"
     (; host, core) = rows_border(m)
     resizes(slot == OUT_STREAM ? core => host : host => core, object ÷ (4 * core)) ||
-        return "a memory tile adds up to $PAD_MOST words of 32 bits to a column, and takes columns of up to $KEPT_COUNT words"
+        return "a memory tile adds up to $(NPU2_MEMORY_TILE.pad_words) words of 32 bits to a column, and takes columns of up to $KEPT_COUNT words"
     return nothing
 end
 
@@ -391,9 +391,9 @@ const KEPT_BAND_RATE = 1.1e11
 # In a column whose memory tile also has the tiles of a row, receiving and sending are on channels
 # with descriptors of their own, of which the rings of the results take 12 and 8. In the others
 # they share those of one kind of channel, of which the rings take 4.
-const KEPT_RECEIVE_DESCRIPTORS = MEMORY_CHANNEL_DESCRIPTORS - 12
-const KEPT_SEND_DESCRIPTORS = MEMORY_CHANNEL_DESCRIPTORS - 8
-const KEPT_SHARED_DESCRIPTORS = MEMORY_CHANNEL_DESCRIPTORS - 4
+const KEPT_RECEIVE_DESCRIPTORS = NPU2_MEMORY_TILE.channel_descriptors - 12
+const KEPT_SEND_DESCRIPTORS = NPU2_MEMORY_TILE.channel_descriptors - 8
+const KEPT_SHARED_DESCRIPTORS = NPU2_MEMORY_TILE.channel_descriptors - 4
 descriptors_fit((; received, sent)) =
     received <= KEPT_RECEIVE_DESCRIPTORS && sent <= KEPT_SEND_DESCRIPTORS && received + sent <= KEPT_SHARED_DESCRIPTORS
 # The seconds that every round takes longer in which a column is sent something else before its
@@ -1826,7 +1826,7 @@ end
 
 How many rounds of `stage`, `columns` (see `round_transfers`), can be queued at once in a design whose
 memory tiles keep what a column shares, or 0 if one is too much: each transfer of the host's is
-one or more of the memory tile's (see `kept_sends`), whose channel queues `CHANNEL_QUEUE`
+one or more of the memory tile's (see `kept_sends`), whose channel queues `queued_tasks`
 besides the one that it runs, which is that of the header at first. What the cores store in a
 round tells that the memory tile has sent all of it, so 0 also if a round stores nothing.
 """
@@ -1835,7 +1835,7 @@ function kept_schedule(design::TileDesign, stage::StageLaunch, columns)
     link = shared_link(design)
     sends(c) = kept_sends(link, Tuple{Int, Int}[(shared_elements(design, stage, parts), times) for (parts, times) in c.shared])
     widest = maximum(round -> maximum(sends, round; init = 0), columns)
-    return min(rounds_ahead(columns), widest == 0 ? COLUMN_ROUNDS : CHANNEL_QUEUE ÷ widest)
+    return min(rounds_ahead(columns), widest == 0 ? COLUMN_ROUNDS : NPU2_MEMORY_TILE.queued_tasks ÷ widest)
 end
 
 # Whether a design of `kernels` can have memory tiles that keep what a column shares.
