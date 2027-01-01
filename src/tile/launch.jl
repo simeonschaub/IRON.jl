@@ -248,8 +248,9 @@ function compiled_tile_design(kernels::Vector{TileKernel}; options::TileOptions,
         divisions = e isa ToolFailure && occursin(LONG_DIVISION, e.message) ? unique!(reduce(vcat, map(long_divisions, kernels))) : String[]
         isempty(divisions) || throw(
             KernelError(
-                "a core has no division of 64-bit integers, and one of those at $(join(divisions, ", ")) needs it. Divide \
-                `Int32`s, as in `mod1(nt.bid(2), H % Int32)` for an integer argument `H`, or `cld(n, Int32(3))` for a literal"
+                "a core cannot divide a 64-bit integer that is never negative by a constant, as one of the divisions at \
+                $(join(divisions, ", ")) does. Divide `Int32`s, as in `mod1(nt.bid(2), H % Int32)` for an integer \
+                argument `H`, or `cld(n % Int32, Int32(3))` for a literal"
             )
         )
         e isa Union{ProgramOverflow, StackShortfall} || rethrow()
@@ -257,10 +258,9 @@ function compiled_tile_design(kernels::Vector{TileKernel}; options::TileOptions,
     end
 end
 
-# What the tools say of a division of 64-bit integers: the routine for it that the toolchain lacks, or the
-# product of 128 bits that one by a constant becomes. Many need neither, such as those by 4 and of small loop
-# counters, which only the core compiler knows.
-const LONG_DIVISION = r"undefined symbol: __u?divmoddi4|unable to legalize instruction: .*\(s128\) = G_MUL"
+# What the core compiler says of an unsigned division of a 64-bit integer by a constant, which it makes a product of
+# 128 bits. It also makes one of a signed division where it knows that the number is not negative.
+const LONG_DIVISION = r"unable to legalize instruction: .*\(s128\) = G_MUL"
 
 # The lines of the divisions of 64-bit integers that the cores compute for `kernel`.
 function long_divisions(kernel::TileKernel)

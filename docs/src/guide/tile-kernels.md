@@ -202,8 +202,8 @@ IRON: the tile kernel `squared_index!` cannot be compiled:
 ```
 
 **Integers.** `nt.bid`, `nt.num_blocks` and `nt.num_tiles` are `Int32`s, as in cuTile.jl. An index may
-be of any integer type, but a core computes best in 32 bits, and cannot divide most 64-bit integers.
-GPUToolbox.jl, a package to add, has a suffix for literals of `Int32`; `Int32(1)` is the same as `1i32`:
+be of any integer type, but a core computes best in 32 bits. GPUToolbox.jl, a package to add, has a
+suffix for literals of `Int32`; `Int32(1)` is the same as `1i32`:
 
 ```julia
 using GPUToolbox: i32
@@ -212,9 +212,9 @@ head = mod1(nt.bid(2), H % Int32)              # `H` is an integer argument
 odd = (nt.bid(2) - 1i32) % 2i32 == 0i32
 ```
 
-A plain literal makes an `Int` of an `nt.bid`. A core can still divide an `nt.bid`, and a sum of one and
-plain literals, by a plain literal, as in `(nt.bid(2) - 1) % 7`, but not a product such as
-`nt.bid(2) * 3`. With `Int32` literals it can always divide.
+A plain literal makes an `Int` of an `nt.bid`. A core can divide those too, but not an `Int` that may
+need more than 32 bits and is never negative, such as `Int(nt.bid(2))^2`, by a plain literal such as 3.
+With `Int32`s it can always divide.
 
 A variable has one type in all iterations of a loop and on both sides of a condition, as in
 `ifelse(c, nt.bid(2), 1i32)`. A function of your own that takes an `nt.bid` takes an `Integer`, not an

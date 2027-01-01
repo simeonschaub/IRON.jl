@@ -1092,7 +1092,7 @@ end
 # last increment of `i` could overflow. The compiler of the cores cannot tell from those
 # that a subscript is a multiple of the step, and takes a vector access apart that it cannot
 # tell to be aligned. Their number fits the type of `i`, and a shift gives it. The compiler
-# of the cores has no code for the division of an `Int` by a constant that is no power of two.
+# of the cores has no code for some divisions of an `Int` by a constant that is no power of two.
 function count_iterations!(ir::RegionIR.IR)
     loops = RegionIR.Op[]
     RegionIR.walk(ir) do op

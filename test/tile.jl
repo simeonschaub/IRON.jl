@@ -788,7 +788,7 @@ module TileKernels
     # `x` is loaded in the loop or, with `once`, before it. With `same`, the tiles of `w` are those of the other points too.
     # There are `G` points `g`, and where they are not an axis of their own both are computed from `nt.bid(2)`, `divided`.
     function lengths_by_point!(y, x, w, bounds, once::Bool, same::Bool, G::Int, divided::Bool)
-        n, d = nt.bid(2), G % Int32       # a core divides in 32 bits
+        n, d = nt.bid(2), G % Int32
         g, h = divided ? (mod1(n, d), cld(n, d)) : (nt.bid(2), nt.bid(3))
         s = once ? nt.load(x, (1, nt.bid(1)), (16, 1)) : zeros(Int32, (16, 1))
         for i in 1:2, k in UnitRange(bounds(g, h, i, nt.num_tiles(w, 1, (16, 1)))...)
@@ -804,7 +804,7 @@ module TileKernels
     # With no iteration at some points, starts and ends of their own, and both axes and the loop around in one.
     const POINT_BOUNDS = (
         (g, h, i, K) -> (1, g), (g, h, i, K) -> (g + 1, K - 1), (g, h, i, K) -> (h, min(K, g + h)), (g, h, i, K) -> (i, cld(g - 1, 2) * h),
-        (g, h, i, K) -> (1, h > 1 ? K : Int32(0)), (g, h, i, K) -> (1, mod1(g, Int32(2)) + 1),
+        (g, h, i, K) -> (1, h > 1 ? K : Int32(0)), (g, h, i, K) -> (1, mod1(g, 2) + 1),
     )
     # Tiles that the cores of a row share, after a loop that is longer at every point.
     function row_tiles_last!(y, x, w, v, n::Int, m::Int)
@@ -834,7 +834,7 @@ module TileKernels
         g = nt.bid(2)
         j = 4 * (place(g, size(x, 2) ÷ 4) - 1) + nt.bid(1)
         s = nt.load(x, (1, j), (16, 1))
-        for k in 1:(mod1(g % Int32, Int32(7)) - 1)       # a core divides in 32 bits
+        for k in 1:(mod1(g, 7) - 1)
             s = s .+ nt.load(w, (k, 1), (16, 1)) .- 2 .* nt.load(v, (k, 1), (16, 1))
         end
         nt.store(y, (1, j), s)
@@ -1800,7 +1800,7 @@ module TileKernels
         nt.store(y, (1, j), ifelse.(rows .> columns, t .+ halves, Float32.(columns)))
         return nothing
     end
-    # Adds `f` of the point, which is an `Int`, and divisions that need no routine: of an index and of a short loop.
+    # Adds `f` of the point, which is an `Int`, and divisions of an index and in a short loop.
     function divided_number!(y, x, f)
         n, t = Int(nt.bid(1)), Int32(0)
         for j in 1:6
@@ -1809,7 +1809,6 @@ module TileKernels
         nt.store(y, (1, n), nt.load(x, (1, n + nt.num_blocks(1) ÷ 7), (32, 16)) .+ (f(n) + t))
         return nothing
     end
-    const BOUND_LINE = @__LINE__() + 3
     function divided_bound!(y, x, n::Int, d::Int)
         s = zeros(Int32, (16, 1))
         for i in 1:n, k in 1:cld(i, d)
@@ -3855,17 +3854,15 @@ end
     @testset "divisions of 64-bit integers" begin
         A = nt.TileArray{Int32, 2}
         built(f) = IRON.compiled_tile_design([IRON.tile_kernel(TileKernels.divided_number!, Tuple{A, A, typeof(f)})]; options = IRON.TileOptions(; columns = 1))
-        # The core compiler needs a routine that there is not for some, and knows itself for which.
-        message = kernel_error(() -> built(n -> (n * n) ÷ 3 % Int32))
-        @test occursin(r"a core has no division of 64-bit integers, and one of those at \S+\.jl:\d+, \S+\.jl:\d+ needs it", message)
-        # `isodd`, `%` and `rem` need one even for a power of two, which `mod` and `mod1` do not.
-        @test occursin("a core has no division of 64-bit integers", kernel_error(() -> built(n -> isodd(n * (n - 5)) % Int32)))
-        # That of the end of a loop, which divides by a number of the launch.
-        message = kernel_error(() -> IRON.compiled_tile_design([IRON.tile_kernel(TileKernels.divided_bound!, Tuple{A, A, Int, Int})]; options = IRON.TileOptions(; columns = 1)))
-        @test occursin("a core has no division of 64-bit integers", message) && occursin("$(@__FILE__):$(TileKernels.BOUND_LINE)", message)
+        # By a constant where the number is not negative, which is known of the last two only to the core compiler.
+        for f in (n -> (n % UInt64) * n ÷ UInt64(3) % Int32, n -> (n * n & typemax(Int)) ÷ 3 % Int32, n -> (n * n) ÷ 3 % Int32)
+            message = kernel_error(() -> built(f))
+            @test occursin(r"a core cannot divide a 64-bit integer that is never negative by a constant, as one of the divisions at \S+\.jl:\d+, \S+\.jl:\d+ does", message) && occursin("H % Int32", message)
+        end
         # Those of grid numbers, which fit 32 bits, are computed in 32 bits.
-        @test built(n -> (n - 1) % 7 % Int32 + isodd(n)) isa IRON.CompiledTileDesign
-        @test built(n -> cld(n, 4) % Int32) isa IRON.CompiledTileDesign && built(n -> cld(n % Int32, Int32(3))) isa IRON.CompiledTileDesign
+        @test all(f -> built(f) isa IRON.CompiledTileDesign, (n -> (n - 1) % 7 % Int32 + isodd(n), n -> (n - 5) ÷ 3 % Int32, n -> isodd(n * (n - 5)) % Int32, n -> cld(n, 4) % Int32, n -> cld(n % Int32, Int32(3))))
+        # That of the end of a loop, which divides by a number of the launch.
+        @test IRON.compiled_tile_design([IRON.tile_kernel(TileKernels.divided_bound!, Tuple{A, A, Int, Int})]; options = IRON.TileOptions(; columns = 1)) isa IRON.CompiledTileDesign
     end
 
     @testset "lanes of a broadcast" begin
@@ -5737,6 +5734,15 @@ if npu_present()
                 y, x = NPUArray{T}(undef, size(X)), NPUArray(X)
                 quiet(() -> @npu grid = (4,) TileKernels.turned_blocks!(y, x, nt.Constant((U, B, N))))
                 @test Array(y) == reshape(reverse(reshape(X, U, B, :); dims = 2), U * B, :)
+            end
+        end
+
+        @testset "divisions of 64-bit integers on a core" begin
+            x = rand(rng, Int32(-99):Int32(99), 32, 64)
+            for f in (n -> (n - 3) ÷ 3 % Int32, n -> (n - 3) % 3 % Int32, n -> rem(n - 3, 4) % Int32, n -> isodd(n) % Int32, n -> cld(n + 2^33, n) % Int32)
+                y = NPUArray{Int32}(undef, size(x))
+                quiet(() -> @npu grid = (4,) TileKernels.divided_number!(y, NPUArray(x), f))
+                @test Array(y) == reduce(hcat, [x[:, (16n - 15):16n] .+ (f(n) + Int32(5)) for n in 1:4])
             end
         end
 
