@@ -722,6 +722,14 @@ module TileKernels
         (i, n, a) -> (a % Int32):fld(n % Int32, Int32(-3)), (i, n, a) -> Int32(1):Int32(4):(n % Int32),
         (i, n, a) -> (typemax(Int32) - i % Int32):Int32(8):typemax(Int32), (i, n, a) -> Int32(-2000000000):(Int32(1) << 30):((i - n) % Int32),
     )
+    function stepped!(y, n::Int)
+        s = zeros(Int32, (16, 1))
+        for i in Int32(1):Int32(4):(n % Int32)
+            s = s .+ i
+        end
+        nt.store(y, (1, nt.bid(1)), s)
+        return nothing
+    end
     @generated function counts!(y, n::Int, a::Int)
         columns = map(eachindex(RANGES)) do f
             quote
@@ -3833,6 +3841,11 @@ end
         # Tile counts are `Int32`s, which do not count the elements of a longer dimension.
         longer = IRON.tile_kernel(TileKernels.next_columns!, Tuple{A, A})
         @test occursin("a dimension has at most 2147483647 elements", kernel_error(() -> IRON.plan_launch(longer; sizes = [(16, 24), (16, 2^31)], grid = (1,))))
+        # A loop with a step over `Int32`s is one loop over its iterations.
+        stepped = IRON.tile_kernel(TileKernels.stepped!, Tuple{nt.TileArray{Int32, 2}, Int}).ir
+        loops = Ref(0)
+        IRON.RegionIR.walk(op -> loops[] += string(IRON.RegionIR.kind(stepped, op)) == "scf.for", stepped)
+        @test loops[] == 1
         # A tile that a branch in a loop makes for the next iteration: the lines of both.
         @test_throws r"the tile made at .*tile\.jl:\d+ is kept for the next iteration of the loop at .*tile\.jl:\d+" code_of(
             IRON.tile_kernel(TileKernels.made_in_branch!, Tuple{A, A, Int, C})
