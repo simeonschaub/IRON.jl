@@ -9,7 +9,7 @@
 @isdefined(OnElements) || include("core_functions.jl")
 
 using IRON:
-    splice_sequence, generate_sequence,
+    generate_sequence,
     Descriptors, issue!, ready!, retire!, shim_columns,
     AccessPattern, positions
 
@@ -183,11 +183,14 @@ end
         @test_throws "has no shim tile" issue!(d, rt, producer(ObjectFifo{Words}("unplaced")), part)
 
         design = """
-            aie.shim_dma_allocation @a_in1__shim_alloc(%shim_noc_tile_5_0, MM2S, 0) loc(#loc1)
-            aie.shim_dma_allocation @c_out1(%shim_noc_tile_0_0, S2MM, 1)
+        "aie.device"() ({
+          %0 = "aie.tile"() <{col = 0 : i32, row = 0 : i32}> : () -> index
+          %1 = "aie.tile"() <{col = 5 : i32, row = 0 : i32}> : () -> index
+          "aie.shim_dma_allocation"(%1) <{sym_name = "a_in1__shim_alloc"}> : (index) -> ()
+          "aie.shim_dma_allocation"(%0) <{sym_name = "c_out1"}> : (index) -> ()
+        }) : () -> ()
         """
         @test shim_columns(design) == Dict("a_in1" => 5, "c_out1" => 0)
-        @test_throws "not understood" shim_columns("aie.shim_dma_allocation @x(%tile, MM2S, 0)")
     end
 
     @testset "patterns that write an element again" begin

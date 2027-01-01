@@ -112,16 +112,10 @@ end
     shim_columns(design) -> Dict{String, Int}
 
 The column of the shim tile that each FIFO between the host and the placed
-`design` (MLIR text, see [`Checkpoint`](@ref)) was given, by the FIFO's name.
+`design` (see [`Checkpoint`](@ref)) was given, by the FIFO's name.
 """
-function shim_columns(design::AbstractString)
-    found = Dict{String, Int}()
-    allocation = r"aie\.shim_dma_allocation @([\w$.-]+?)(?:__shim_alloc)?\(%shim_noc_tile_(\d+)_0,"
-    for m in eachmatch(allocation, design)
-        found[m.captures[1]] = parse(Int, m.captures[2])
-    end
-    count("aie.shim_dma_allocation", design) == length(found) || error(
-        "IRON: the placed design allocates shim channels in a form that is not understood"
-    )
-    return found
+shim_columns(design::AbstractString) = placed_design(design) do mod, _
+    column(allocation) = Int(IR.getattr(IR.op_owner(IR.operand(allocation, 1)), "col"))
+    name(allocation) = String(chopsuffix(String(IR.getattr(allocation, "sym_name")), "__shim_alloc"))
+    return Dict{String, Int}(name(op) => column(op) for op in placed_ops(mod, "aie.shim_dma_allocation"))
 end

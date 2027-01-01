@@ -604,7 +604,7 @@ function compile(
     unfit = nothing
     packed = try
         if cache
-            cached_build(build, checkpoint ? "IRON/checkpointed-design" : "IRON/design", key...; schema = checkpoint ? 2 : 1)
+            cached_build(build, checkpoint ? "IRON/checkpointed-design" : "IRON/design", key...; schema = checkpoint ? 3 : 1)
         else
             build()
         end
@@ -696,13 +696,14 @@ function instructions(
     end
     difference = design_difference(q, p)
     difference === nothing || error("IRON: the sequence's program is not the design's: $difference")
+    # Part of the key only: what `aiecc` gets is made for the design if there is no entry.
     sequence = @lock GENERATE_LOCK generate_sequence(p)
-    build() = reinterpret(UInt8, aiecc_instructions(c.checkpoint, sequence; workdir))
+    build() = reinterpret(UInt8, aiecc_instructions(c.checkpoint, p; workdir))
     toolchain = artifact_identity(mlir_aie_jll.artifact_dir)
     bytes = if cache && toolchain !== nothing
         cached_build(
             () -> collect(build()), "IRON/instructions", toolchain,
-            c.checkpoint.manifest, c.checkpoint.design, sequence; schema = 2,
+            c.checkpoint.manifest, c.checkpoint.design, sequence; schema = 3,
         )
     else
         collect(build())

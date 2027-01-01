@@ -901,37 +901,47 @@ end
     # At what the queue of the channel takes, and one more, which the host sends every time.
     @test repeats(kept(1024, 64)) == [31, 31, 2, 64] && repeats(kept(1024, 65)) == [20, 20, 65, 65]
     # Two links on one memory tile, each on the channels that the placed design has for its buffer.
-    placed = join("%$(name)_$(what) = aie.$op(%mem_tile_0_1) {sym_name = \"$(name)_$what\"}\n" for name in ("a_in", "b_in") for (op, what) in (("buffer", "kept"), ("lock", "space"), ("lock", "full"), ("lock", "zero")))
-    placed *= join(
-        "%$i = aiex.dma_configure_task(%mem_tile_0_1, $way, $channel) {\n" *
-            "aie.use_lock(%$(name)_full, Release, %c1_i32)\naie.dma_bd(%$(name)_kept : memref<65536xi8> offset = 0 len = 512)\n}\n"
-            for (i, (name, way, channel)) in enumerate([("a_in", "S2MM", 0), ("a_in", "MM2S", 2), ("b_in", "S2MM", 1), ("b_in", "MM2S", 3)])
+    parts(name) = join(
+        "%$(name)_$part = \"aie.$op\"(%tile) <{sym_name = \"$(name)_$part\"}> : (index) -> $type\n"
+            for (op, part, type) in (("buffer", "kept", "memref<65536xi8>"), ("lock", "space", "index"), ("lock", "full", "index"), ("lock", "zero", "index"))
     )
-    sequence = IRON.placed_tasks(placed, IRON.generate_sequence(two_kept_program(1024, 5)))
-    used = Set((m[3], m[1], m[2]) for m in eachmatch(r"dma_configure_task\"\(%mem_tile_0_1\) <\{channel = (\d) : i32, direction = (\d).*?dma_bd\"\(%(\w+)_kept\)"s, sequence))
-    @test used == Set([("a_in", "0", "0"), ("a_in", "2", "1"), ("b_in", "1", "0"), ("b_in", "3", "1")])
-    @test count("\"aie.use_lock\"(%a_in_space, ", sequence) == count("\"aie.use_lock\"(%b_in_space, ", sequence) == 2 && !occursin("iron.placed", sequence)
-    sequence = IRON.generate_sequence(kept(1024, 5))
-    @test_throws "uses \"a_in_kept\" of a memory tile, which the checkpointed design does not have" IRON.placed_tasks("", sequence)
-    @test_throws "uses \"a_in_recv\", which the checkpointed design has no channel for" IRON.placed_tasks(replace(placed, "S2MM" => "MM2S"), sequence)
+    task(name, direction, channel) = """
+    %t$direction$channel = "aiex.dma_configure_task"(%tile) <{channel = $channel : i32, direction = $direction : i32}> ({
+      "aie.dma_bd"(%$(name)_kept) : (memref<65536xi8>) -> ()
+      "aie.end"() : () -> ()
+    }) : (index) -> index
+    """
+    placed(parts, tasks, hosts) = """
+    "aie.device"() ({
+      %tile = "aie.tile"() : () -> index
+      $(join(parts))
+      "aie.runtime_sequence"() <{sym_name = "sequence"}> ({
+        $(join(tasks))
+      }) : () -> ()
+      $(join("\"aie.shim_dma_allocation\"(%tile) <{sym_name = \"$(host)__shim_alloc\"}> : (index) -> ()\n" for host in hosts))
+    }) : () -> ()
+    """
+    design = placed(parts.(("a_in", "b_in")), [task("a_in", 0, 0), task("a_in", 1, 2), task("b_in", 0, 1), task("b_in", 1, 3)], ("a_in", "b_in", "c"))
+    other = IRON.with_sequence(design, two_kept_program(1024, 5))
+    # In the text the values have numbers, in the order of the design: `%1` is the buffer of `a_in` and `%5` that of `b_in`.
+    used(text) = Set((m[2], m[1], m[3]) for m in eachmatch(r"task\"\(%0\) <\{channel = (\d) : i32, direction = (\d).*?dma_bd\"\((%\d+)\)"s, text))
+    @test used(other) == Set([("0", "0", "%1"), ("1", "2", "%1"), ("0", "1", "%5"), ("1", "3", "%5")])
+    @test count("use_lock\"(%2, ", other) == count("use_lock\"(%6, ", other) == 2
+    @test occursin("alloc = @b_in__shim_alloc", other) && count("aie.runtime_sequence", other) == 1
+    one = kept(1024, 5)
+    @test_throws "uses \"a_in_kept\" of a memory tile, which the checkpointed design does not have" IRON.with_sequence(placed([], [], ["a_in", "c"]), one)
+    @test_throws "no channel for the memory tile of \"a_in\"" IRON.with_sequence(placed([parts("a_in")], [task("a_in", 0, 0)], ["a_in", "c"]), one)
 
-    # A FIFO of the host's can have a name that ends as those of the memory tile's tasks.
-    host_tasks(text) = count("dma_configure_task_for", text)
-    for out in ("x_recv", "x_send", "a_in_recv.x", "a_in_send\$1")
-        named = IRON.generate_sequence(kept(1024, 5; out))
-        @test host_tasks(named) == 5 && host_tasks(IRON.placed_tasks(placed, named)) == 2
-        @test occursin("task_for\"() <{alloc = @$out, issue_token = true", IRON.placed_tasks(placed, named))
-        alone = IRON.generate_sequence(kept(1024, 5; out, bytes = 0))
-        @test IRON.placed_tasks("", alone) == alone
+    # A FIFO of the host's can have a name that ends as those of the memory tile's parts, and names
+    # can be ones that MLIR's text quotes.
+    for (in, out) in (("a_in", "x_recv"), ("a_in", "a_in_send.x"), ("a-in", "1out"), ("a_in_recv", "c"))
+        program = kept(1024, 5; in, out)
+        @test occursin("\"$(in)_kept\"", generate_mlir(program))
+        other = IRON.with_sequence(placed([parts(in)], [task(in, 0, 0), task(in, 1, 0)], [in, out]), program)
+        @test count("dma_configure_task\"(%0)", other) == 3 && count("dma_configure_task_for", other) == 2
     end
     for out in ("a_in_send", "a_in_full", "a_core1", "a_core1_dma"), generate in (generate_mlir, IRON.generate_sequence)
         @test_throws "has a part named \"$out\": rename the FIFO" generate(kept(1024, 5; out))
-    end
-    # Names that are quoted in MLIR's text, and others that are not plain.
-    for from in ("a-in", "1in", "a.in", "a_in_recv")
-        @test occursin(IRON.symbol_ref(from * "_send") * "]}>", generate_mlir(kept(1024, 5; in = from)))
-        named = IRON.placed_tasks(replace(placed, "a_in_" => from * "_"), IRON.generate_sequence(kept(1024, 5; in = from)))
-        @test host_tasks(named) == 2 && count("\"(%mem_tile_0_1) <{channel = ", named) == 3
     end
 
     # The buffer is part of the design, and what goes through it is not.

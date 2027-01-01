@@ -351,8 +351,8 @@ toolchain artifacts, so the same design is never built twice on a machine.
 A design that serves several sizes is compiled with `checkpoint = true`.
 `aiecc` then also saves the build as it stands at the placed and routed design
 ([`Checkpoint`](@ref)). For the sizes of a launch, [`instructions`](@ref)
-generates only the runtime sequence ([`generate_sequence`](@ref)), puts it in
-place of the one in the placed design ([`splice_sequence`](@ref)) and resumes
+makes only the runtime sequence, in place of the one in the parsed placed
+design ([`with_sequence`](@ref)), and resumes
 `aiecc` from the checkpoint ([`aiecc_instructions`](@ref)). No core is
 compiled and nothing is placed again: this takes about half a second where a
 build takes many seconds. The instructions are cached on disk too, and a

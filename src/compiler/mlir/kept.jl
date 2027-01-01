@@ -62,13 +62,16 @@ function kept_order(l::Link)
     return strip, rows, columns
 end
 
-# What the tasks of a link use of the design: its buffer and its locks.
-struct KeptValues
+# What the tasks of a link use of the design: its buffer, its locks, and the channels that
+# receive and send, which have only names before the design is placed.
+struct KeptParts
     buffer::IR.Value
     space::IR.Value
     full::IR.Value
     # Always 0. To acquire 0 of a lock waits until it is 0.
     zero::IR.Value
+    recv::Union{String, PlacedChannel}
+    send::Union{String, PlacedChannel}
 end
 
 # The names that the links which keep what they are sent give to parts of the design. A FIFO of
@@ -109,16 +112,27 @@ function kept_design!(body::IR.Block, ctx, l::Link, memory_tile::IR.Value, shim_
         push!(body, core_drains_op(ctx, tile, core, "$(core)_pool"))
     end
     push!(body, route_op(ctx, "$(name)_send", ["$(kept_endpoint(to, worker))_dma" for (worker, _) in cores]))
-    return KeptValues(IR.result.((buffer, space, full, zero), 1)...)
+    return KeptParts(IR.result.((buffer, space, full, zero), 1)..., "$(name)_recv", "$(name)_send")
 end
 
-# The same values for a sequence `body` without its design (see `placed_op`).
-function placed_values!(body::IR.Block, ctx, l::Link)
-    index = IR.IndexType(; context = ctx)
-    ops = map((("kept", kept_buffer_type(ctx, l)), ("space", index), ("full", index), ("zero", index))) do (what, type)
-        push!(body, placed_op(ctx, "$(only(l.inputs).name)_$what", type))
+# The same of a placed design, whose buffers and locks are in `named` and whose runtime sequence is
+# `sequence`. Several links can be on one tile, so the channels are those of the tasks that use
+# the buffer.
+function placed_parts(named::Dict{String, IR.Operation}, sequence::IR.Operation, name::String)
+    value(part) = haskey(named, part) ? IR.result(named[part], 1) :
+        error("IRON: the runtime sequence uses \"$part\" of a memory tile, which the checkpointed design does not have")
+    buffer = value("$(name)_kept")
+    uses_buffer(op) = IR.name(op) == "aie.dma_bd" && IR.operand(op, 1) == buffer
+    tasks = [
+        op for op in only(only(sequence))
+            if IR.name(op) == "aiex.dma_configure_task" && any(block -> any(uses_buffer, block), only(op))
+    ]
+    channels = map((0, 1)) do direction # receive, send
+        i = findfirst(task -> Int(IR.getattr(task, "direction")) == direction, tasks)
+        i === nothing && error("IRON: the checkpointed design has no channel for the memory tile of \"$name\"")
+        PlacedChannel(IR.operand(tasks[i], 1), IR.getattr(tasks[i], "channel"), IR.getattr(tasks[i], "direction"))
     end
-    return KeptValues(IR.result.(ops, 1)...)
+    return KeptParts(buffer, value("$(name)_space"), value("$(name)_full"), value("$(name)_zero"), channels...)
 end
 
 # The one pattern of `patterns`, of `elements` of `T` that the cores take `repeat` times and the memory tile of
@@ -346,19 +360,19 @@ function kept_task(l::Link, way::Symbol, pieces::Vector{Tuple{Int, Int, Int, Boo
     return KeptTask(way === :recv ? :recv : :send, runs, chain)
 end
 
-# The operation of `task` on the memory tile of `l`.
-function kept_task_op(ctx, l::Link, values::KeptValues, task::KeptTask)
+# The operation of `task` on a memory tile that has `parts` for its link.
+function kept_task_op(ctx, parts::KeptParts, task::KeptTask)
     blocks = map(task.descriptors) do descriptor
         (; offset, elements, dims, acquire, release) = descriptor
         block = IR.Block(IR.Type[], IR.Location[])
-        number(n) = IR.result(push!(block, arith.constant(; value = i32(n, ctx), location = loc(ctx))), 1)
-        use_lock!(op, (lock, n)) = push!(block, op(ctx, getfield(values, lock), number(n)))
+        number(n) = IR.result(push!(block, constant_op(ctx, n)), 1)
+        use_lock!(op, (lock, n)) = push!(block, op(ctx, getfield(parts, lock), number(n)))
         acquire === nothing || use_lock!(acquire_lock_op, acquire)
-        push!(block, dma_bd_op(ctx, values.buffer, dims, elements; offset))
+        push!(block, dma_bd_op(ctx, parts.buffer, dims, elements; offset))
         release === nothing || use_lock!(release_lock_op, release)
         return block
     end
-    return dma_configure_task_for_op(ctx, "$(only(l.inputs).name)_$(task.way)", descriptor_chain(ctx, blocks); repeat = task.runs)
+    return dma_configure_task_op(ctx, getfield(parts, task.way), descriptor_chain(ctx, blocks); repeat = task.runs)
 end
 
 # The offset, length and `(size, stride)` dimensions of the descriptors that receive or send
