@@ -415,17 +415,18 @@ Base.unsafe_trunc(::Type{T}, x::Vec{N, S}) where {T <: Integer, N, S <: UnitFloa
 
 # --- functions built on exp ----------------------------------------------------------------
 
-# The limits of `exp2`: the sum of exponents that `exp2_scaled` makes for them has the bits
-# of zero and of infinity.
+# The limits of `exp2`: at them `exp2_scaled` adds up an exponent field of 0 and of 255, the
+# bits of zero and of infinity.
 const EXP2_RANGE = (-127.0f0, 128.0f0)
 
 """
     exp2(x::Vec{N,Float32}) -> Vec{N,Float32}
 
 Two to the power of each lane, as [`exp`](@ref Base.exp(::Vec{N, Float32}) where {N})
-computes it and as accurate: within a relative 1.2e-5 for `x` from -126 to 128. It is
-infinite from $(Int(EXP2_RANGE[2])) on and zero up to $(Int(EXP2_RANGE[1])), and between that and -126, where
-Julia's result is subnormal, a number below `floatmin(Float32)`.
+computes it: within a relative 1.2e-5 for `x` from -126 to 127.5, and 1.3e-5 from there up
+to 128. From 128 on it is infinite, and already for the last `Float32` before it. Up to -127
+it is zero. Between -127 and -126, where Julia's result is subnormal, it is some number below
+`floatmin(Float32)`. A NaN gives an unspecified number.
 """
 function Base.exp2(x::Vec{N, Float32}) where {N}
     none = zero(x)

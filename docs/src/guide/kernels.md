@@ -223,7 +223,7 @@ except for the sign of a zero.
 | `sqrt` | `x * inverse_sqrt(x)`, 5e-7; a NaN for a negative `x` | two multiply-accumulates with it |
 | `round`, `floor`, `ceil`, `trunc` | the rounding of the unit's adder, `(abs(x) + 2^23) - 2^23`, corrected by one; exact | as `Float32` |
 | `round(Int32, x)` and the like, `Vec{16,Int32}(x)`, `Vec{16,Float32}(n)` | the core compiler's conversion, lane after lane; exact | to and from `Int16`, 16 or 32 lanes |
-| `exp`, `exp2`, `exp10` | 1.2e-5 | one unit in the last place |
+| `exp`, `exp2`, `exp10` | 1.2e-5, `exp2` above 127.5 1.3e-5 | one unit in the last place |
 | `tanh`, `expm1` | 3e-6, 8e-6; `@fastmath tanh` within 5e-6 of the value | one unit in the last place |
 | `logistic` | within 5e-6 of the value, 1.5e-5 where it is small | one unit in the last place |
 | `log`, `log2`, `log10`, `log1p` | 3e-6 | one unit in the last place |
@@ -265,7 +265,9 @@ end
 
 Apart from these, it changes only the `tanh` of `Float32` lanes and of a single `Float32`,
 as the table above says. `IRON.logistic` and NNlib's activations are the same with and
-without it.
+without it. Under `@fuse` the macro comes second, and a function is applied to the `Float32`
+sums of the product: `@fuse @fastmath C .= tanh.(BFloat16.(A * B))` takes the approximation,
+and `tanh.(A * B)` the faster `tanh` of `Float32` lanes.
 
 Four things differ from the host:
 

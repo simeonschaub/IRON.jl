@@ -530,9 +530,15 @@ end
         @test lanewise(NNlib.tanh_fast, BFloat16, 32) == lanewise(tanh, BFloat16, 32)
         # `@fastmath` takes the instructions of the vector unit for these, two for 32 lanes,
         # and is nothing else for other functions and for numbers.
-        for f in (x -> @fastmath(tanh(x)), x -> @fastmath(exp(x)), x -> @fastmath(exp2(x))), N in (16, 32)
-            @test count(r"aievec.(tanh|exp2)", lanewise(f, BFloat16, N)) == N ÷ 16
+        for (f, op, steps) in (
+                    (x -> @fastmath(tanh(x)), "tanh", 0), (x -> @fastmath(exp2(x)), "exp2", 0),
+                    (x -> @fastmath(exp(x)), "exp2", 1),        # of the product with `log2(e)`
+                ), N in (16, 32)
+            ir = lanewise(f, BFloat16, N)
+            @test count("aievec.$op", ir) == count(r"aievec\.(tanh|exp2)", ir) == N ÷ 16
+            @test count("vector.fma", ir) == steps * N ÷ 16
         end
+        @test occursin("arith.constant 1.445310e+00 : bf16", lanewise(x -> @fastmath(exp(x)), BFloat16, 16))
         @test lanewise(x -> @fastmath(tanh(x)), Float32, 16) == lanewise(NNlib.tanh_fast, Float32, 16)
         for (T, N) in ((Float32, 16), (BFloat16, 16), (BFloat16, 32))
             @test lanewise(x -> @fastmath(max(x^2 + 2x, 1)), T, N) == lanewise(x -> max(x^2 + 2x, 1), T, N)

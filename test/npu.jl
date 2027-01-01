@@ -519,6 +519,15 @@ if npu_present()
                 got = reduce(vcat, only(on_lanes(((x, y) -> f(x),), N, part, part)) for part in map(collect, Iterators.partition(x, 1024)))
                 @test all(abs(g / exact(big(v)) - 1) < error for (g, v) in zip(got, x) if low < abs(v) <= limit)
             end
+            x = repeat(BFloat16[0, -0.0, 1.0f-39, -1.0f-39, 89, 128, 200, Inf, -126, -127, -128, -200, 1.0f20, -Inf, NaN, -NaN], 2)
+            for N in (16, 32)
+                t, e, p = on_lanes(((x, y) -> @fastmath(tanh(x)), (x, y) -> @fastmath(exp(x)), (x, y) -> @fastmath(exp2(x))), N, x, x)
+                @test t[1:4] == x[1:4] && all(==(1), t[[5:8; 13]]) && all(==(-1), t[[9:12; 14]])
+                @test all(v -> prevfloat(one(BFloat16)) <= v <= 1, [e[1:4]; p[1:4]])
+                @test all(==(Inf), [e[[5:8; 13]]; p[[6:8; 13]]]) && iszero(e[14]) && iszero(p[14])
+                @test all(v -> 0 <= v < floatmin(Float32), [e[9:12]; p[9:12]])
+                @test all(isnan, [t[15:16]; e[15:16]; p[15:16]])
+            end
             x = BFloat16[0, -0.0, Inf, -Inf, NaN, 1.0f-39, -1.0f-39, -1, 1, 200, -200, 2, 2, 2, 2, 2]
             fs = ((x, y) -> log(x), (x, y) -> tanh(x), (x, y) -> IRON.logistic(x), (x, y) -> exp(x))
             got = on_lanes(fs, 16, x, x; stack_size = 12288)
@@ -558,6 +567,10 @@ if npu_present()
             t = clamp.(0.3f0 .* e, -37.75f0, 38.0f0)
             got = on_lanes(((x, y) -> exp2(x), (x, y) -> exp10(y)), 16, e, t)
             @test relative(got[1], exp2, e) < 1.2e-5 && relative(got[2], exp10, t) < 1.2e-5
+            # Next to 128 the distance to the nearest integer loses a bit.
+            e = Float32[range(127.5f0, prevfloat(128.0f0, 2); length = 510); prevfloat(128.0f0); 128]
+            got = only(on_lanes(((x, y) -> exp2(x),), 16, e, e))
+            @test relative(got[1:510], exp2, e[1:510]) < 1.3e-5 && all(==(Inf), got[511:512])
             p = Float32[10.0f0^(28 * rand(r) - 14) * rand(r, (-1, 1)) for _ in 1:512]
             q = reverse(p)
             got = on_lanes(((x, y) -> x * y, (x, y) -> x^2, (x, y) -> inv(x), (x, y) -> x / y), 16, p, q)

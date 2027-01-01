@@ -198,6 +198,10 @@ end
     fused, _, arguments = IRON.fuse(lazy(*, lazy(+, p, bias), BFloat16(0.5)))
     @test fused === Fused{Apply{typeof(*), Tuple{Apply{typeof(+), Tuple{Product, Argument{1}}}, Scalar{2, BFloat16}}}, 2}()
     @test arguments[1] === bias && arguments[2] === BFloat16(0.5)
+    # `@fastmath` under `@fuse` reaches the function that is fused.
+    c = host_array(BFloat16, 64, 256)
+    @test only(collected_ops(() -> @fuse @fastmath c .= tanh.(BFloat16.(A * B)))).fused ===
+        Fused{Apply{typeof(Base.FastMath.tanh_fast), Tuple{Apply{Type{BFloat16}, Tuple{Product}}}}, 0}()
     @test IRON.fuse(lazy(*, lazy(+, p, bias), BFloat16(2)))[1] === fused
     @test IRON.node_type(Scalar{1, BFloat16}, Float32, BFloat16) === Vec{16, BFloat16}
     # Numbers of other types are compiled in.

@@ -84,10 +84,10 @@ Base.acosh(::Vec{N, Float32}) where {N}
 Base.atanh(::Vec{N, Float32}) where {N}
 Base.tanh(::Vec{N, Float32}) where {N}
 Base.FastMath.tanh_fast(::Vec{N, Float32}) where {N}
+Base.FastMath.tanh_fast(::IRON.ShortLanes)
 IRON.logistic
 IRON.erf
 IRON.erfc
-Base.FastMath.tanh_fast(::IRON.ShortLanes)
 ```
 
 ## Small matrices
