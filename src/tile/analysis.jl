@@ -646,6 +646,23 @@ function untyped_call(ir::RegionIR.IR)
     return found
 end
 
+# A number that is an `Int32` or an `Int`, also one that a loop carries: no core has a place for it.
+function check_types(@nospecialize(f), ir::RegionIR.IR)
+    RegionIR.walk(ir) do op
+        carried = (v for r in RegionIR.regions(ir, op) for v in RegionIR.arguments(ir, r))
+        for v in Iterators.flatten((RegionIR.results(ir, op), carried))
+            T = RegionIR.type(ir, v)
+            T isa Union && T <: Number && throw(
+                KernelError(
+                    "a value of the tile kernel `$(latest_string(f))` is not of one type but a `$T` ($(kernel_line(ir, op))): give a variable the \
+                    same type in every iteration of a loop and on both sides of a condition, as in `c ? nt.bid(2) : Int32(1)`"
+                )
+            )
+        end
+    end
+    return nothing
+end
+
 # A `try` in the code of a kernel, which a core cannot run, by the line of the
 # kernel and the function that it calls there: a function of the host, such as
 # `println`, is known by its `try`.
@@ -788,6 +805,7 @@ function tile_kernel_ir(@nospecialize(f), @nospecialize(argtypes); splice = noth
         RegionIR.julia_info(ir).valid_worlds = CC.WorldRange(world, world)
         splice(ir)
     end
+    check_types(f, ir)
     check_try(f, ir)
     check_region_owners(ir, (ir, op) -> " ($(kernel_line(ir, op)))")
     RegionIR.batch!(ir) do
@@ -1081,10 +1099,10 @@ function launch_value_of(env::LaunchValues, v::RegionIR.Value)
         axis, len = (constant_operand(ir, RegionIR.operand(ir, op, o)) for o in (:axis, :length))
         return get(overlaps, (arg, axis, len), 0)
     elseif k == k"nputile.bid"
-        return evaluate_affine(dealt_sum(env, GridAxis(constant_operand(ir, RegionIR.operand(ir, op, :axis)))), env.point)
+        return Int32(evaluate_affine(dealt_sum(env, GridAxis(constant_operand(ir, RegionIR.operand(ir, op, :axis)))), env.point))
     elseif k == k"nputile.num_blocks"
         axis = constant_operand(ir, RegionIR.operand(ir, op, :axis))
-        return axis <= length(env.grid) ? env.grid[axis] : 1
+        return Int32(axis <= length(env.grid) ? env.grid[axis] : 1)
     elseif k == k"julia.pi" || k == k"julia.value"
         return launch_value(env, RegionIR.operand(ir, op, :value))
     elseif k == k"core.if"
@@ -1391,6 +1409,13 @@ function plan_launch(kernel::TileKernel; sizes, grid, integers = (), reach = gri
     length(integers) == length(kernel.integers) ||
         throw(KernelError("the tile kernel `$name` has $(length(kernel.integers)) integer arguments, and $(length(integers)) are given"))
     (!isempty(grid) && all(>=(1), grid)) || throw(KernelError("a grid has at least one point along every axis; got $grid"))
+    large = findfirst(s -> any(>(typemax(Int32)), s), sizes)
+    large === nothing || throw(
+        KernelError(
+            "the tile kernel `$name` is given an array of size $(sizes[large]): a dimension has at most $(typemax(Int32)) elements, \
+            as grid numbers and tile counts are `Int32`s"
+        )
+    )
     kernel.axes <= length(grid) || throw(
         KernelError("the tile kernel `$name` uses axis $(kernel.axes) of the grid, and the grid $grid has $(length(grid))")
     )

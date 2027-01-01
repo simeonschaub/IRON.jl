@@ -248,8 +248,8 @@ function compiled_tile_design(kernels::Vector{TileKernel}; options::TileOptions,
         divisions = e isa ToolFailure && occursin(LONG_DIVISION, e.message) ? unique!(reduce(vcat, map(long_divisions, kernels))) : String[]
         isempty(divisions) || throw(
             KernelError(
-                "a core has no division of 64-bit integers, and one of those at $(join(divisions, ", ")) needs it. Convert \
-                both sides, as in `cld(n % Int32, d % Int32)`"
+                "a core has no division of 64-bit integers, and one of those at $(join(divisions, ", ")) needs it. Divide \
+                `Int32`s, as in `mod1(nt.bid(2), H % Int32)` for an integer argument `H`, or `cld(n, Int32(3))` for a literal"
             )
         )
         e isa Union{ProgramOverflow, StackShortfall} || rethrow()

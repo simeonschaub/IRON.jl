@@ -74,41 +74,45 @@ IRON.@device_code_structured grid = (32,) dense!(y, W, x, T)
 ```text
 tile kernel `dense!`:
 IR ^1(%1::typeof(IRON.kernel_entry), %2::typeof(dense!), %3::IRON.NPUTile.TileArray{Int32, 2}, %4::IRON.NPUTile.TileArray{Int8, 2}, %5::IRON.NPUTile.TileArray{Int8, 2}, %6::IRON.NPUTile.Constant{Tuple{Int64, Int64, Int64}, (32, 8, 64)}) {
-  %16 = nputile.bid 1 :: Int64
-  %17 = nputile.load %5, 1, %16 {shape = (64, 8), step = (64, 8), padding = IRON.NPUTile.PaddingMode.Zero, edge = (:pad, :pad)} :: Tile{Int8, Tuple{64, 8}}
-  %18 = nputile.size %4, 1 :: Int64
-  %19 = julia.call Base.checked_sdiv_int, %18, 32 :: Int64
-  %20 = julia.call Base.slt_int, 0, %18 :: Bool
-  %21 = julia.call Base.:(===), %20, true :: Bool
+  %16 = nputile.bid 1 :: Int32
+  %17 = julia.call Core.sext_int, Core.Int64, %16 :: Int64
+  %18 = nputile.load %5, 1, %17 {shape = (64, 8), step = (64, 8), padding = IRON.PaddingMode.Zero, edge = (:pad, :pad), hold = 0} :: Tile{Int8, Tuple{64, 8}}
+  %19 = nputile.size %4, 1 :: Int64
+  %20 = julia.call Base.checked_sdiv_int, %19, 32 :: Int64
+  %21 = julia.call Base.slt_int, 0, %19 :: Bool
+  %22 = julia.call Base.:(===), %21, true :: Bool
   ...                                              (6 more operations of `cld`)
-  %28 = julia.call Base.add_int, %19, %27 :: Int64
-  %29 = julia.call Base.sle_int, 1, %28 :: Bool
-  #41: %7 = core.if %29 :: Int64 {
+  %29 = julia.call Base.add_int, %20, %28 :: Int64
+  %30 = julia.call Base.trunc_int, Int32, %29 :: Int32
+  %31 = julia.call Core.sext_int, Core.Int64, %30 :: Int64
+  %32 = julia.call Base.sle_int, 1, %31 :: Bool
+  #45: %7 = core.if %32 :: Int64 {
     ^16:
-      core.yield %28
+      core.yield %31
   } {
     ^17:
       core.yield 0
   }
-  %30 = julia.call Base.slt_int, %7, 1 :: Bool
-  #44: %8 = core.if %30 :: Bool {
+  %33 = julia.call Base.slt_int, %7, 1 :: Bool
+  #48: %8 = core.if %33 :: Bool {
     ^18:
       core.yield true
   } {
     ^19:
       core.yield false
   }
-  %31 = julia.call Base.not_int, %8 :: Bool
-  #47: core.if %31 {
+  %34 = julia.call Base.not_int, %8 :: Bool
+  #51: core.if %34 {
     ^20:
-      #58: scf.for 0, %7, 1 {inclusive = false} {
+      #62: scf.for 0, %7, 1 {inclusive = false} {
         ^27(%11::Int64):
-          %41 = julia.call Core.Intrinsics.add_int, %11, 1 :: Int64
-          %32 = nputile.load %4, %41, 1 {shape = (32, 64), step = (32, 64), padding = IRON.NPUTile.PaddingMode.Zero, edge = (:pad, :pad)} :: Tile{Int8, Tuple{32, 64}}
-          %33 = nputile.tile 0 :: Tile{Int32, Tuple{32, 8}}
-          %34 = nputile.copy %33 :: Tile{Int32, Tuple{32, 8}}
-          %35 = nputile.mac %32, %17, %34 {coded = nothing} :: Tile{Int32, Tuple{32, 8}}
-          nputile.store %3, %35, %41, %16 {step = (32, 8), edge = (:pad, :pad)}
+          %45 = julia.call Core.Intrinsics.add_int, %11, 1 :: Int64
+          %35 = nputile.load %4, %45, 1 {shape = (32, 64), step = (32, 64), padding = IRON.PaddingMode.Zero, edge = (:pad, :pad), hold = 0} :: Tile{Int8, Tuple{32, 64}}
+          %36 = nputile.tile 0 :: Tile{Int32, Tuple{32, 8}}
+          %37 = nputile.copy %36 :: Tile{Int32, Tuple{32, 8}}
+          %38 = nputile.mac %35, %18, %37 {coded = nothing} :: Tile{Int32, Tuple{32, 8}}
+          %39 = julia.call Core.sext_int, Core.Int64, %16 :: Int64
+          nputile.store %3, %38, %45, %39 {step = (32, 8), edge = (:pad, :pad), overlap = false}
           core.yield
       }
       core.yield
@@ -128,9 +132,12 @@ What to see here:
 - **The tile operations.** `nt.bid`, `nt.load` and `nt.store` are
   `nputile.bid`, `nputile.load` and `nputile.store`. `zeros` is
   `nputile.tile 0`, and `muladd` is `nputile.mac`, a multiply-accumulate.
-- **Julia's own code.** `nt.num_tiles` is `cld(size(W, 1), 32)`, and the
-  operations `%19` to `%28` are how Julia computes `cld`. The odd
-  `%20 === true` is part of that code as Julia types it. So are the two
+- **The integers.** `nt.bid` and `nt.num_tiles` are `Int32`s. The index of a
+  load or store is an `Int`, and `Core.sext_int` converts to it. The host
+  computes the indices, so a core does nothing for that.
+- **Julia's own code.** `nt.num_tiles` is `cld(size(W, 1), 32) % Int32`, and
+  the operations `%20` to `%29` are how Julia computes `cld`. The odd
+  `%21 === true` is part of that code as Julia types it. So are the two
   `core.if`s before the loop: `%7` is the last value of the range `1:n`, or 0
   for an empty range, and `if c then true else false` is how Julia's `for`
   asks whether the range is empty. IRON does not tidy this up, because none
@@ -138,12 +145,12 @@ What to see here:
   host knows when the launch starts.
 - **The loop.** Julia's `for i in 1:n` includes its last value. `scf.for`
   runs from 0 up to but not including `%7`, and the body adds 1 to get `i`
-  (`%41`). RegionIR writes the loop this way because an exclusive bound of
+  (`%45`). RegionIR writes the loop this way because an exclusive bound of
   `n + 1` could overflow, and a count from 0 cannot.
 - **Values, not buffers.** `muladd(w, xs, c)` returns a new tile and leaves
   `c` as it is, so the IR first copies `c` (`nputile.copy`) and then adds
   the product to the copy. The copy costs nothing here. A later step sees
-  that `%33` is not used again, and makes `%34` the same memory. A core
+  that `%36` is not used again, and makes `%37` the same memory. A core
   copies only if the original is used afterwards. `nt.insert` and
   `nt.extract` work the same way: they are values in the IR and work in
   place where they can.
@@ -169,6 +176,7 @@ tile kernel `dense!` on the grid (32,):
   the grid is dealt to 8 columns of 4 cores, 1 rounds each
   a core: 7232 of 65536 bytes of memory (7168 for its streams, 0 for 0 tiles it keeps, 64 for the header) and 16384 of stack, or 58048 if its code needs more
   a core is sent 2 values with the header of a stage
+  the tile of 32x8 of Int32 made at dense.jl:10 is filled, 1024 bytes
 ```
 
 - `t1` is the counter of the first loop, from 0. The index of `W` is
@@ -190,7 +198,7 @@ IRON.@device_code_design grid = (32,) dense!(y, W, x, T)     # the cores and FIF
 IRON.@device_code_sequence grid = (32,) dense!(y, W, x, T)   # the transfers of this launch; builds the design
 ```
 
-The design has 4400 lines for this kernel. Its structure, for the first
+The design has 8500 lines for this kernel. Its structure, for the first
 column of the array:
 
 ```text
@@ -210,7 +218,7 @@ Every core runs the same program. This is the first one, with most lines
 left out:
 
 ```text
-%81 = "aie.core"(%0) <{stack_size = 58048 : i32}> ({
+%81 = "aie.core"(%0) <{stack_size = 16384 : i32}> ({
   ...
   scf.for %arg0 = %c0 to %c9223372036854775807 step %c1 {          // forever: one launch after the other
     %144 = "aie.objectfifo.acquire"() <{objFifo_name = @own1_1, port = 1 : i32}> : () -> memref<512xi8>

@@ -81,8 +81,8 @@ end
 
 # --- what stays a call through inference ---------------------------------------------
 
-@intrinsic block_id(axis::Int)::Int
-@intrinsic block_count(axis::Int)::Int
+@intrinsic block_id(axis::Int)::Int32
+@intrinsic block_count(axis::Int)::Int32
 @intrinsic array_size(a::TileArray, axis::Int)::Int
 
 """
@@ -195,7 +195,7 @@ Base.showerror(io::IO, e::HostCall) = print(
 )
 
 """
-    nt.bid(axis) -> Int
+    nt.bid(axis) -> Int32
 
 The index of the grid point a tile kernel computes along `axis` of the grid,
 from 1.
@@ -210,7 +210,7 @@ bid(axis::Integer) = throw(HostCall("nt.bid"))
 Base.Experimental.@overlay IRONMethodTable @inline bid(axis::Integer) = block_id(Int(axis))
 
 """
-    nt.num_blocks(axis) -> Int
+    nt.num_blocks(axis) -> Int32
 
 The extent of the grid of a launch along `axis`. It is known when a launch
 starts: it may be a loop bound, or anything computed from one.
@@ -222,11 +222,11 @@ Base.Experimental.@overlay IRONMethodTable @inline num_blocks(axis::Integer) = b
 @inline Base.size(a::TileArray{T, N}) where {T, N} = ntuple(d -> array_size(a, d), Val(N))
 
 """
-    nt.num_tiles(A, axis, shape) -> Int
+    nt.num_tiles(A, axis, shape) -> Int32
 
 The tiles of `shape` along `axis` of `A`: `cld(size(A, axis), shape[axis])`.
 """
-@inline num_tiles(a::TileArray, axis::Integer, shape::Tuple) = cld(size(a, axis), shape[axis])
+@inline num_tiles(a, axis::Integer, shape::Tuple) = cld(size(a, axis), shape[axis]) % Int32
 
 @inline tile_index(index::Integer) = (Int(index),)
 @inline tile_index(index::Tuple) = map(Int, index)
@@ -1109,7 +1109,7 @@ ruled_type(::Type{T}, ::Type{U}, rest::Type...) where {T, U} = same_kind(T, U) ?
 # A core cannot throw, so an integer that is computed, as from `nt.bid`, keeps its low bits. A
 # constant is no different here, so one that does not fit is not found either.
 @inline scalar_as(::Type{U}, x::Int64) where {U <: CoreInteger} = x % U
-@inline scalar_as(::Type{U}, x::Int32) where {U <: Union{Int8, UInt8, Int16, UInt16}} = x % U
+@inline scalar_as(::Type{U}, x::Int32) where {U <: Union{Int8, UInt8, Int16, UInt16, UInt32}} = x % U
 @inline scalar_as(::Type{BFloat16}, x::Float32) = Splat{BFloat16, Float32}(x)
 @inline scalar_as(::Type{BFloat16}, x::Float64) = Splat{BFloat16, Float32}(Float32(x))
 @inline scalar_as(::Type{Float32}, x::BFloat16) = Splat{Float32, BFloat16}(x)

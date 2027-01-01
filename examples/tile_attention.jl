@@ -60,7 +60,7 @@ end
 # The parts of head `h` in `block`, a tile that is a column of the cache: the
 # keys, a row each, the values, a column each, and what is added to the scores
 # of each key. `tiles` starts with `(d, tn, kb, heads)`. Nothing is copied.
-@inline function cached(block::Tile, h::Int, tiles)
+@inline function cached(block::Tile, h::Integer, tiles)
     d, _, kb, heads = tiles
     dh = d ÷ heads
     flat = reshape(block, length(block))

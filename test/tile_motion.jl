@@ -392,12 +392,13 @@ end
         count_loads(ir) = (n = Ref(0); RegionIR.walk(op -> n[] += RegionIR.kind(ir, op) == RegionIR.Kind(:nputile, :load), ir); n[])
         code(change; distinct = true) = IRON.tile_kernel_ir(MovedLoads.twice!, Tuple{A(2), A(2), C(change), tiles}; distinct)
         ir = code(false)
-        @test count_loads(ir) == 3 && RegionIR.dce!(ir).ops == 1 && count_loads(ir) == 2
-        @test RegionIR.cse!(ir) == 1 && count_loads(ir) == 1
+        # Each of the two takes what computes the index of the load along.
+        left(pass!, ir) = (pass!(ir); count_loads(ir))
+        @test count_loads(ir) == 3 && left(RegionIR.dce!, ir) == 2 && left(RegionIR.cse!, ir) == 1
         ir = code(true)
-        @test RegionIR.dce!(ir).ops == 1 && RegionIR.cse!(ir) == 0 && count_loads(ir) == 2
+        @test left(RegionIR.dce!, ir) == 2 && left(RegionIR.cse!, ir) == 2
         ir = code(false; distinct = false)
-        @test RegionIR.dce!(ir).ops == 0 && RegionIR.cse!(ir) == 0 && count_loads(ir) == 3
+        @test left(RegionIR.dce!, ir) == 3 && left(RegionIR.cse!, ir) == 3
         # The kernel as it is compiled keeps the three loads: three transfers.
         @test length(IRON.tile_kernel(MovedLoads.twice!, Tuple{A(2), A(2), C(false), tiles}).accesses) == 4
     end

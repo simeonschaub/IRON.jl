@@ -265,7 +265,6 @@ Base.ndims(::Type{<:TransposedArray}) = 2
 Base.ndims(::TransposedArray) = 2
 @inline Base.size(a::TransposedArray) = reverse(size(a.parent))
 @inline Base.size(a::TransposedArray, d::Integer) = size(a)[d]
-@inline num_tiles(a::TransposedArray, axis::Integer, shape::Tuple) = cld(size(a, axis), shape[axis])
 
 @inline turned_edge(edge) = edge
 @inline turned_edge(edge::Tuple) = reverse(edge)

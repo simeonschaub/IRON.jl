@@ -4,7 +4,7 @@
 # intrinsics of `language.jl` in it become these operations (`convert_calls!`).
 # The rest of the kernel stays in the `julia` dialect: code for a core.
 #
-#     %5 = nputile.bid 1 :: Int
+#     %5 = nputile.bid 1 :: Int32
 #     %9 = nputile.load %3, 1, %5 {shape = (128, 4), step = (128, 4), padding = Zero} :: Tile{BFloat16, Tuple{128, 4}}
 #     %12 = nputile.size %2, 1 :: Int
 #     ...
@@ -317,13 +317,13 @@ function split_dealt_axes!(ir::RegionIR.IR)
     axes > 2 || return ir
     start = first(RegionIR.ops(ir, RegionIR.ROOT))
     at, loc = RegionIR.before(start), RegionIR.location(ir, start)
-    points = Any[RegionIR.result(ir, RegionIR.insert!(ir, at, k"nputile.num_blocks", RegionIR.Literal(axis); types = (Int,), loc)) for axis in 2:(axes - 1)]
-    before = Any[RegionIR.Literal(1)]
+    points = Any[RegionIR.result(ir, RegionIR.insert!(ir, at, k"nputile.num_blocks", RegionIR.Literal(axis); types = (Int32,), loc)) for axis in 2:(axes - 1)]
+    before = Any[RegionIR.Literal(Int32(1))]
     b = RegionIR.Builder(ir, at; loc)
     for n in points
-        push!(before, length(before) == 1 ? n : call!(b, Core.Intrinsics.mul_int, Int, before[end], n))
+        push!(before, length(before) == 1 ? n : call!(b, Core.Intrinsics.mul_int, Int32, before[end], n))
     end
-    push!(points, RegionIR.Literal(0))
+    push!(points, RegionIR.Literal(Int32(0)))
     for op in bids
         axis = RegionIR.operand(ir, op, :axis)
         n = constant_operand(ir, axis) - 1

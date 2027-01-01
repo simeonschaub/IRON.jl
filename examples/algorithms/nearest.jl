@@ -37,7 +37,7 @@ function nearest!(distance, index, q, p, tiles)
     # the constant that a tile of infinities becomes.
     best = fill(floatmax(Float32), tq, 1)
     where = zeros(Int32, tq, 1)
-    for i in 1:nt.num_tiles(p, 2, (k, tp))
+    for i in 1i32:nt.num_tiles(p, 2, (k, tp))
         dist = muladd(qs, nt.load(p, (1, i), (k, tp)), zeros(Float32, tq, tp))
         # The closest of this tile of points, against the best so far.
         closest, at = findmin(dist; dims = 2)

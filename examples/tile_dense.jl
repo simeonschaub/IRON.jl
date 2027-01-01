@@ -18,6 +18,7 @@
 
 using IRON
 import IRON.NPUTile as nt
+using GPUToolbox: i32
 using BFloat16s: BFloat16
 
 # The lanes of a vector of the cores.
@@ -128,7 +129,7 @@ function dense!(y, wb, x, pre::P, f::F, tiles, options...) where {P, F}
     tm, tn, K = tiles
     i = nt.bid(1)
     w, bias = unpack(nt.load(wb, (1, i), (tm * K + tm, 1)), tm, K)
-    for j in 1:nt.num_tiles(x, 2, (K, tn))
+    for j in 1i32:nt.num_tiles(x, 2, (K, tn))
         xs = pre(nt.load(x, (1, j), (K, tn)))
         nt.store(y, (i, j), f(muladd(w, xs, zeros(Float32, tm, tn)), bias, options...))
     end
@@ -180,7 +181,7 @@ the same kernel.
 function dense_parts!(y, wb, x, r, f::F, parts::Int, tiles) where {F}
     tm, tn, Kp, M = tiles
     i = nt.bid(1)
-    for j in 1:nt.num_tiles(x, 2, (Kp, tn))
+    for j in 1i32:nt.num_tiles(x, 2, (Kp, tn))
         residual = nt.extract(nt.load(r, (1, j), (M, tn)), (i, 1), (tm, tn); step = (tm, tn))
         sums = zeros(Float32, tm, tn)
         for p in 1:parts
@@ -209,7 +210,7 @@ function dense_columns_parts!(y, wb, x, r, f::F, parts::Int, tiles) where {F}
     sums = zeros(Float32, tm, tn * (M ÷ tm))
     for p in 1:parts
         xs = nt.load(x, (p, j), (Kp, tn))
-        for i in 1:nt.num_tiles(y, 1, (tm, tn))
+        for i in 1i32:nt.num_tiles(y, 1, (tm, tn))
             w, bias = unpack(nt.load(wb, (1, (p - 1) * (M ÷ tm) + i), (tm * Kp + tm, 1)), tm, Kp)
             # The sums of this tile of rows are a part of `sums`, which a core
             # adds to where it is.
@@ -217,7 +218,7 @@ function dense_columns_parts!(y, wb, x, r, f::F, parts::Int, tiles) where {F}
             sums = nt.insert(sums, (1, i), part .+ Float32.(bias))
         end
     end
-    for i in 1:nt.num_tiles(y, 1, (tm, tn))
+    for i in 1i32:nt.num_tiles(y, 1, (tm, tn))
         nt.store(y, (i, j), f(nt.extract(sums, (1, i), (tm, tn)), nt.extract(residual, (i, 1), (tm, tn); step = (tm, tn))))
     end
     return nothing

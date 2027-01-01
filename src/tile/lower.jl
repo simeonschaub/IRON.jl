@@ -1423,15 +1423,16 @@ point with index `bid1` along the first axis and number `bid2` among the points 
 all others (`nt.bid(2)` in a kernel with two axes), in the program of a core: `words` holds the header of the stage,
 the handles are those of the core's streams, and `pool` the buffers of the core.
 """
-@intrinsic kernel_body!(key::Val, bid1::Int, bid2::Int, words::Tile, own::FifoHandle, shared::FifoHandle, out::FifoHandle, pool::Tile...)::Nothing
+@intrinsic kernel_body!(key::Val, bid1::Int32, bid2::Int32, words::Tile, own::FifoHandle, shared::FifoHandle, out::FifoHandle, pool::Tile...)::Nothing
 
 # One stage of a launch on a core: the rounds of its kernel.
 @inline function run_stage!(key::Val, words::Tile{Int32}, own, shared, out, pool::Vararg{Tile, P}) where {P}
     rounds = Int(words[2])
-    first1, step1 = Int(words[3]), Int(words[4])
-    first2, step2 = Int(words[5]), Int(words[6])
+    first1, step1 = words[3], words[4]
+    first2, step2 = words[5], words[6]
     for round in 0:(rounds - 1)
-        kernel_body!(key, first1 + round * step1, first2 + round * step2, words, own, shared, out, pool...)
+        n = round % Int32
+        kernel_body!(key, first1 + n * step1, first2 + n * step2, words, own, shared, out, pool...)
     end
     return nothing
 end
@@ -1648,12 +1649,13 @@ end
 
 # The index along an axis of the point with number `n` of all axes past the first. `before` is the number
 # of points of the axes between the first and this one: 1 for the second axis, which then needs no division.
-# `points` is the extent of this axis, or 0 for the last axis, which needs no remainder. A core divides by a function, which is shorter for 32 bits without signs than for an `Int`.
-@inline function dealt_point(n::Int, before::Int, points::Int)
-    along = before == 1 ? n - 1 : whole_times(n - 1, before)
-    return points == 0 ? along + 1 : along - whole_times(along, points) * points + 1
+# `points` is the extent of this axis, or 0 for the last axis, which needs no remainder. None of these is
+# negative, and a core divides faster without signs.
+@inline function dealt_point(n::Int32, before::Int32, points::Int32)
+    along = before == 1 ? n - Int32(1) : whole_times(n - Int32(1), before)
+    return points == 0 ? along + Int32(1) : along - whole_times(along, points) * points + Int32(1)
 end
-@inline whole_times(n::Int, d::Int) = Core.Intrinsics.udiv_int(n % UInt32, d % UInt32) % Int
+@inline whole_times(n::Int32, d::Int32) = Core.Intrinsics.udiv_int(n, d)
 
 function emit_tile_op!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
     em = emitted_plan(kc)
@@ -1665,9 +1667,9 @@ function emit_tile_op!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
     if k == k"nputile.bid"
         axis = constant_operand(ir, RegionIR.operand(ir, op, :axis))
         # Without `before` and `points`, a kernel has two axes at most (see `split_dealt_axes!`).
-        parts = Any[(c = constant_operand(ir, o); c === nothing ? Int => lookup!(kc, block, o) : c) for o in RegionIR.operands(ir, op, :points)]
-        kc.values[RegionIR.result(ir, op)] = isempty(parts) ? em.bids[axis == 1 ? 1 : 2] :
-            emit_helper!(kc, block, dealt_point, Int => em.bids[2], parts...)
+        parts = Any[(c = constant_operand(ir, o); c === nothing ? Int32 => lookup!(kc, block, o) : c) for o in RegionIR.operands(ir, op, :points)]
+        n = isempty(parts) ? em.bids[axis == 1 ? 1 : 2] : emit_helper!(kc, block, dealt_point, Int32 => em.bids[2], parts...)
+        kc.values[RegionIR.result(ir, op)] = n
     elseif k == k"nputile.load"
         how = plan.loads[op]
         v = RegionIR.result(ir, op)

@@ -78,7 +78,7 @@ maximum(abs.(Float32.(Array(y)) .- expected)) / maximum(abs.(expected))   # abou
 What the pieces mean:
 
 - `IRON.NPUTile`, used as `nt`, has what a kernel is written with.
-- `nt.bid(axis)` is the grid point that this run of the kernel computes.
+- `nt.bid(axis)` is the grid point that this run of the kernel computes, an `Int32`.
 - `nt.load(A, index, shape)` is tile number `index` of the array `A` cut
   into tiles of `shape`. `nt.store(A, index, tile)` writes one.
   `nt.num_tiles(A, d, shape)` is the number of tiles along dimension `d`.
@@ -192,8 +192,7 @@ and arithmetic on those. An `nt.bid` past the first may also be divided by such 
 as with `cld(nt.bid(2), H)` and `mod1(nt.bid(2), H)`, or `fld(nt.bid(2) - 1, H)` and
 `mod(nt.bid(2) - 1, H)`: the launch then sees the points of that axis as those of
 several, so the extent has to be a multiple of `H`, and of two divisors one a multiple
-of the other. A core that also computes with such a number divides `Int32`s, as in
-`cld(nt.bid(2) % Int32, H % Int32)`: it cannot divide 64-bit integers. Anything else is an error that names the line:
+of the other. Anything else is an error that names the line:
 
 ```text
 IRON: the tile kernel `squared_index!` cannot be compiled:
@@ -202,6 +201,25 @@ IRON: the tile kernel `squared_index!` cannot be compiled:
     product of two values that both vary, (nt.bid(1)) * (nt.bid(1)).
 ```
 
+**Integers.** `nt.bid`, `nt.num_blocks` and `nt.num_tiles` are `Int32`s, as in cuTile.jl. An index may
+be of any integer type, but a core computes best in 32 bits, and cannot divide most 64-bit integers.
+GPUToolbox.jl, a package to add, has a suffix for literals of `Int32`; `Int32(1)` is the same as `1i32`:
+
+```julia
+using GPUToolbox: i32
+
+head = mod1(nt.bid(2), H % Int32)              # `H` is an integer argument
+odd = (nt.bid(2) - 1i32) % 2i32 == 0i32
+```
+
+A plain literal makes an `Int` of an `nt.bid`. A core can still divide an `nt.bid`, and a sum of one and
+plain literals, by a plain literal, as in `(nt.bid(2) - 1) % 7`, but not a product such as
+`nt.bid(2) * 3`. With `Int32` literals it can always divide.
+
+A variable has one type in all iterations of a loop and on both sides of a condition, as in
+`ifelse(c, nt.bid(2), 1i32)`. A function of your own that takes an `nt.bid` takes an `Integer`, not an
+`Int`, and `nt.bid(1) === 1` is always false: compare with `==`.
+
 A `for j in a:b` with loads or stores may start and end at values that are known when
 the launch starts, and at values computed from these, from the counters of such loops around
 it, and from `nt.bid(2)` and the later axes of the grid, so a product with a lower triangular
@@ -209,9 +227,9 @@ it, and from `nt.bid(2)` and the later axes of the grid, so a product with a low
 
 ```julia
 j = 4 * (nt.bid(2) - 1) + nt.bid(1)            # the columns of `B` and `C`
-for i in 1:nt.num_tiles(L, 1, (32, 32))
+for i in 1i32:nt.num_tiles(L, 1, (32, 32))
     sums = zeros(Float32, 32, 16)
-    for k in 1:i
+    for k in 1i32:i
         sums = muladd(nt.load(L, (i, k), (32, 32)), nt.load(B, (k, j), (32, 16)), sums)
     end
     nt.store(C, (i, j), sums)
@@ -221,7 +239,7 @@ end
 The start has to be a sum of multiples of the counters and `nt.bid`s, as in `i:K`; the end may be
 any number that is computed with integers from the same values, such as `min(K, 2i)`. An `if` with
 loads or stores may depend on them, too. The cores compute an end that depends on a counter or an
-`nt.bid`, and can divide by a number of the launch only in 32 bits: `cld(i % Int32, d % Int32)`.
+`nt.bid`.
 
 The bounds of such a loop must not depend on `nt.bid(1)`: the points along the first axis are
 those of the four cores of a column, which take their tiles together. Run the iterations of the
@@ -395,7 +413,7 @@ function dense_bias_once!(y, W, x, b, tiles)
     j = nt.bid(1)
     xs = nt.load(x, (1, j), (K, tn))
     bias = nt.load(b, (1,), (M,))                 # all of b, once
-    for i in 1:nt.num_tiles(W, 1, (tm, K))
+    for i in 1i32:nt.num_tiles(W, 1, (tm, K))
         w = nt.load(W, (i, 1), (tm, K))
         acc = muladd(w, xs, zeros(Float32, tm, tn))
         nt.store(y, (i, j), BFloat16.(relu.(acc .+ Float32.(nt.extract(bias, (i,), (tm,))))))
@@ -524,7 +542,7 @@ The vector unit multiplies several times as fast if 8 numbers share an exponent,
 called `bfp16ebs8`. A kernel rounds its tiles to it with [`nt.bfp16`](@ref):
 
 ```julia
-for p in 1:nt.num_tiles(W, 2, (M, K))
+for p in 1i32:nt.num_tiles(W, 2, (M, K))
     w = nt.bfp16(nt.load(W, (i, p), (M, K)); dims = 2)
     xs = nt.bfp16(nt.load(x, (p, j), (K, N)); dims = 1)
     acc = muladd(w, xs, acc)
@@ -725,7 +743,7 @@ the NPU unchanged, though, because the cores have no access to the arrays.
 | `muladd(a, b, c)`, `a * b` | any element type | `BFloat16` with a `Float32` sum, in multiples of 16 rows; `Int8` with an `Int32` sum |
 | `order` | of loads, stores and `eachtile`; changes how an array is read | of a load of an array only, for a tile with at most two dimensions of more than one element, as `permutedims`, which the core does after the tile arrives |
 | `shape` of a load | may leave out the last dimensions | has every dimension of the array |
-| `nt.bid`, loop counters | `Int32` | `Int`, which takes the type of a tile of integers that it is with |
+| `nt.bid`, `nt.num_blocks`, `nt.num_tiles` | `Int32` | `Int32`; `size` is an `Int` |
 | masks | tiles of `Bool` | tiles of `Bool`; one that a core has to keep takes a byte for each element |
 | hints such as `latency` | yes | none, and an error: leave them out |
 | limits | those of a GPU | 15 arrays, 64 KiB of data and 16 KiB of code in a core ([Limits of a launch](@ref)) |

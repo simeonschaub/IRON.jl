@@ -7,6 +7,7 @@
 
 using IRON
 import IRON.NPUTile as nt
+using GPUToolbox: i32
 using BFloat16s: BFloat16
 using Printf
 using Random: Xoshiro

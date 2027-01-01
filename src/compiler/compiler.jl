@@ -84,6 +84,12 @@ const ARITH_OPS = Dict{Any, Tuple{Any, Union{Nothing, Int}}}(
     Base.:(===) => (arith.cmpi, 0),
 )
 
+# The unsigned division for each signed one.
+const UNSIGNED_DIVISIONS = Dict{Any, Any}(
+    Base.sdiv_int => Base.udiv_int, Base.checked_sdiv_int => Base.udiv_int,
+    Base.srem_int => Base.urem_int, Base.checked_srem_int => Base.urem_int,
+)
+
 # Julia conversion intrinsic => MLIR builder. These take the target type as their
 # first argument and the value as their second, so they are emitted separately from
 # ARITH_OPS, reading the result type off the instruction rather than the operands.
@@ -171,13 +177,13 @@ Base.showerror(io::IO, e::KernelError) = print(io, "IRON: ", e.msg, e.at)
 # it is added where the error passes (see `emit_block!`).
 kernel_error(msg::AbstractString) = throw(KernelError(msg))
 
-# The first frame identifies the call in the kernel even for inlined code. Code
-# that was not read from a Julia function has no location.
+# The line of the kernel, also for inlined code. Code that was not read from a
+# Julia function has no location.
 function source_at(ir::RegionIR.IR, op::RegionIR.Op)
     ir.ext isa RegionIR.JuliaInfo || return ""
     frames = RegionIR.source_location(ir, op)
-    (isempty(frames) || first(frames).line <= 0) && return ""
-    return " at $(first(frames).file):$(first(frames).line)"
+    at = kernel_frame(frames)
+    return at === nothing ? "" : " at $(frames[at].file):$(frames[at].line)"
 end
 
 # Keep SSA values as handles and resolve literals and constant globals to Julia values.
@@ -587,7 +593,8 @@ function emit_call!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
         return nothing
     end
 
-    extra = emit_scalar!(kc, block, T, fn, ops)
+    short = T === Int && haskey(UNSIGNED_DIVISIONS, fn)
+    extra = short ? emit_short_division!(kc, block, fn, ops) : emit_scalar!(kc, block, T, fn, ops)
     if extra !== nothing
         kc.values[ssa] = extra
         return nothing
@@ -636,6 +643,37 @@ const SHIFTS = Dict{Any, Tuple{Any, Bool}}(
     Base.lshr_int => (arith.shrui, false),
     Base.ashr_int => (arith.shrsi, true),
 )
+
+# The least and the greatest value of the integer `x`, as far as the code tells, such as 0 to 2147483646 for
+# `nt.bid(2) - 1`, where the literal makes an `Int` of an `Int32`.
+function value_range(ir::RegionIR.IR, x)
+    x isa RegionIR.Value || return (Int128(x), Int128(x))
+    T, op = RegionIR.type(ir, x), RegionIR.defining_op(ir, x)
+    whole = (Int128(typemin(T)), Int128(typemax(T)))
+    op === nothing && return whole
+    RegionIR.kind(ir, op) == k"nputile.bid" && return (Int128(1), last(whole))
+    f = called(ir, op)
+    f in (Base.sext_int, Base.add_int, Base.sub_int) || return whole
+    a, b = (julia_operand(ir, o) for o in RegionIR.operands(ir, op, :args))
+    f === Base.sext_int && return value_range(ir, b)
+    a, b = value_range(ir, a), value_range(ir, b)
+    low, high = f === Base.add_int ? a .+ b : a .- reverse(b)
+    return first(whole) <= low && high <= last(whole) ? (low, high) : whole
+end
+
+# The division `f` of two `Int`s in 32 bits, where they always fit an `Int32` or a `UInt32`, or `nothing`. One of
+# 64 bits is a call of a routine, and the core compiler narrows none: it runs at `O1`, which leaves that step out.
+function emit_short_division!(kc::KernelContext, block::IR.Block, @nospecialize(f), ops)
+    (low, high), (least, greatest) = (value_range(kc.ir, o) for o in ops)
+    S = low >= 0 ? UInt32 : Int32
+    fits = least > 0 && typemin(S) <= low && max(high, greatest) <= typemax(S)
+    fits || return nothing
+    x, d = (convert_number!(kc, block, Base.trunc_int, lookup!(kc, block, o), S) for o in ops)
+    divide, widen = S === Int32 ? (f, Base.sext_int) : (UNSIGNED_DIVISIONS[f], Base.zext_int)
+    builder = first(ARITH_OPS[divide])
+    result = push_result!(block, builder(x, d; result = mlir_type(kc.ctx, S), location = loc(kc.ctx)))
+    return convert_number!(kc, block, widen, result, Int)
+end
 
 # The MLIR value of a scalar operation that is none of `ARITH_OPS` but made of
 # them: a negation, a magnitude, a change of sign, or a shift. `nothing` for any

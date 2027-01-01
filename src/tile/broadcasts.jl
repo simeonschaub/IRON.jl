@@ -519,7 +519,8 @@ function made_before(ir::RegionIR.IR, v, op::RegionIR.Op, order::Dict{RegionIR.O
 end
 
 # The same, after moving the integer arithmetic before `op` that `v` is computed by, if it is made later: that of
-# an index that is written in the call of `nt.insert`, and its conversion from the `Int32` of an `nt.bid`.
+# an index that is written in the call of `nt.insert`, and its conversion from the `Int32` of an `nt.bid`. Where
+# this is false, some of it may have moved, which changes no value.
 function bring_before!(ir::RegionIR.IR, v, op::RegionIR.Op, order::Dict{RegionIR.Op, Int})
     made_before(ir, v, op, order) && return true
     made = RegionIR.def(ir, v).op

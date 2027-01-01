@@ -63,7 +63,6 @@ end
 Base.ndims(::Type{<:QuantizedTileArray{T, Chunk, State, N}}) where {T, Chunk, State, N} = N
 Base.ndims(a::QuantizedTileArray) = ndims(typeof(a))
 Base.eltype(::Type{<:QuantizedTileArray}) = BFloat16
-@inline num_tiles(a::QuantizedTileArray, axis::Integer, shape::Tuple) = cld(size(a, axis), shape[axis])
 
 # The size of what stores `dims` values, whole chunks of them.
 @inline chunk_size(chunk::NTuple{3, Int}, dims::Tuple{Int}) = (dims[1] ÷ chunk[1] * chunk[3],)

@@ -1,6 +1,7 @@
 [deps]
 BFloat16s = "ab4f0b2a-ad5b-11e8-123f-65d77653426b"
 DLFP8Types = "f4c16678-4a16-415b-82ef-ed337c5d6c7c"
+GPUToolbox = "096a3bc2-3ced-46d0-87f4-dd12716f4bfc"
 IRON = "d4957cf2-1973-4b5b-8ba8-222f49ed34ed"
 LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
 MLIR = "bfde9dd4-8f40-4a1e-be09-1475335e1c92"
@@ -16,6 +17,7 @@ IRON = {path = ".."}
 [compat]
 BFloat16s = "0.6"
 DLFP8Types = "0.1"
+GPUToolbox = "3"
 MLIR = "0.4"
 Microfloats = "0.2"
 NNlib = "0.9.53"

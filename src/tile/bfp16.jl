@@ -213,7 +213,6 @@ end
 Base.ndims(::Type{<:BFP16TileArray}) = 2
 Base.ndims(a::BFP16TileArray) = 2
 Base.eltype(::Type{<:BFP16TileArray}) = BFloat16
-@inline num_tiles(a::BFP16TileArray, axis::Integer, shape::Tuple) = cld(size(a, axis), shape[axis])
 
 bfp16_load_problem(Dim, along, across) = "the exponents of this `BFP16Array{$Dim}` are shared along dimension $Dim, so a tile of it \
     has a multiple of 8 $along and a multiple of 16 $across, and the tiles of `nt.eachtile` are a multiple of 8 $along and of \

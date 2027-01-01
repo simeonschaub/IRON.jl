@@ -278,7 +278,7 @@ zeroes_rows(W::Type, O::Type) = O === BFloat16 && pads_rows(W)
 
 # `out`, the tile `i` of rows of the result of a product with the weights `W`,
 # with zeros past the last row of the result (see `zeroes_rows`).
-@inline function zero_padding(W, out::Tile{O, Tuple{tm, tn}}, i::Int) where {O, tm, tn}
+@inline function zero_padding(W, out::Tile{O, Tuple{tm, tn}}, i::Integer) where {O, tm, tn}
     zeroes_rows(typeof(W), O) || return out
     lanes = 32
     V = Vec{lanes, O}
@@ -401,8 +401,8 @@ end
 # (`add_rows`), for the first `step` columns of the weights and as many rows
 # of `x` where the parts overlap. With `many`, every term is more than one
 # part (see `parts_edge`).
-@inline add_terms(sums::Tile, y, j::Int, shape::NTuple{2, Int}, rows::Symbol, ::Tuple{}, rest::Tuple, ::Val) = sums
-@inline function add_terms(sums::Tile, y, j::Int, shape::NTuple{2, Int}, rows::Symbol, forms::Tuple, rest::Tuple, many::Val{Many}) where {Many}
+@inline add_terms(sums::Tile, y, j::Integer, shape::NTuple{2, Int}, rows::Symbol, ::Tuple{}, rest::Tuple, ::Val) = sums
+@inline function add_terms(sums::Tile, y, j::Integer, shape::NTuple{2, Int}, rows::Symbol, forms::Tuple, rest::Tuple, many::Val{Many}) where {Many}
     tm, tn = shape
     Kp, step, parts = first(forms)
     x = rest[2]
@@ -471,10 +471,10 @@ end
 
 # The tile of an argument of the function of a stage for band `i` of `rows`
 # rows, of which the last overlaps the one before it.
-@inline band_tile(a::TileArray{T, 1}, i::Int, ::Val{rows}) where {T, rows} = nt.load(a, (i,), (rows,); edge = :overlap)
-@inline band_tile(a::TileArray{T, 2}, i::Int, ::Val{rows}) where {T, rows} =
+@inline band_tile(a::TileArray{T, 1}, i::Integer, ::Val{rows}) where {T, rows} = nt.load(a, (i,), (rows,); edge = :overlap)
+@inline band_tile(a::TileArray{T, 2}, i::Integer, ::Val{rows}) where {T, rows} =
     reshape(nt.load(a, (i, 1), (rows, 1); edge = (:overlap, :pad)), rows)
-@inline band_tile(a::Union{Float32, Int}, ::Int, ::Val) = a
+@inline band_tile(a::Union{Float32, Int}, ::Integer, ::Val) = a
 
 """
     fused_bands!(y, W, x, groups, tiles, O, arguments...)
@@ -629,8 +629,8 @@ end
 
 # The products of the terms `forms` for the band `i` and the `wide` tiles of columns from `j` on,
 # `CORE_ROWS` apart, added to `sums`.
-@inline add_shared_terms(sums::Tile, i::Int, j::Int, wide::Int, shape, ::Tuple{}, rest::Tuple) = sums
-@inline function add_shared_terms(sums::Tile, i::Int, j::Int, wide::Int, shape, forms::Tuple, rest::Tuple)
+@inline add_shared_terms(sums::Tile, i::Integer, j::Int, wide::Int, shape, ::Tuple{}, rest::Tuple) = sums
+@inline function add_shared_terms(sums::Tile, i::Integer, j::Int, wide::Int, shape, forms::Tuple, rest::Tuple)
     tm, tn = shape
     Kp = first(forms)
     W, x, parts = rest[1], rest[2], rest[3]
@@ -677,7 +677,7 @@ end
 # every tile of the weights is multiplied with all of them. A last group that is moved
 # back to end with the array has columns in common with the one before: both compute
 # them from the same weights and columns of `x`, and may store them (`overlap`).
-@inline function group_tile!(ys, W, xs, x, i::Int, c::Int, next::Int, parts::Int, tiles, ::Type{O}, held) where {O}
+@inline function group_tile!(ys, W, xs, x, i::Integer, c::Int, next::Int, parts::Int, tiles, ::Type{O}, held) where {O}
     tm, tn, Kp, M = tiles
     inner = parts_edge(x)
     sums = zeros(sums_type(W), tm, tn)
@@ -777,7 +777,7 @@ spread_tail(cols::Int) = cols == CORE_COLUMNS ? () : (cols,)
 # The tile of the result of `fused_spread_columns!` of the core in column `c` of
 # the array: the tiles of `x` of its row are `next` apart, from column `first` on.
 # Two groups may store the same columns, as in `group_tile!`.
-@inline function spread_tile!(ys, weights, xs, W, first::Int, next::Int, c::Int, parts::Int, tiles, ::Type{O}, held) where {O}
+@inline function spread_tile!(ys, weights, xs, W, first::Int, next::Int, c::Integer, parts::Int, tiles, ::Type{O}, held) where {O}
     tm, tn, Kp, M = tiles
     sums = zeros(sums_type(W), tm, tn)
     for p in 1:parts

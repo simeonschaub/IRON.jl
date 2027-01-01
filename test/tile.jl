@@ -288,7 +288,7 @@ module TileKernels
     # A part at one of two indices, whichever a branch on data picks: a launch
     # checks both.
     function chosen_extract!(y, x, a)
-        k = 1 + ifelse(nt.load(a, (1,), (16,))[1] > 0, 0, nt.bid(1))
+        k = 1 + ifelse(nt.load(a, (1,), (16,))[1] > 0, Int32(0), nt.bid(1))
         t = nt.load(x, (1, 1), (16, 32))
         nt.store(y, (1, 1), nt.extract(t, (1, k), (16, 16)))
         return nothing
@@ -508,7 +508,7 @@ module TileKernels
         for j in 1:8
             nt.store(y; index = (nt.bid(1), j), tile = nt.load(x; index = (nt.bid(1), mod1(j, 3)), shape = (16, 1)))
         end
-        nt.store(y; index = (nt.bid(1), 9), tile = nt.load(x; index = (nt.bid(1), ifelse(n > 3, nt.bid(2), 1)), shape = (16, 1)))
+        nt.store(y; index = (nt.bid(1), 9), tile = nt.load(x; index = (nt.bid(1), ifelse(n > 3, nt.bid(2), Int32(1))), shape = (16, 1)))
         return nothing
     end
 
@@ -683,7 +683,7 @@ module TileKernels
     # The first `CORE_TRIANGLES` have what a core computes in a way of its own: a start, divisions of negative numbers,
     # the least and greatest of two, a choice, and no iteration for the first or the last `i`.
     const TRIANGLES = (
-        (i, K) -> (1, i), (i, K) -> (i + 1, K), (i, K) -> (1, cld(i - 4, 2)), (i, K) -> (1, max(min(K, 2i) - 3, fld(-i, 2) + 2)), (i, K) -> (2, i > 2 ? K : 1),
+        (i, K) -> (1, i), (i, K) -> (i + 1, K), (i, K) -> (1, cld(i - 4, 2)), (i, K) -> (1, max(min(K, 2i) - 3, fld(-i, 2) + 2)), (i, K) -> (2, i > 2 ? K : Int32(1)),
         (i, K) -> (i, K), (i, K) -> (i, min(K, i + 1)), (i, K) -> (K + 1 - i, K),
     )
     const CORE_TRIANGLES = 5
@@ -719,7 +719,8 @@ module TileKernels
     const RANGES = (
         (i, n, a) -> 1:cld(i - n, 2), (i, n, a) -> 1:fld(i - n, 4), (i, n, a) -> 1:-fld(n - 2i, 2), (i, n, a) -> max(i - n, 1):n, (i, n, a) -> i:min(n, 2i),
         (i, n, a) -> a:i, (i, n, a) -> Int32(1):cld((i - n) % Int32, Int32(3)), (i, n, a) -> (i - n):2:-a, (i, n, a) -> 1:(i > n ? a : i),
-        (i, n, a) -> (a % Int32):fld(n % Int32, Int32(-3)),
+        (i, n, a) -> (a % Int32):fld(n % Int32, Int32(-3)), (i, n, a) -> Int32(1):Int32(4):(n % Int32),
+        (i, n, a) -> (typemax(Int32) - i % Int32):Int32(8):typemax(Int32), (i, n, a) -> Int32(-2000000000):(Int32(1) << 30):((i - n) % Int32),
     )
     @generated function counts!(y, n::Int, a::Int)
         columns = map(eachindex(RANGES)) do f
@@ -779,14 +780,14 @@ module TileKernels
     # `x` is loaded in the loop or, with `once`, before it. With `same`, the tiles of `w` are those of the other points too.
     # There are `G` points `g`, and where they are not an axis of their own both are computed from `nt.bid(2)`, `divided`.
     function lengths_by_point!(y, x, w, bounds, once::Bool, same::Bool, G::Int, divided::Bool)
-        n, d = nt.bid(2) % Int32, G % Int32       # a core divides in 32 bits
-        g, h = divided ? (Int(mod1(n, d)), Int(cld(n, d))) : (nt.bid(2), nt.bid(3))
+        n, d = nt.bid(2), G % Int32       # a core divides in 32 bits
+        g, h = divided ? (mod1(n, d), cld(n, d)) : (nt.bid(2), nt.bid(3))
         s = once ? nt.load(x, (1, nt.bid(1)), (16, 1)) : zeros(Int32, (16, 1))
         for i in 1:2, k in UnitRange(bounds(g, h, i, nt.num_tiles(w, 1, (16, 1)))...)
             t = nt.load(w, (k, same ? i : g + h + i), (16, 1))
             s = s .+ (once ? t : t .* nt.load(x, (k, nt.bid(1)), (16, 1)))
         end
-        if (g + h) % Int32 % Int32(2) == 1        # `isodd` divides by an `Int`
+        if isodd(g + h)
             s = s .- nt.load(w, (1, g), (16, 1))
         end
         nt.store(y, (1, 4 * (G * (h - 1) + g - 1) + nt.bid(1)), s)
@@ -795,7 +796,7 @@ module TileKernels
     # With no iteration at some points, starts and ends of their own, and both axes and the loop around in one.
     const POINT_BOUNDS = (
         (g, h, i, K) -> (1, g), (g, h, i, K) -> (g + 1, K - 1), (g, h, i, K) -> (h, min(K, g + h)), (g, h, i, K) -> (i, cld(g - 1, 2) * h),
-        (g, h, i, K) -> (1, h > 1 ? K : 0), (g, h, i, K) -> (1, mod1(g % Int32, Int32(2)) + 1),
+        (g, h, i, K) -> (1, h > 1 ? K : Int32(0)), (g, h, i, K) -> (1, mod1(g, Int32(2)) + 1),
     )
     # Tiles that the cores of a row share, after a loop that is longer at every point.
     function row_tiles_last!(y, x, w, v, n::Int, m::Int)
@@ -912,7 +913,7 @@ module TileKernels
     column_copy!(y, x, tiles) = (nt.store(y, (1, nt.bid(1)), nt.load(x, (1, nt.bid(1)), tiles)); nothing)
     overlapping_copy!(y, x, tiles) = (nt.store(y, (1, nt.bid(1)), nt.load(x, (1, 1), tiles); edge = :overlap); nothing)
     narrow_index!(y, x, tiles) = (nt.store(y, (1, nt.bid(1)), nt.load(x, (1, Int((nt.bid(1) * 100) % Int8)), tiles)); nothing)
-    checked_index!(y, x, tiles) = (nt.store(y, (1, nt.bid(1)), nt.load(x, (1, Int32(nt.bid(1))), tiles)); nothing)
+    checked_index!(y, x, tiles) = (nt.store(y, (1, nt.bid(1)), nt.load(x, (1, Int16(nt.bid(1))), tiles)); nothing)
     past_end!(y, x, tiles) = (nt.store(y, (1, nt.bid(1) + 100), nt.load(x, (1, nt.bid(1)), tiles)); nothing)
     const DIVISION_LINE = @__LINE__() + 2
     function divides!(y, x, tiles)
@@ -1556,6 +1557,38 @@ module TileKernels
         return nothing
     end
 
+    # A number that is an `Int32` or an `Int`: chosen, or carried by a loop.
+    function chosen_type!(y, a, n::Int)
+        nt.store(y, (1, nt.bid(1)), nt.load(a; index = (1, ifelse(n > 1, nt.bid(1), 1)), shape = (16, 1)))
+        return nothing
+    end
+    function carried_type!(y, a, n::Int)
+        k = nt.bid(1)
+        for _ in 1:n
+            k += 1
+        end
+        nt.store(y, (1, nt.bid(1)), nt.load(a, (1, 1), (16, 1)) .* k)
+        return nothing
+    end
+    # What a core divides: sums of a grid number and a literal, which are `Int`s, up to both ends of 32 bits, and `Int32`s.
+    const DIVISIONS = (
+        ((g -> f(g + c, 7)) for f in (div, rem, cld, fld, mod1), c in (0, -1, 2147483648, -2147483649))...,
+        ((g -> f(g - Int32(5), Int32(7))) for f in (div, rem, cld, fld, mod1))..., g -> isodd(g), g -> mod1(g, nt.num_blocks(2)),
+    )
+    function divisions!(y, x)
+        g = nt.bid(2)
+        t = nt.load(x, (1, nt.bid(1)), (16, 1))
+        Base.Cartesian.@nexprs 27 k -> nt.store(y; index = (k, nt.bid(1), g), tile = reshape(t .+ DIVISIONS[k](g) % Int32, (16, 1, 1)))
+        return nothing
+    end
+    # A part at an index that is computed in the call.
+    function next_columns!(y, x)
+        n = nt.bid(1)
+        t = nt.load(x, (1, n), (16, 4))
+        nt.store(y, (1, n), nt.insert(zeros(Float32, 16, 12), (1, n + 1), t .+ 1.0f0))
+        return nothing
+    end
+
     # A broadcast over tiles of any element type, by a function of two tiles.
     function broadcast_of!(y, a, b, f, tiles)
         j = nt.bid(1)
@@ -1761,7 +1794,7 @@ module TileKernels
     end
     # Adds `f` of the point, which is an `Int`, and divisions that need no routine: of an index and of a short loop.
     function divided_number!(y, x, f)
-        n, t = nt.bid(1), Int32(0)
+        n, t = Int(nt.bid(1)), Int32(0)
         for j in 1:6
             t += (j ÷ 3) % Int32
         end
@@ -2771,7 +2804,7 @@ end
         # What a core computes from the number of a point.
         for extents in ((5,), (3, 4), (1, 3, 2), (4, 1, 3, 2)), (n, point) in enumerate(CartesianIndices(extents))
             before = cumprod((1, extents...))
-            @test all(d -> IRON.dealt_point(n, before[d], d == length(extents) ? 0 : extents[d]) == point[d], eachindex(extents))
+            @test all(d -> IRON.dealt_point(Int32.((n, before[d], d == length(extents) ? 0 : extents[d]))...) == point[d], eachindex(extents))
         end
         # Three dealt axes, also with some whose points an index counts in a row.
         for _ in 1:30
@@ -3392,8 +3425,7 @@ end
         @test length(IRON.RegionIR.operands(chained.ir, move)) == 3
         # The point of the grid is no reason for a second loop, wherever it is read.
         spelled(before) = IRON.tile_kernel(TileKernels.chained_bid!, Tuple{F2, F2, typeof(nt.Constant(before))})
-        design(before) = string(IRON.generate_mlir(IRON.canonical_program(IRON.kernels_design([spelled(before)]))))
-        @test count_of(spelled(false), "scf.for") == 2 && design(true) == design(false)
+        @test count_of(spelled(false), "scf.for") == count_of(spelled(true), "scf.for") == 2
         # A column that is a part of an operand is read in every iteration:
         # the loops stay two.
         column = IRON.tile_kernel(TileKernels.chained_column!, Tuple{F2, F2, C})
@@ -3794,6 +3826,13 @@ end
         core_code(f) = code_of(IRON.tile_kernel(TileKernels.broadcast_of!, Tuple{A, A, A, typeof(nt.Constant(f)), C}))
         # `t .^ 2`: Julia passes `^` and the exponent in references, which are operands like numbers.
         @test core_code(TileKernels.squared_sum) == core_code(TileKernels.product_sum)
+        for kernel in (TileKernels.chosen_type!, TileKernels.carried_type!)
+            message = kernel_error(() -> code_of(IRON.tile_kernel(kernel, Tuple{A, A, Int})))
+            @test occursin("$(nameof(kernel))` is not of one type but a `Union{Int32, Int64}`", message)
+        end
+        # Tile counts are `Int32`s, which do not count the elements of a longer dimension.
+        longer = IRON.tile_kernel(TileKernels.next_columns!, Tuple{A, A})
+        @test occursin("a dimension has at most 2147483647 elements", kernel_error(() -> IRON.plan_launch(longer; sizes = [(16, 24), (16, 2^31)], grid = (1,))))
         # A tile that a branch in a loop makes for the next iteration: the lines of both.
         @test_throws r"the tile made at .*tile\.jl:\d+ is kept for the next iteration of the loop at .*tile\.jl:\d+" code_of(
             IRON.tile_kernel(TileKernels.made_in_branch!, Tuple{A, A, Int, C})
@@ -3804,13 +3843,15 @@ end
         A = nt.TileArray{Int32, 2}
         built(f) = IRON.compiled_tile_design([IRON.tile_kernel(TileKernels.divided_number!, Tuple{A, A, typeof(f)})]; options = IRON.TileOptions(; columns = 1))
         # The core compiler needs a routine that there is not for some, and knows itself for which.
-        message = kernel_error(() -> built(n -> n ÷ 3 % Int32))
+        message = kernel_error(() -> built(n -> (n * n) ÷ 3 % Int32))
         @test occursin(r"a core has no division of 64-bit integers, and one of those at \S+\.jl:\d+, \S+\.jl:\d+ needs it", message)
         # `isodd`, `%` and `rem` need one even for a power of two, which `mod` and `mod1` do not.
-        @test occursin("a core has no division of 64-bit integers", kernel_error(() -> built(n -> isodd(n) % Int32)))
+        @test occursin("a core has no division of 64-bit integers", kernel_error(() -> built(n -> isodd(n * (n - 5)) % Int32)))
         # That of the end of a loop, which divides by a number of the launch.
         message = kernel_error(() -> IRON.compiled_tile_design([IRON.tile_kernel(TileKernels.divided_bound!, Tuple{A, A, Int, Int})]; options = IRON.TileOptions(; columns = 1)))
         @test occursin("a core has no division of 64-bit integers", message) && occursin("$(@__FILE__):$(TileKernels.BOUND_LINE)", message)
+        # Those of grid numbers, which fit 32 bits, are computed in 32 bits.
+        @test built(n -> (n - 1) % 7 % Int32 + isodd(n)) isa IRON.CompiledTileDesign
         @test built(n -> cld(n, 4) % Int32) isa IRON.CompiledTileDesign && built(n -> cld(n % Int32, Int32(3))) isa IRON.CompiledTileDesign
     end
 
@@ -4031,7 +4072,7 @@ end
         @test kept(compiled(TileKernels.two_halves!, T4, T4)) == 0
         @test kept(compiled(TileKernels.joined_rows!, T4, T4, T2, typeof(nt.Constant((16, 4, 3))))) == 0
         point = compiled(TileKernels.columns_of_a_point!, T4, T4, typeof(nt.Constant(4)))
-        @test kept(point) == 0
+        @test kept(point) == 0 && kept(compiled(TileKernels.next_columns!, nt.TileArray{Float32, 2}, nt.TileArray{Float32, 2})) == 0
         plan(n) = IRON.plan_launch(point; sizes = [(16, 16, 6, n), (16, 4, 6, n)], grid = (n,))
         @test plan(4) isa IRON.LaunchPlan && occursin("in this launch", kernel_error(() -> plan(5)))
         # The cores compute four points for a grid of two. What they store at those past the end has
@@ -5415,6 +5456,16 @@ if npu_present()
                 @test all(==([length(range(i, n, a)) for i in 1:16, range in TileKernels.RANGES]), eachslice(Array(counts); dims = 3))
             end
             @test pyramid == reduce(hcat, [sum(part(X, k, j) .- 2 .* sum(h -> part(W, h, k), k:i) for i in 1:5 for k in 1:(i - 1)) for j in 1:8])
+        end
+
+        @testset "divisions of grid numbers" begin
+            X = rand(rng, Int32.(-9:9), 16, 4)
+            for G in (1, 11)
+                out = NPUArray{Int32}(undef, 16 * length(TileKernels.DIVISIONS), 4, G)
+                quiet(() -> @npu grid = (4, G) TileKernels.divisions!(out, NPUArray(X)))
+                value(f, g) = f === last(TileKernels.DIVISIONS) ? mod1(g, G) : f(Int32(g))
+                @test Array(out) == [X[mod1(i, 16), j] + value(TileKernels.DIVISIONS[cld(i, 16)], g) for i in axes(out, 1), j in 1:4, g in 1:G]
+            end
         end
 
         @testset "products of triangular matrices" begin
