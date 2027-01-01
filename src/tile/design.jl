@@ -2048,10 +2048,26 @@ function launch_program(
                 again = repeated_parts(whole[OWN_STREAM])
                 sum(((_, times),) -> cld(times, MOST_REPEATS), again; init = 1) <= QUEUED_ROUNDS && ((own, most) = (again, SHIM_DESCRIPTORS))
             end
-            if design.rows && whole_rows
+            at_once = design.rows ? whole_rows :
+                1 + others + sum(length ∘ first, own; init = 0) <= most &&
+                1 + length(whole[OUT_STREAM]) + repeated_descriptors(shared) + repeated_descriptors(own) <= SHIM_DESCRIPTORS
+            if at_once
                 started = Transfer[]
+                # The results of the column are complete only after its cores
+                # took all that they are sent, so the sequence waits for the
+                # results alone and frees what was sent after them.
                 wait = isempty(whole[OUT_STREAM])
-                push!(started, issue_within!(endpoints[SHARED_STREAM], Pair{Int, Any}[header]; wait))
+                # The stream of the header, on which the tiles of each core's own follow. Over rows a column has none of those.
+                first_stream = endpoints[design.rows ? SHARED_STREAM : OWN_STREAM]
+                for (n, (parts, times)) in enumerate(own)
+                    # The header comes first, with the parts after it if those are sent once.
+                    alone = n == 1 && times > 1
+                    alone && push!(started, issue_within!(first_stream, Pair{Int, Any}[header]; wait))
+                    parts = n == 1 && !alone ? Pair{Int, Any}[header; parts] : parts
+                    for rounds in Iterators.partition(1:times, MOST_REPEATS)
+                        push!(started, issue_within!(first_stream, parts; repeat = length(rounds), wait))
+                    end
+                end
                 isempty(whole[OUT_STREAM]) || push!(started, issue_within!(endpoints[OUT_STREAM], whole[OUT_STREAM]))
                 if !isempty(whole[SHARED_STREAM])
                     for (parts, times) in shared, rounds in Iterators.partition(1:times, MOST_REPEATS)
@@ -2062,30 +2078,6 @@ function launch_program(
                 append!(issued, started)
             elseif design.rows
                 push!(issued, issue_within!(endpoints[SHARED_STREAM], Pair{Int, Any}[header]))
-            elseif 1 + others + sum(length ∘ first, own; init = 0) <= most &&
-                    1 + length(whole[OUT_STREAM]) + repeated_descriptors(shared) + repeated_descriptors(own) <= SHIM_DESCRIPTORS
-                started = Transfer[]
-                # The results of the column are complete only after its cores
-                # took all that they are sent, so the sequence waits for the
-                # results alone and frees what was sent after them.
-                wait = isempty(whole[OUT_STREAM])
-                for (n, (parts, times)) in enumerate(own)
-                    # The header comes first, with the parts after it if those are sent once.
-                    alone = n == 1 && times > 1
-                    alone && push!(started, issue_within!(endpoints[OWN_STREAM], Pair{Int, Any}[header]; wait))
-                    parts = n == 1 && !alone ? Pair{Int, Any}[header; parts] : parts
-                    for rounds in Iterators.partition(1:times, MOST_REPEATS)
-                        push!(started, issue_within!(endpoints[OWN_STREAM], parts; repeat = length(rounds), wait))
-                    end
-                end
-                isempty(whole[OUT_STREAM]) || push!(started, issue_within!(endpoints[OUT_STREAM], whole[OUT_STREAM]))
-                if !isempty(whole[SHARED_STREAM])
-                    for (parts, times) in shared, rounds in Iterators.partition(1:times, MOST_REPEATS)
-                        push!(started, issue_within!(endpoints[SHARED_STREAM], parts; repeat = length(rounds), wait))
-                    end
-                end
-                ready!(descriptors, filter(t -> t.wait, started))
-                append!(issued, started)
             else
                 head = issue_within!(endpoints[OWN_STREAM], Pair{Int, Any}[header]; early = true)
                 push!(by_round, (; share, context, endpoints, head, rounds = Vector{Transfer}[], next = Ref(0)))
