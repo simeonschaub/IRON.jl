@@ -5820,8 +5820,7 @@ if npu_present()
                 @test isequal(flushed.(Float32.(Array(z))), flushed.(Float32.(BFloat16.(want))))
             end
             # Columns of 8 rows more than a multiple of 16, whose last 8 are stored a number
-            # at a time. Numbers of 16 bits stored just ahead of blocks are lost without the
-            # `freeze` in `store_bfp16!`.
+            # at a time.
             for rows in (24, 72)
                 cores = length(values) ÷ (16 * rows)
                 x = reshape(values[1:(16 * rows * cores)], rows, :)
