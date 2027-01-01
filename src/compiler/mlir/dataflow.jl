@@ -656,6 +656,7 @@ function check_sequence(p::Program)
             push!(retired, t)
         end
     end
+    check_kept_names(p)
     return nothing
 end
 
@@ -792,10 +793,8 @@ function emit_runtime_sequence!(ctx::IR.Context, p::Program, kept = nothing)
     end
     # The programs of the memory tiles that keep what they are sent, and what the
     # sequence has not started yet for each, as `(elements, repeat)`.
-    programs = Dict(
-        only(l.inputs).name => KeptProgram(ctx, body, l, kept === nothing ? placed_values!(body, ctx, l) : kept[only(l.inputs).name])
-            for l in p.runtime.links if is_kept(l)
-    )
+    values_of(l) = kept === nothing ? placed_values!(body, ctx, l) : kept[only(l.inputs).name]
+    programs = Dict(only(l.inputs).name => KeptProgram(ctx, body, l, values_of(l)) for l in p.runtime.links if is_kept(l))
     coming = Dict(name => Tuple{Int, Int}[] for name in keys(programs))
     for t in transfers(p.runtime)
         haskey(coming, t.endpoint.fifo.name) || continue

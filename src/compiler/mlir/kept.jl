@@ -69,8 +69,26 @@ struct KeptValues
     full::IR.Value
 end
 
-# The buffer, the locks and the flows of `l`, and the pools of the cores that consume it, each
-# a worker and its tile, into the design `body`.
+# The names that the links which keep what they are sent give to parts of the design. A FIFO of
+# one of these names would be taken for that part.
+function check_kept_names(p::Program)
+    links = filter(is_kept, p.runtime.links)
+    hidden = [only(l.outputs).name for l in links] # no part of the design has their names
+    names = setdiff([f.name for f in fifos(p)], hidden)
+    for l in links
+        parts = ["$(only(l.inputs).name)_$part" for part in ("kept", "space", "full", "recv", "send")]
+        for worker in eachindex(p.runtime.workers), part in ("", "_pool", "_dma")
+            push!(parts, kept_endpoint(only(l.outputs), worker) * part)
+        end
+        for name in intersect(names, parts)
+            error("IRON: the link of \"$(only(l.inputs).name)\", which keeps what it is sent, has a part named \"$name\": rename the FIFO of this name")
+        end
+    end
+    return nothing
+end
+
+# Put the buffer, the locks and the flows of `l` into the design `body`, and a pool for each of
+# `cores`, a worker and its tile.
 function kept_design!(body::IR.Block, ctx, l::Link, memory_tile::IR.Value, shim_tile::IR.Value, cores::Vector{Pair{Int, IR.Value}})
     from, to = only(l.inputs), only(l.outputs)
     name = from.name
@@ -237,7 +255,8 @@ end
 # not `:again`) frees the halves.
 function start_task!(p::KeptProgram, way::Symbol, pieces::Vector{NTuple{3, Int}}, runs::Int, times::Int = 0)
     name = only(p.link.inputs).name
-    # The sequence does not wait for a place in the queue of the channel.
+    # The sequence does not wait for a place in the queue of the channel, and a task that has
+    # none is lost.
     at_once = NPU2_MEMORY_TILE.queued_tasks + 1
     if way !== :recv && (p.queued += 1) > at_once
         error(

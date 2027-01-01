@@ -48,7 +48,7 @@ end
 
 i32(x, ctx) = IR.Attribute(Int32(x), IR.Type(Int32; context = ctx))
 loc(ctx) = IR.Location(; context = ctx)
-symbols(names, ctx) = parse(IR.Attribute, "[" * join(("@" * n for n in names), ", ") * "]"; context = ctx)
+symbols(names, ctx) = IR.Attribute([IR.FlatSymbolRefAttribute(n; context = ctx) for n in names]; context = ctx)
 
 # `aie.device`: the top-level container for a design.
 function device_op(ctx, dev::AIEDevice, sym_name::AbstractString, body::IR.Region)
@@ -182,10 +182,10 @@ lock_op(ctx, tile::IR.Value, sym_name::AbstractString, init::Integer) =
     tile_op(ctx, "aie.lock", tile, sym_name, "init" => i32(init, ctx); results = [IR.IndexType(; context = ctx)])
 
 # `aie.use_lock`: wait until `lock` counts at least `value` and take that off, or add it.
-for (jl_name, action) in ((:acquire_lock_op, 2), (:release_lock_op, 1))
-    @eval $jl_name(ctx, lock::IR.Value, value::IR.Value) =
-        create_op("aie.use_lock", loc(ctx); operands = IR.Value[lock, value], properties = ["action" => i32($action, ctx)])
-end
+use_lock_op(ctx, lock::IR.Value, value::IR.Value, action::Integer) =
+    create_op("aie.use_lock", loc(ctx); operands = IR.Value[lock, value], properties = ["action" => i32(action, ctx)])
+acquire_lock_op(ctx, lock::IR.Value, value::IR.Value) = use_lock_op(ctx, lock, value, 2)
+release_lock_op(ctx, lock::IR.Value, value::IR.Value) = use_lock_op(ctx, lock, value, 1)
 
 # `aie.route_endpoint`: a DMA channel of `tile`, which `aiecc` chooses. The host's end of a
 # FIFO has the FIFO's name as `fifoName` too.
@@ -348,7 +348,7 @@ function descriptor_chain(ctx, blocks::Vector{IR.Block})
 end
 
 # A value of the design that a sequence on its own uses, such as a buffer, by its name in the
-# design: `splice_sequence` puts the value there in its place.
+# design: `placed_tasks` puts the value there in its place.
 placed_op(ctx, sym_name::AbstractString, type::IR.Type) = create_op(
     "iron.placed", loc(ctx);
     results = [type],
