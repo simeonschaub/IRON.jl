@@ -243,7 +243,9 @@ end
     @testset "arrays without an NPU" begin
         # An array without elements has no buffer, and opens no device.
         @test size(NPUArray{Float32}(undef, 0, 4)) == (0, 4) && isempty(Array(NPUArray(Int32[])))
-        npu_present() || @test_throws "no NPU was found" NPUArray{Float32}(undef, 4)
+        # What XRT says is in the error, whatever it is.
+        @test_throws ["could not open the NPU (No such device)", "`amdxdna`"] IRON.open_device(() -> error("No such device"))
+        @test_throws InterruptException IRON.open_device(() -> throw(InterruptException()))
     end
 
     @testset "two wrapped arrays of the same memory" begin

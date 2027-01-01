@@ -115,20 +115,23 @@ const _DEVICE = Ref{Union{XRT.XRTWrap.Device, Nothing}}(nothing)
 # a run is submitted (see `submit_run!`); not while a run is waited for.
 const DEVICE_LOCK = ReentrantLock()
 
+# What `open` returns, by default the handle of the NPU, which is the first device of XRT.
+function open_device(open = () -> XRT.XRTWrap.Device(0))
+    return try
+        open()
+    catch err
+        err isa InterruptException && rethrow()
+        error(
+            "IRON: could not open the NPU ($(strip(sprint(showerror, err)))). Check that this machine \
+            has one, that the driver `amdxdna` is loaded, and that this user may open its device, \
+            for example `/dev/accel/accel0`"
+        )
+    end
+end
+
 function _device!()
     return @lock DEVICE_LOCK begin
-        if _DEVICE[] === nothing
-            _DEVICE[] = try
-                XRT.XRTWrap.Device(0)
-            catch err
-                err isa InterruptException && rethrow()
-                error(
-                    "IRON: no NPU was found: XRT could not open the first device ($(strip(sprint(showerror, err)))). \
-                    Check that this machine has an NPU2 (Strix), that the driver `amdxdna` is loaded, and that \
-                    this user may open `/dev/accel/accel0`"
-                )
-            end
-        end
+        _DEVICE[] === nothing && (_DEVICE[] = open_device())
         _DEVICE[]
     end
 end
