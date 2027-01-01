@@ -763,7 +763,7 @@ in_place(kernel::TileKernel) = in_place(kernel, Dict{Int, Int}(arg => arg for ar
 One stage of a launch on a tile design: the kernel of kind `kind` with the
 plan `plan` of what it moves. `buffers` gives, for every array argument of the
 kernel, the host buffer it is in, and `offsets` the element of that buffer its
-first element is. `lengths` are the elements of the launch's host buffers.
+first element is.
 """
 struct StageLaunch
     kind::Int
@@ -1546,6 +1546,35 @@ end
 
 # --- the runtime sequence of a launch -----------------------------------------------------
 
+"""
+    StageSequence
+
+One stage of a launch while its part of the launch's runtime sequence is put together: the
+sequence `rt`, the FIFOs of the design and the buffer `descriptors` in use, which all stages of the
+launch have in common, then the stage, its place `index` among them and the `shares` that the
+columns have of it. The host buffers have `lengths` elements of `eltypes`, and `filler` is the
+element of the header buffer that the padding starts at. `issued` are the transfers that the
+sequence waits for, or frees, at the end of the stage.
+"""
+struct StageSequence
+    rt::Runtime
+    fifos::NamedTuple
+    descriptors::Descriptors
+    design::TileDesign
+    stage::StageLaunch
+    index::Int
+    shares::Vector{TileShare}
+    lengths::Vector{Int}
+    eltypes::Vector{Type}
+    filler::Int
+    issued::Vector{Transfer}
+end
+
+StreamContext(s::StageSequence, slot::Int, share, core::Int = 0) = StreamContext(s.design, s.stage, slot, share, s.lengths, s.filler, core)
+
+# Start a transfer of the stage, which stays within its host buffers. Where parts step, `transfer_bd` checks the last run too.
+issue!(s::StageSequence, ep::Endpoint, parts; options...) = issue!(s.descriptors, s.rt, ep, within_buffers(parts, s.lengths); options...)
+
 # The word that a memory tile sends as word `w` of an object of `held` tiles, each
 # with `columns` columns of `rows` words (see `held_view`).
 function held_word(rows::Int, columns::Int, held::Int, w::Int)
@@ -1628,9 +1657,9 @@ function each_access(f, stage::StageLaunch, nodes, values::Dict{IndexVariable, I
 end
 
 """
-    rows_by_round!(issue, descriptors, issued, design, stage, f, shares, lengths, filler)
+    rows_by_round!(s::StageSequence)
 
-Start the transfers of the rounds of `stage` of a design over rows a round at
+Start the transfers of the rounds of a stage of a design over rows a round at
 a time, where those of all of it do not fit the shim tiles. The cores of a
 column take the tiles of their rows only as fast as those of every other
 column do, so a transfer can complete only once every row and column has the
@@ -1646,8 +1675,9 @@ Where the columns have few parts in a round, as those of a product do, whose
 weights are sent again for every group of columns, no round waits for the one
 before it (see [`rows_ahead!`](@ref)).
 """
-function rows_by_round!(issue, descriptors, issued, design::TileDesign, stage::StageLaunch, f, shares, lengths::Vector{Int}, filler::Int, rt::Runtime)
-    rows_ahead!(issue, descriptors, issued, design, stage, f, shares, lengths, filler, rt) && return nothing
+function rows_by_round!(s::StageSequence)
+    rows_ahead!(s) && return nothing
+    (; fifos, descriptors, design, stage, shares) = s
     design.kept == 0 || throw(KernelError("the memory tiles of the design of this launch keep what a column shares, and the transfers of this launch are more than they queue"))
     kernel = stage.plan.kernel
     # The shim tile of an endpoint, as far as the descriptors know.
@@ -1658,22 +1688,22 @@ function rows_by_round!(issue, descriptors, issued, design::TileDesign, stage::S
         # first and last access of the round that it moves.
         streams = Any[]
         for r in 1:CORE_ROWS
-            ctx = StreamContext(design, stage, OWN_STREAM, FIRST_ROUND, lengths, filler, r)
+            ctx = StreamContext(s, OWN_STREAM, FIRST_ROUND, r)
             values = share_point(stage.plan.reach, FIRST_ROUND, 1, 0)
-            push!(streams, (; slots = (OWN_STREAM,), endpoint = slot -> producer(f.own_in[r]), context = slot -> ctx, values))
+            push!(streams, (; slots = (OWN_STREAM,), endpoint = slot -> producer(fifos.own_in[r]), context = slot -> ctx, values))
         end
         for share in shares
             t < share.rounds || continue
             c = share.column
-            contexts = Dict(slot => StreamContext(design, stage, slot, share, lengths, filler) for slot in (SHARED_STREAM, OUT_STREAM))
-            ends = Dict(SHARED_STREAM => producer(f.shared_in[c]), OUT_STREAM => consumer(f.out_out[c]))
+            contexts = Dict(slot => StreamContext(s, slot, share) for slot in (SHARED_STREAM, OUT_STREAM))
+            ends = Dict(SHARED_STREAM => producer(fifos.shared_in[c]), OUT_STREAM => consumer(fifos.out_out[c]))
             values = share_point(stage.plan.reach, share, 1, t)
             push!(streams, (; slots = (SHARED_STREAM, OUT_STREAM), endpoint = slot -> ends[slot], context = slot -> contexts[slot], values))
         end
         # Each stream's transfers of the round at once, where they fit the
         # shim tiles, and the sequence waits for none of them before all are
         # started.
-        whole = [[stream_parts(stream.context(slot); round = s <= CORE_ROWS ? 0 : t) for slot in stream.slots] for (s, stream) in enumerate(streams)]
+        whole = [[stream_parts(stream.context(slot); round = n <= CORE_ROWS ? 0 : t) for slot in stream.slots] for (n, stream) in enumerate(streams)]
         used = Dict{Int, Int}()
         for (stream, parts) in zip(streams, whole), (slot, some) in zip(stream.slots, parts)
             tile = shim_of(stream.endpoint(slot))
@@ -1682,14 +1712,14 @@ function rows_by_round!(issue, descriptors, issued, design::TileDesign, stage::S
         if all(<=(WHOLE_STAGE_PARTS), values(used))
             started = Transfer[]
             for (stream, parts) in zip(streams, whole), (slot, some) in zip(stream.slots, parts)
-                isempty(some) || push!(started, issue(stream.endpoint(slot), some))
+                isempty(some) || push!(started, issue!(s, stream.endpoint(slot), some))
             end
             ready!(descriptors, started)
-            append!(issued, started)
+            append!(s.issued, started)
             continue
         end
         pieces = Any[]
-        for (s, stream) in enumerate(streams)
+        for (number, stream) in enumerate(streams)
             index = 0
             # The piece of each stream that the next parts may join.
             open = Dict{Int, Int}()
@@ -1716,7 +1746,7 @@ function rows_by_round!(issue, descriptors, issued, design::TileDesign, stage::S
                     # when what the kernel takes before the tile is started.
                     cuts = cut_parts(Pair{Int, Any}[parts...])
                     for (n, cut) in enumerate(cuts)
-                        push!(pieces, (; stream = s, slot, parts = cut, first = index, last = n < length(cuts) ? index - 1 : index))
+                        push!(pieces, (; stream = number, slot, parts = cut, first = index, last = n < length(cuts) ? index - 1 : index))
                     end
                     open[slot] = length(pieces)
                 end
@@ -1726,12 +1756,12 @@ function rows_by_round!(issue, descriptors, issued, design::TileDesign, stage::S
         started = Any[]
         for (i, piece) in enumerate(pieces)
             stream = streams[piece.stream]
-            push!(started, (piece, issue(stream.endpoint(piece.slot), piece.parts)))
+            push!(started, (piece, issue!(s, stream.endpoint(piece.slot), piece.parts)))
             # All that the kernel takes before the next piece is started.
             upto = i == length(pieces) ? typemax(Int) : pieces[i + 1].first - 1
             ready!(descriptors, Transfer[x for (p, x) in started if p.last <= upto])
         end
-        append!(issued, (x for (_, x) in started))
+        append!(s.issued, (x for (_, x) in started))
     end
     return nothing
 end
@@ -1861,9 +1891,9 @@ function launch_kept(kernels::Vector{TileKernel}, stages::Vector{StageLaunch}, l
 end
 
 """
-    rows_ahead!(issue, descriptors, issued, design, stage, f, shares, lengths, filler, rt) -> Bool
+    rows_ahead!(s::StageSequence) -> Bool
 
-Start the transfers of the rounds of `stage` of a design over rows with those
+Start the transfers of the rounds of a stage of a design over rows with those
 of the next round queued before a round is over, and return whether that is
 done: it is not where a column has more than `COLUMN_ALONE_PARTS` parts in a
 round, and where it has more than `COLUMN_ROUND_PARTS` the next round waits for the one
@@ -1878,7 +1908,8 @@ a small tile. They are not joined where a column is sent a part more than once i
 a round, where the tiles of a row are several transfers, or where the memory
 tiles keep what a column shares (see `joins_rounds`).
 """
-function rows_ahead!(issue, descriptors, issued, design::TileDesign, stage::StageLaunch, f, shares, lengths::Vector{Int}, filler::Int, rt::Runtime)
+function rows_ahead!(s::StageSequence)
+    (; rt, fifos, descriptors, design, stage, shares, lengths, filler, issued) = s
     columns = round_transfers(design, stage, shares, lengths, filler)
     # A tile that is less than an object is sent with what follows it in the array, and near the end of that with filler. With
     # filler everywhere the rounds are alike, and one transfer can move many of them.
@@ -1895,12 +1926,12 @@ function rows_ahead!(issue, descriptors, issued, design::TileDesign, stage::Stag
     # started, so the headers that were started before are awaited first.
     headers(fifo) = filter(x -> x.endpoint.fifo === fifo, issued)
     running = Vector{Transfer}[]
-    queued = [headers(f.own_in[r]) for r in 1:CORE_ROWS]
-    before = reduce(vcat, map(headers, f.shared_in))
+    queued = [headers(fifos.own_in[r]) for r in 1:CORE_ROWS]
+    before = reduce(vcat, map(headers, fifos.shared_in))
     # What the columns start in every round: an endpoint, its parts and how often they run.
     rounds = map(columns) do round
-        sent = [(; endpoint = producer(f.shared_in[c.column]), parts, times) for c in round for (parts, times) in c.shared]
-        return [sent; [(; endpoint = consumer(f.out_out[c.column]), parts = c.out, times = 1) for c in round if !isempty(c.out)]]
+        sent = [(; endpoint = producer(fifos.shared_in[c.column]), parts, times) for c in round for (parts, times) in c.shared]
+        return [sent; [(; endpoint = consumer(fifos.out_out[c.column]), parts = c.out, times = 1) for c in round if !isempty(c.out)]]
     end
     joins = joins_rounds(design.kept > 0, length(first(rows)), (x.times for round in rounds for x in round))
     # How far the parts of round `u` are from those of round `t`, or `nothing` if they are not of the same columns.
@@ -1912,13 +1943,13 @@ function rows_ahead!(issue, descriptors, issued, design::TileDesign, stage::Stag
         count, apart = steady_rounds(k -> steps(t, t + k), most, longest_step(stage))
         length(running) >= ahead && foreach(x -> retire!(descriptors, rt, x), popfirst!(running))
         started = map(enumerate(rounds[t])) do (n, x)
-            issue(x.endpoint, x.parts; repeat = x.times * count, steps = count == 1 ? zeros(Int, length(x.parts)) : apart[n])
+            issue!(s, x.endpoint, x.parts; repeat = x.times * count, steps = count == 1 ? zeros(Int, length(x.parts)) : apart[n])
         end
         isempty(running) && prepend!(started, before)
         for piece in eachindex(first(rows))
             for (r, row) in enumerate(rows)
                 length(queued[r]) >= QUEUED_ROUNDS && retire!(descriptors, rt, popfirst!(queued[r]))
-                push!(queued[r], issue(producer(f.own_in[r]), Pair{Int, Any}[row[piece]...]; repeat = count))
+                push!(queued[r], issue!(s, producer(fifos.own_in[r]), Pair{Int, Any}[row[piece]...]; repeat = count))
             end
             ready!(descriptors, Transfer[last(q) for q in queued])
             append!(issued, (last(q) for q in queued))
@@ -1968,178 +1999,205 @@ function launch_program(
         design::TileDesign, stages::Vector{StageLaunch}, lengths::Vector{Int}, eltypes::Vector{Type};
         stack::Int, shims = nothing,
     )
-    rt, f = tile_runtime(design, stack)
+    rt, fifos = tile_runtime(design, stack)
     descriptors = Descriptors(shims)
-    # Every transfer stays within its host buffers. Where parts step, `transfer_bd` checks the last run too.
-    issue_within!(ep, parts; options...) = issue!(descriptors, rt, ep, within_buffers(parts, lengths); options...)
     layout = header_layout(design, length(stages))
     lengths[TILE_HEADER_BUFFER] == layout.length || error("IRON: the header buffer of this launch has $(layout.length) elements")
     for (index, stage) in enumerate(stages)
         check_grid(stage.plan.grid)
-        issued = Transfer[]
-        # The columns whose transfers are made a round at a time: their share,
-        # endpoints, the transfer of their header and the transfers of their
-        # last rounds.
-        by_round = Any[]
         shares = launch_shares(stage.plan; most = design.cols)
-        # Over rows, the tiles of a round of each row, which every round of
-        # every column has, and whether the transfers of the stage of each
-        # column, which may have no rounds, fit its shim tile with those of the
-        # row it shares it with.
-        row_parts = Vector{Pair{Int, Any}}[]
-        whole_rows = true
-        if design.rows
-            for r in 1:CORE_ROWS
-                ctx = StreamContext(design, stage, OWN_STREAM, FIRST_ROUND, lengths, layout.filler, r)
-                push!(row_parts, stream_parts(ctx; round = 0))
-            end
-            most = maximum(share -> share.rounds, shares)
-            whole_rows = all(1:design.cols) do c
-                parts = held = 0      # `held` are their descriptors: one for every 256 times that a part is sent
-                for share in shares
-                    share.column == c || continue
-                    shared, out = map(slot -> stream_parts(StreamContext(design, stage, slot, share, lengths, layout.filler)), (SHARED_STREAM, OUT_STREAM))
-                    repeated = repeated_parts(shared, sent_again(stage, share))
-                    parts += sum(length ∘ first, repeated; init = 0) + length(out)
-                    held += repeated_descriptors(repeated) + length(out)
-                end
-                r = findfirst(r -> row_column(r, design.cols) == c, 1:CORE_ROWS)
-                row = r === nothing ? 0 : 1 + repeated_descriptors([(row_parts[r], most)])
-                return 1 + parts <= WHOLE_STAGE_PARTS && 1 + held + row <= SHIM_DESCRIPTORS
-            end
-            # Memory tiles that keep what they are sent have a round at a time to queue.
-            whole_rows &= design.kept == 0
-            # The header of each row, then the tiles of a round as often as the
-            # most rounds, or a round at a time with those of the columns (see
-            # `rows_by_round!`).
-            for r in 1:CORE_ROWS
-                start, len = header_part(design, index, r)
-                head = TILE_HEADER_BUFFER => AccessPattern(start, [(len, 1)])
-                push!(issued, issue_within!(producer(f.own_in[r]), Pair{Int, Any}[head]; wait = !whole_rows))
-                (whole_rows && !isempty(row_parts[r])) || continue
-                for rounds in Iterators.partition(1:most, MOST_REPEATS)
-                    push!(issued, issue_within!(producer(f.own_in[r]), row_parts[r]; repeat = length(rounds), wait = false))
-                end
-            end
-            # A column with no rounds takes the header and what its row is sent.
-            for c in 1:design.cols
-                any(share -> share.column == c, shares) && continue
-                rounds = TILE_HEADER_BUFFER => AccessPattern(column_part(design, index, c), [(column_elements(design), 1)])
-                push!(issued, issue_within!(producer(f.shared_in[c]), Pair{Int, Any}[rounds]))
-            end
-        end
-        for share in shares
-            c = share.column
-            context = let share = share
-                slot -> StreamContext(design, stage, slot, share, lengths, layout.filler, design.rows && slot == OWN_STREAM ? -1 : 0)
-            end
-            # Over rows, the header of a column is its rounds, on the shared stream.
-            header = design.rows ?
-                TILE_HEADER_BUFFER => AccessPattern(column_part(design, index, c), [(column_elements(design), 1)]) :
-                TILE_HEADER_BUFFER => AccessPattern(first(header_part(design, index, c)), [(last(header_part(design, index, c)), 1)])
-            endpoints = (design.rows ? nothing : producer(f.own_in[c]), design.shared ? producer(f.shared_in[c]) : nothing, consumer(f.out_out[c]))
-            whole = [stream_parts(context(slot)) for slot in 1:3]
-            # The same tiles in every round are sent again, not listed again.
-            shared = repeated_parts(whole[SHARED_STREAM], sent_again(stage, share))
-            # So are those of a core's own where the stage takes too many descriptors otherwise.
-            others = length(whole[OUT_STREAM]) + sum(length ∘ first, shared; init = 0)
-            own, most = [(whole[OWN_STREAM], 1)], WHOLE_STAGE_PARTS
-            if !design.rows && !isempty(whole[OWN_STREAM]) && 1 + length(whole[OWN_STREAM]) + others > WHOLE_STAGE_PARTS
-                again = repeated_parts(whole[OWN_STREAM])
-                sum(((_, times),) -> cld(times, MOST_REPEATS), again; init = 1) <= QUEUED_ROUNDS && ((own, most) = (again, SHIM_DESCRIPTORS))
-            end
-            at_once = design.rows ? whole_rows :
-                1 + others + sum(length ∘ first, own; init = 0) <= most &&
-                1 + length(whole[OUT_STREAM]) + repeated_descriptors(shared) + repeated_descriptors(own) <= SHIM_DESCRIPTORS
-            if at_once
-                started = Transfer[]
-                # The results of the column are complete only after its cores
-                # took all that they are sent, so the sequence waits for the
-                # results alone and frees what was sent after them.
-                wait = isempty(whole[OUT_STREAM])
-                # The stream of the header, on which the tiles of each core's own follow. Over rows a column has none of those.
-                first_stream = endpoints[design.rows ? SHARED_STREAM : OWN_STREAM]
-                for (n, (parts, times)) in enumerate(own)
-                    # The header comes first, with the parts after it if those are sent once.
-                    alone = n == 1 && times > 1
-                    alone && push!(started, issue_within!(first_stream, Pair{Int, Any}[header]; wait))
-                    parts = n == 1 && !alone ? Pair{Int, Any}[header; parts] : parts
-                    for rounds in Iterators.partition(1:times, MOST_REPEATS)
-                        push!(started, issue_within!(first_stream, parts; repeat = length(rounds), wait))
-                    end
-                end
-                isempty(whole[OUT_STREAM]) || push!(started, issue_within!(endpoints[OUT_STREAM], whole[OUT_STREAM]))
-                if !isempty(whole[SHARED_STREAM])
-                    for (parts, times) in shared, rounds in Iterators.partition(1:times, MOST_REPEATS)
-                        push!(started, issue_within!(endpoints[SHARED_STREAM], parts; repeat = length(rounds), wait))
-                    end
-                end
-                ready!(descriptors, filter(t -> t.wait, started))
-                append!(issued, started)
-            elseif design.rows
-                push!(issued, issue_within!(endpoints[SHARED_STREAM], Pair{Int, Any}[header]))
-            else
-                head = issue_within!(endpoints[OWN_STREAM], Pair{Int, Any}[header]; early = true)
-                push!(by_round, (; share, context, endpoints, head, rounds = Vector{Transfer}[], next = Ref(0)))
-            end
-        end
-        # Over rows, the cores take their headers whatever else is sent.
-        design.rows && !whole_rows && ready!(descriptors, issued)
-        whole_rows || rows_by_round!(issue_within!, descriptors, issued, design, stage, f, shares, lengths, layout.filler, rt)
-        # Each turn starts one round of a column, or up to `MOST_STEPS` as one transfer on
-        # each stream. It waits for the turn `QUEUED_ROUNDS` before it. The columns take
-        # turns, so that none waits for another's transfers.
-        while any(column -> column.next[] < column.share.rounds, by_round)
-            active = filter(column -> column.next[] < column.share.rounds, by_round)
-            scripts = map(active) do column
-                length(column.rounds) >= QUEUED_ROUNDS && foreach(x -> retire!(descriptors, rt, x), popfirst!(column.rounds))
-                @something rounds_together(design, column, column.next[]) round_script(design, stage, column, column.next[], eltypes)
-            end
-            # The header is the first that the cores take, and the first that
-            # the sequence waits for on its stream: a channel reports its
-            # transfers in the order in which they were started.
-            started = [column.next[] == 0 ? Transfer[column.head] : Transfer[] for column in active]
-            # A round in the order of the kernel awaits what is left of the
-            # rounds before it first, for the same reason.
-            waiting = map(active, scripts) do column, script
-                script.ordered || return Tuple{Transfer, Int}[]
-                earlier = reduce(vcat, column.rounds; init = Transfer[])
-                Tuple{Transfer, Int}[(h.transfer, h.count) for h in descriptors.held if any(x -> x === h.transfer, earlier)]
-            end
-            for (column, script, held) in zip(active, scripts, waiting)
-                column.next[] == 0 || continue
-                ready!(descriptors, (column.head,))
-                script.ordered && push!(held, (column.head, 1))
-            end
-            for step in 1:maximum(script -> length(script.transfers), scripts; init = 0)
-                for (column, script, begun, held) in zip(active, scripts, started, waiting)
-                    step <= length(script.transfers) || continue
-                    slot, some, wait, steps = script.transfers[step]
-                    # In the order of the kernel, the oldest are awaited where
-                    # the next would leave the shim tile fewer than two descriptors.
-                    while script.ordered && !isempty(held) && sum(last, held) + length(some) > WHOLE_STAGE_PARTS
-                        retire!(descriptors, rt, first(popfirst!(held)))
-                    end
-                    # Where descriptors run out, wait for what is sent before the results: the cores have taken a round
-                    # before they have stored it. A channel is all `early` or not at all, so its transfers are still
-                    # awaited in the order they started.
-                    piece = issue_within!(column.endpoints[slot], some; repeat = script.repeat, steps, early = slot != OUT_STREAM)
-                    wait && ready!(descriptors, (piece,))
-                    push!(begun, piece)
-                    script.ordered && push!(held, (piece, length(some)))
-                end
-            end
-            for (column, script, begun) in zip(active, scripts, started)
-                column.next[] += script.rounds
-                ready!(descriptors, begun)
-                push!(column.rounds, begun)
-                append!(issued, begun)
-            end
-        end
-        # Those that the sequence waits for first: the others are freed.
-        foreach(t -> retire!(descriptors, rt, t), filter(t -> t.wait, issued))
-        foreach(t -> retire!(descriptors, rt, t), filter(t -> !t.wait, issued))
+        stage_sequence!(StageSequence(rt, fifos, descriptors, design, stage, index, shares, lengths, eltypes, layout.filler, Transfer[]))
     end
     argtypes = Type[Tile{T, Tuple{n}} for (T, n) in zip(eltypes, lengths)]
     return Program(npu2, rt, argtypes)
+end
+
+# Start all transfers of the stage and wait for them: those of a column at once where they fit its
+# shim tile, and a round at a time otherwise. Over rows, all columns go the same way.
+function stage_sequence!(s::StageSequence)
+    design = s.design
+    at_once = true
+    if design.rows
+        # The tiles of a round of each row, which every round of every column has.
+        row_parts = [stream_parts(StreamContext(s, OWN_STREAM, FIRST_ROUND, r); round = 0) for r in 1:CORE_ROWS]
+        at_once = rows_at_once(s, row_parts)
+        start_rows!(s, row_parts, at_once)
+    end
+    # The columns whose transfers are made a round at a time: their share, the context and endpoint of each
+    # stream, the transfer of their header (`head`), those of their last `rounds`, and the round that is `next`.
+    by_round = Any[]
+    for share in s.shares
+        column = column_transfers(s, share)
+        if design.rows ? at_once : column.at_once
+            start_column!(s, column)
+        elseif design.rows
+            push!(s.issued, issue!(s, column.header_endpoint, column.header))
+        else
+            head = issue!(s, column.header_endpoint, column.header; early = true)
+            push!(by_round, (; share, column.context, column.endpoints, head, rounds = Vector{Transfer}[], next = Ref(0)))
+        end
+    end
+    if !at_once
+        # The cores take their headers whatever else is sent.
+        ready!(s.descriptors, s.issued)
+        rows_by_round!(s)
+    end
+    columns_by_round!(s, by_round)
+    # Those that the sequence waits for first: the others are freed.
+    foreach(t -> retire!(s.descriptors, s.rt, t), filter(t -> t.wait, s.issued))
+    foreach(t -> retire!(s.descriptors, s.rt, t), filter(t -> !t.wait, s.issued))
+    return nothing
+end
+
+# Whether the transfers of the whole stage fit the shim tile of every column of a design over rows,
+# with those of the row that it shares the tile with. A column may have no rounds.
+function rows_at_once(s::StageSequence, row_parts)
+    design = s.design
+    # Memory tiles that keep what they are sent have a round at a time to queue.
+    design.kept == 0 || return false
+    most = maximum(share -> share.rounds, s.shares)
+    return all(1:design.cols) do c
+        parts = held = 0      # `held` are their descriptors: one for every 256 times that a part is sent
+        for share in s.shares
+            share.column == c || continue
+            shared, out = map(slot -> stream_parts(StreamContext(s, slot, share)), (SHARED_STREAM, OUT_STREAM))
+            repeated = repeated_parts(shared, sent_again(s.stage, share))
+            parts += sum(length ∘ first, repeated; init = 0) + length(out)
+            held += repeated_descriptors(repeated) + length(out)
+        end
+        r = findfirst(r -> row_column(r, design.cols) == c, 1:CORE_ROWS)
+        row = r === nothing ? 0 : 1 + repeated_descriptors([(row_parts[r], most)])
+        return 1 + parts <= WHOLE_STAGE_PARTS && 1 + held + row <= SHIM_DESCRIPTORS
+    end
+end
+
+# The parts of a transfer of `len` elements of the header buffer from `start` on.
+header_parts(start::Int, len::Int) = Pair{Int, Any}[TILE_HEADER_BUFFER => AccessPattern(start, [(len, 1)])]
+
+# Start the header of each row, and if `at_once` its tiles of a round as often as the most rounds of a
+# column. Otherwise `rows_by_round!` starts those with the tiles of the columns.
+function start_rows!(s::StageSequence, row_parts, at_once::Bool)
+    (; design, fifos) = s
+    most = maximum(share -> share.rounds, s.shares)
+    for r in 1:CORE_ROWS
+        push!(s.issued, issue!(s, producer(fifos.own_in[r]), header_parts(header_part(design, s.index, r)...); wait = !at_once))
+        (at_once && !isempty(row_parts[r])) || continue
+        for rounds in Iterators.partition(1:most, MOST_REPEATS)
+            push!(s.issued, issue!(s, producer(fifos.own_in[r]), row_parts[r]; repeat = length(rounds), wait = false))
+        end
+    end
+    # A column with no rounds takes the header and what its row is sent.
+    for c in 1:design.cols
+        any(share -> share.column == c, s.shares) && continue
+        push!(s.issued, issue!(s, producer(fifos.shared_in[c]), header_parts(column_part(design, s.index, c), column_elements(design))))
+    end
+    return nothing
+end
+
+# The transfers of the column of `share` for all of its rounds: the `header` and the endpoint that it goes to
+# first, `own` and `shared` with how often each runs, and `out`. `at_once` is whether its shim tile has the
+# descriptors for them; over rows `rows_at_once` decides that for all columns. `context(slot)` and
+# `endpoints[slot]` are those of each stream.
+function column_transfers(s::StageSequence, share::TileShare)
+    (; design, fifos) = s
+    c = share.column
+    context(slot) = StreamContext(s, slot, share, design.rows && slot == OWN_STREAM ? -1 : 0)
+    endpoints = (design.rows ? nothing : producer(fifos.own_in[c]), design.shared ? producer(fifos.shared_in[c]) : nothing, consumer(fifos.out_out[c]))
+    # Over rows, the header of a column is its rounds, on the shared stream.
+    header, header_endpoint = design.rows ? (header_parts(column_part(design, s.index, c), column_elements(design)), endpoints[SHARED_STREAM]) :
+        (header_parts(header_part(design, s.index, c)...), endpoints[OWN_STREAM])
+    whole = [stream_parts(context(slot)) for slot in 1:3]
+    out = whole[OUT_STREAM]
+    # The same tiles in every round are sent again, not listed again.
+    shared = repeated_parts(whole[SHARED_STREAM], sent_again(s.stage, share))
+    # So are those of a core's own where the stage takes too many descriptors otherwise.
+    others = length(out) + sum(length ∘ first, shared; init = 0)
+    own, limit = [(whole[OWN_STREAM], 1)], WHOLE_STAGE_PARTS
+    if !isempty(whole[OWN_STREAM]) && 1 + length(whole[OWN_STREAM]) + others > WHOLE_STAGE_PARTS
+        again = repeated_parts(whole[OWN_STREAM])
+        sum(((_, times),) -> cld(times, MOST_REPEATS), again; init = 1) <= QUEUED_ROUNDS && ((own, limit) = (again, SHIM_DESCRIPTORS))
+    end
+    at_once = 1 + others + sum(length ∘ first, own; init = 0) <= limit &&
+        1 + length(out) + repeated_descriptors(shared) + repeated_descriptors(own) <= SHIM_DESCRIPTORS
+    return (; context, endpoints, header, header_endpoint, own, shared, out, at_once)
+end
+
+# Start all transfers of `column` (see `column_transfers`). Its results are complete only after its cores
+# took all that they are sent, so the sequence waits for the results alone and frees the others after them.
+function start_column!(s::StageSequence, column)
+    (; header, header_endpoint, endpoints, out) = column
+    started = Transfer[]
+    wait = isempty(out)
+    # Over rows a column has no tiles of its cores' own: `own` is one run without parts, and the header goes alone.
+    for (n, (parts, times)) in enumerate(column.own)
+        # The header comes first, with the parts after it if those are sent once.
+        alone = n == 1 && times > 1
+        alone && push!(started, issue!(s, header_endpoint, header; wait))
+        parts = n == 1 && !alone ? [header; parts] : parts
+        for rounds in Iterators.partition(1:times, MOST_REPEATS)
+            push!(started, issue!(s, header_endpoint, parts; repeat = length(rounds), wait))
+        end
+    end
+    isempty(out) || push!(started, issue!(s, endpoints[OUT_STREAM], out))
+    for (parts, times) in column.shared, rounds in Iterators.partition(1:times, MOST_REPEATS)
+        push!(started, issue!(s, endpoints[SHARED_STREAM], parts; repeat = length(rounds), wait))
+    end
+    ready!(s.descriptors, filter(t -> t.wait, started))
+    append!(s.issued, started)
+    return nothing
+end
+
+# Start the rounds of `columns`, whose headers are started. Each turn starts one round of a column, or up to
+# `MOST_STEPS` as one transfer on each stream. It waits for the turn `QUEUED_ROUNDS` before it. The
+# columns take turns, so that none waits for another's transfers.
+function columns_by_round!(s::StageSequence, columns)
+    (; rt, descriptors, design) = s
+    while any(column -> column.next[] < column.share.rounds, columns)
+        active = filter(column -> column.next[] < column.share.rounds, columns)
+        scripts = map(active) do column
+            length(column.rounds) >= QUEUED_ROUNDS && foreach(x -> retire!(descriptors, rt, x), popfirst!(column.rounds))
+            @something rounds_together(design, column, column.next[]) round_script(design, s.stage, column, column.next[], s.eltypes)
+        end
+        # The header is the first that the cores take, and the first that
+        # the sequence waits for on its stream: a channel reports its
+        # transfers in the order in which they were started.
+        started = [column.next[] == 0 ? Transfer[column.head] : Transfer[] for column in active]
+        # A round in the order of the kernel awaits what is left of the
+        # rounds before it first, for the same reason.
+        waiting = map(active, scripts) do column, script
+            script.ordered || return Tuple{Transfer, Int}[]
+            earlier = reduce(vcat, column.rounds; init = Transfer[])
+            Tuple{Transfer, Int}[(h.transfer, h.count) for h in descriptors.held if any(x -> x === h.transfer, earlier)]
+        end
+        for (column, script, held) in zip(active, scripts, waiting)
+            column.next[] == 0 || continue
+            ready!(descriptors, (column.head,))
+            script.ordered && push!(held, (column.head, 1))
+        end
+        for step in 1:maximum(script -> length(script.transfers), scripts; init = 0)
+            for (column, script, begun, held) in zip(active, scripts, started, waiting)
+                step <= length(script.transfers) || continue
+                slot, some, wait, steps = script.transfers[step]
+                # In the order of the kernel, the oldest are awaited where
+                # the next would leave the shim tile fewer than two descriptors.
+                while script.ordered && !isempty(held) && sum(last, held) + length(some) > WHOLE_STAGE_PARTS
+                    retire!(descriptors, rt, first(popfirst!(held)))
+                end
+                # Where descriptors run out, wait for what is sent before the results: the cores have taken a round
+                # before they have stored it. A channel is all `early` or not at all, so its transfers are still
+                # awaited in the order they started.
+                piece = issue!(s, column.endpoints[slot], some; repeat = script.repeat, steps, early = slot != OUT_STREAM)
+                wait && ready!(descriptors, (piece,))
+                push!(begun, piece)
+                script.ordered && push!(held, (piece, length(some)))
+            end
+        end
+        for (column, script, begun) in zip(active, scripts, started)
+            column.next[] += script.rounds
+            ready!(descriptors, begun)
+            push!(column.rounds, begun)
+            append!(s.issued, begun)
+        end
+    end
+    return nothing
 end
