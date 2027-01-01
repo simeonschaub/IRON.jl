@@ -613,8 +613,8 @@ end
 
 @testset "memory tiles that send what they keep" begin
     mlir = generate_mlir(kept_program(1024, 5))
-    @test occursin(r"%a_in_kept = aie.buffer\(%\d+\) \{sym_name = \"a_in_kept\"\} : memref<65536xi8>", mlir)
-    @test occursin("aie.route from @a_in_send to [@a_core1_dma]", mlir) && !occursin("iron.text", mlir)
+    @test occursin(r"\"aie.buffer\"\(%\d+\) <\{sym_name = \"a_in_kept\"\}> : \(index\) -> memref<65536xi8>", mlir)
+    @test occursin("\"aie.route\"() <{destinations = [@a_core1_dma], sources = [@a_in_send]}>", mlir) && !occursin("iron.", mlir)
     @test !occursin("aie.objectfifo.link", mlir)
 
     # How often each task of the sequence runs, those that run once left out, the host's last.
@@ -629,14 +629,16 @@ end
     @test repeats(kept_program(8192, 3)) == [6, 6, 3]
 
     # Two links on one memory tile, each on the channels that the placed design has for its buffer.
-    placed = join(
+    placed = join("%$(name)_$(what) = aie.$op(%mem_tile_0_1) {sym_name = \"$(name)_$what\"}\n" for name in ("a_in", "b_in") for (op, what) in (("buffer", "kept"), ("lock", "space"), ("lock", "full")))
+    placed *= join(
         "%$i = aiex.dma_configure_task(%mem_tile_0_1, $way, $channel) {\n" *
             "aie.use_lock(%$(name)_full, Release, %c1_i32)\naie.dma_bd(%$(name)_kept : memref<65536xi8> offset = 0 len = 512)\n}\n"
             for (i, (name, way, channel)) in enumerate([("a_in", "S2MM", 0), ("a_in", "MM2S", 1), ("b_in", "S2MM", 2), ("b_in", "MM2S", 3)])
     )
     sequence = IRON.placed_tasks(placed, IRON.generate_sequence(two_kept_program(1024, 5)))
-    used = Set((m[2], m[1]) for m in eachmatch(r"dma_configure_task\(%mem_tile_0_1, (\w+, \d)\) \{[^}]*?dma_bd\(%(\w+)_kept", sequence))
-    @test used == Set([("a_in", "S2MM, 0"), ("a_in", "MM2S, 1"), ("b_in", "S2MM, 2"), ("b_in", "MM2S, 3")])
+    used = Set((m[3], m[1], m[2]) for m in eachmatch(r"dma_configure_task\"\(%mem_tile_0_1\) <\{channel = (\d) : i32, direction = (\d).*?dma_bd\"\(%(\w+)_kept\)"s, sequence))
+    @test used == Set([("a_in", "0", "0"), ("a_in", "1", "1"), ("b_in", "2", "0"), ("b_in", "3", "1")])
+    @test count("\"aie.use_lock\"(%a_in_space, ", sequence) == count("\"aie.use_lock\"(%b_in_space, ", sequence) == 2 && !occursin("iron.placed", sequence)
     @test_throws "programs the memory tile of \"a_in\", which the checkpointed design does not" IRON.placed_tasks("", IRON.generate_sequence(kept_program(1024, 5)))
 
     # The buffer is part of the design, and what goes through it is not.
@@ -644,22 +646,28 @@ end
     @test all(bytes -> IRON.design_difference(kept_program(1024, 5), kept_program(1024, 5; bytes)) == "link 1 is another", (0, 131072))
 
     link = only(kept_program(1024, 5).runtime.links)
+    ctx = IRON.context()
+    function kept_sequence(link)
+        body = IRON.IR.Block(IRON.IR.Type[], IRON.IR.Location[])
+        return IRON.KeptProgram(ctx, body, link, IRON.placed_values!(body, ctx, link))
+    end
     # Never more tasks than the queue of the channel takes.
     for repeat in 1:200, elements in (512, 1024 * 16, 1024 * 48, 1024 * 128)
-        text = join(IRON.kept_transfer!(IRON.KeptProgram(link), elements, repeat), '\n')
-        sends = Set(m[1] for m in eachmatch(r"(%a_in_task\d+) = aiex.dma_configure_task_for @a_in_send", text))
-        started = count(m -> m[1] in sends, eachmatch(r"dma_start_task\((%a_in_task\d+)\)", text))
-        started == IRON.kept_sends(link, elements, repeat) <= IRON.CHANNEL_QUEUE || error("$elements elements $repeat times: $started tasks")
+        program = kept_sequence(link)
+        IRON.kept_transfer!(program, elements, repeat)
+        program.queued == IRON.kept_sends(link, elements, repeat) <= IRON.CHANNEL_QUEUE || error("$elements elements $repeat times: $(program.queued) tasks")
     end
     @test IRON.kept_sends(link, 1024 * 16, 64) == IRON.CHANNEL_QUEUE
     # What is sent once is in the task that sends the piece before for the last time, so rounds
     # of one such piece and one that is sent again start two tasks each.
-    program = IRON.KeptProgram(link)
+    program = kept_sequence(link)
     transfers = [(512, 1); repeat([(512, 1), (1024 * 16, 4)], 3)]
+    starts() = count(op -> IRON.IR.name(op) == "aiex.dma_start_task", program.body)
     started = map(eachindex(transfers)) do i
         IRON.note_result!(program)
-        text = join(IRON.kept_transfer!(program, transfers[i]..., transfers[(i + 1):end]), '\n')
-        count("dma_start_task", text)
+        before = starts()
+        IRON.kept_transfer!(program, transfers[i]..., transfers[(i + 1):end])
+        starts() - before
     end
     @test started == [2, 1, 3, 1, 3, 1, 3] && program.chained == 0
 
@@ -681,7 +689,7 @@ end
     program.queued, program.chained = 5, 2
     IRON.note_result!(program)
     @test program.queued == 1
-    program = IRON.KeptProgram(link)
+    program = kept_sequence(link)
     IRON.count_full!(program, IRON.KEPT_REPEATS)
     @test_throws "would send two pieces 32 and 33 times, and its lock counts to 63" IRON.count_full!(program, IRON.KEPT_REPEATS + 1)
     # Every number of repeats has buffer descriptors of its own, for both ways together.

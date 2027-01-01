@@ -48,6 +48,7 @@ end
 
 i32(x, ctx) = IR.Attribute(Int32(x), IR.Type(Int32; context = ctx))
 loc(ctx) = IR.Location(; context = ctx)
+symbols(names, ctx) = parse(IR.Attribute, "[" * join(("@" * n for n in names), ", ") * "]"; context = ctx)
 
 # `aie.device`: the top-level container for a design.
 function device_op(ctx, dev::AIEDevice, sym_name::AbstractString, body::IR.Region)
@@ -140,13 +141,12 @@ function objectfifo_link_op(
         ctx, inputs::Vector{String}, outputs::Vector{String},
         src_offsets::Vector{Int}, dst_offsets::Vector{Int},
     )
-    symbols(names) = parse(IR.Attribute, "[" * join(("@" * n for n in names), ", ") * "]"; context = ctx)
     i64s(xs) = parse(IR.Attribute, "[" * join(xs, ", ") * "]"; context = ctx)
     return create_op(
         "aie.objectfifo.link", loc(ctx);
         properties = [
-            "fifoIns" => symbols(inputs),
-            "fifoOuts" => symbols(outputs),
+            "fifoIns" => symbols(inputs, ctx),
+            "fifoOuts" => symbols(outputs, ctx),
             "src_offsets" => i64s(src_offsets),
             "dst_offsets" => i64s(dst_offsets),
         ],
@@ -164,14 +164,74 @@ function core_op(ctx, tile::IR.Value, body::IR.Region; stack_size::Integer = 102
     )
 end
 
+# An operation that puts something named `sym_name` on `tile`.
+tile_op(ctx, op::String, tile::IR.Value, sym_name::AbstractString, properties...; kwargs...) = create_op(
+    op, loc(ctx);
+    operands = IR.Value[tile],
+    properties = ["sym_name" => IR.Attribute(String(sym_name); context = ctx), properties...],
+    kwargs...,
+)
+
 # `aie.buffer`: a named buffer in the memory of `tile`, which its core addresses
 # directly.
-function buffer_op(ctx, tile::IR.Value, sym_name::AbstractString, memref_type::IR.Type)
-    return create_op(
-        "aie.buffer", loc(ctx);
-        operands = IR.Value[tile],
-        results = [memref_type],
-        properties = ["sym_name" => IR.Attribute(String(sym_name); context = ctx)],
+buffer_op(ctx, tile::IR.Value, sym_name::AbstractString, memref_type::IR.Type) =
+    tile_op(ctx, "aie.buffer", tile, sym_name; results = [memref_type])
+
+# `aie.lock`: a lock of `tile` that counts from `init`.
+lock_op(ctx, tile::IR.Value, sym_name::AbstractString, init::Integer) =
+    tile_op(ctx, "aie.lock", tile, sym_name, "init" => i32(init, ctx); results = [IR.IndexType(; context = ctx)])
+
+# `aie.use_lock`: wait until `lock` counts at least `value` and take that off, or add it.
+for (jl_name, action) in ((:acquire_lock_op, 2), (:release_lock_op, 1))
+    @eval $jl_name(ctx, lock::IR.Value, value::IR.Value) =
+        create_op("aie.use_lock", loc(ctx); operands = IR.Value[lock, value], properties = ["action" => i32($action, ctx)])
+end
+
+# `aie.route_endpoint`: a DMA channel of `tile`, which `aiecc` chooses. The host's end of a
+# FIFO has the FIFO's name as `fifoName` too.
+function route_endpoint_op(ctx, tile::IR.Value, sym_name::AbstractString; host::Bool = false)
+    bundle = "bundle" => i32(1, ctx) # the DMA's wires
+    fifo = host ? ("fifoName" => IR.Attribute(String(sym_name); context = ctx),) : ()
+    return tile_op(ctx, "aie.route_endpoint", tile, sym_name, bundle, fifo...)
+end
+
+# `aie.route`: a stream from one endpoint to one or more others.
+route_op(ctx, source::String, destinations::Vector{String}) = create_op(
+    "aie.route", loc(ctx);
+    properties = ["sources" => symbols([source], ctx), "destinations" => symbols(destinations, ctx)],
+)
+
+# `aie.objectfifo.pool`: `depth` objects of type `T` in the memory of `tile`, each of which is
+# filled and drained as a whole (one `aie.objectfifo.segment`).
+function objectfifo_pool_op(ctx, tile::IR.Value, sym_name::AbstractString, T::Type{<:Tile}, depth::Integer)
+    segments = IR.Block(IR.Type[], IR.Location[])
+    push!(
+        segments, create_op(
+            "aie.objectfifo.segment", loc(ctx);
+            properties = [
+                "sym_name" => IR.Attribute("whole"; context = ctx),
+                "offset" => i32(0, ctx), "size" => i32(length(T), ctx),
+            ],
+        )
+    )
+    return tile_op(
+        ctx, "aie.objectfifo.pool", tile, sym_name,
+        "depth" => i32(depth, ctx),
+        "disableSynchronization" => IR.Attribute(false; context = ctx),
+        "elemType" => IR.Attribute(memref_type(ctx, T));
+        regions = [region(segments)],
+    )
+end
+
+# `aie.objectfifo.dma_endpoint` that fills a pool, and `aie.objectfifo.core_endpoint` that
+# drains it: the core acquires and releases the objects by the name of this endpoint.
+for (jl_name, op_name, role) in (
+        (:dma_fills_op, "aie.objectfifo.dma_endpoint", 0),
+        (:core_drains_op, "aie.objectfifo.core_endpoint", 1),
+    )
+    @eval $jl_name(ctx, tile::IR.Value, sym_name::AbstractString, pool::String) = tile_op(
+        ctx, $op_name, tile, sym_name,
+        "pool" => IR.FlatSymbolRefAttribute(pool; context = ctx), "role" => i32($role, ctx),
     )
 end
 
@@ -275,6 +335,24 @@ next_bd_op(ctx, dest::IR.Block) = IR.create_operation_common(
     "aie.next_bd", loc(ctx);
     results = IR.Type[], operands = IR.Value[], successors = IR.Block[dest],
     result_inference = false,
+)
+
+# The region of a DMA task that runs the buffer descriptors of `blocks` one after another.
+function descriptor_chain(ctx, blocks::Vector{IR.Block})
+    chain = IR.Region()
+    for (i, block) in enumerate(blocks)
+        push!(block, i < length(blocks) ? next_bd_op(ctx, blocks[i + 1]) : end_op(ctx))
+        push!(chain, block)
+    end
+    return chain
+end
+
+# A value of the design that a sequence on its own uses, such as a buffer, by its name in the
+# design: `splice_sequence` puts the value there in its place.
+placed_op(ctx, sym_name::AbstractString, type::IR.Type) = create_op(
+    "iron.placed", loc(ctx);
+    results = [type],
+    properties = ["sym_name" => IR.Attribute(String(sym_name); context = ctx)],
 )
 
 for (jl_name, op_name) in (

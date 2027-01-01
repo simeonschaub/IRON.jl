@@ -294,20 +294,27 @@ function relocate_manifest(
     return replace(manifest, r"\"[^\"\\]*\"" => string -> "\"" * relocate_paths(string[2:(end - 1)], here) * "\"")
 end
 
-# `sequence` with the memory tiles' transfers of links that keep what they are sent (see
-# `kept.jl`) on the tiles and channels that `design` was placed with. Several links can be on
-# one tile, so the channels of a link are those of the tasks that use its buffer.
+# `sequence` with the transfers of memory tiles that keep what they are sent (see `kept.jl`) on
+# the buffers, locks, tiles and channels of `design`. Several links can be on one tile, so the
+# channels of a link are those of the tasks that use its buffer.
 function placed_tasks(design::AbstractString, sequence::AbstractString)
-    endpoint = r"aiex\.dma_configure_task_for @([\w$.-]+)_(recv|send) "
-    occursin(endpoint, sequence) || return sequence
-    placed = r"aiex\.dma_configure_task(\(%[\w$.-]+, (S2MM|MM2S), \d+\)) \{[^}]*?aie\.dma_bd\(%([\w$.-]+)_kept "
-    channels = Dict((m[3], m[2]) => m[1] for m in eachmatch(placed, design))
+    missing_from(name) = error("IRON: the runtime sequence programs the memory tile of \"$name\", which the checkpointed design does not")
+    # Each `placed_op` is a line of its own, and its value is used as `%3`, say.
+    for (line, value, name, what) in eachmatch(r"(\h*(%\d+) = \"iron\.placed\"\(\) <\{sym_name = \"([^\"]+)_(\w+)\"\}>.*\n)", sequence)
+        placed = match(Regex("(%\\S+) = aie\\.(?:buffer|lock)\\(.*sym_name = \"\\Q$(name)_$what\\E\""), design)
+        placed === nothing && missing_from(name)
+        sequence = replace(replace(sequence, line => ""), Regex("$value\\b") => placed[1])
+    end
+    task = r"\"aiex\.dma_configure_task_for\"\(\) <\{alloc = @([\w$.-]+)_(recv|send)\b(.*?)\}> \(\{(.*?)\}\) : \(\)"s
+    placed = r"aiex\.dma_configure_task\((%[\w$.-]+), (S2MM|MM2S), (\d+)\) \{[^}]*?aie\.dma_bd\(%([\w$.-]+)_kept "
+    channels = Dict((m[4], m[2]) => (m[1], m[3]) for m in eachmatch(placed, design))
     return replace(
-        sequence, endpoint => function (task)
-            name, way = match(endpoint, task)
-            channel = get(channels, (name, way == "recv" ? "S2MM" : "MM2S"), nothing)
-            channel === nothing && error("IRON: the runtime sequence programs the memory tile of \"$name\", which the checkpointed design does not")
-            return "aiex.dma_configure_task$channel "
+        sequence, task => function (text)
+            name, way, properties, body = match(task, text)
+            direction, number = way == "recv" ? ("S2MM", 0) : ("MM2S", 1)
+            haskey(channels, (name, direction)) || missing_from(name)
+            tile, channel = channels[(name, direction)]
+            return "\"aiex.dma_configure_task\"($tile) <{channel = $channel : i32, direction = $number : i32$properties}> ({$body}) : (index)"
         end
     )
 end
