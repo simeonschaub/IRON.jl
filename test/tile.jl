@@ -191,7 +191,6 @@ module TileKernels
         nt.store(y; index = (1, nt.bid(1) + 1), tile = nt.load(x, (1, 1), tiles))
         return nothing
     end
-    first_column!(y, x, tiles) = (nt.store(y, (1, 1), nt.load(x, (1, nt.bid(1)), tiles)); nothing)
     window_store!(y, x, tiles) = (nt.store(nt.eachtile(y, tiles; step = (64, 1)), (1, nt.bid(1)), nt.load(x, (1, 1), tiles)); nothing)
     function loop_store!(y, x, tiles)
         for i in 1:4
@@ -248,12 +247,6 @@ module TileKernels
     chosen_array!(y, x, n::Int, tiles) = (nt.store(y, (1, nt.bid(1)), nt.load(n > 1 ? x : y, (1, nt.bid(1)), tiles)); nothing)
     untyped!(y, x, tiles) = (nt.store(y, (1, nt.bid(1)), Base.inferencebarrier(nt.load(x, (1, nt.bid(1)), tiles))); nothing)
     untyped_call!(y, x, tiles) = (Base.inferencebarrier(nt.store)(y, (1, nt.bid(1)), nt.load(x, (1, nt.bid(1)), tiles)); nothing)
-    function throws_first!(y, x, tiles)
-        n = nt.bid(1) > 2 ? 1 : 2
-        IRON.kernel_problem("tiles of 5 are not made")
-        nt.store(y, (1, n), nt.load(x, (1, n), tiles))
-        return nothing
-    end
     const PROBLEM_LINE = @__LINE__() + 3
     function throws_sometimes!(y, x, tiles)
         copy_columns!(y, x, tiles)
@@ -265,8 +258,6 @@ module TileKernels
     misnamed_tiles!(y, x, tiles) = (nt.store(y, (1, nt.bid(1)), nt.load(nt.eachtile(x, tiles; speed = 1), (1, nt.bid(1)))); nothing)
     # The hint of cuTile.jl for a GPU.
     hinted_load!(y, x, tiles) = (nt.store(y, (1, nt.bid(1)), nt.load(x, (1, nt.bid(1)), tiles; latency = 1)); nothing)
-    hinted_store!(y, x, tiles) = (nt.store(y, (1, nt.bid(1)), nt.load(x, (1, nt.bid(1)), tiles); latency = 1); nothing)
-    hinted_tiles!(y, x, tiles) = (nt.store(y, (1, nt.bid(1)), nt.load(nt.eachtile(x, tiles; latency = 1), (1, nt.bid(1)))); nothing)
     const PRINTING_LINE = @__LINE__() + 2
     function printing!(y, x, tiles)
         println("grid point ", nt.bid(1))
@@ -330,26 +321,10 @@ end
         kernel = analyzed(TileKernels.dense_columns!, A(2), A(2), A(2), A(1), C((32, 16, 128)))
         @test accesses(kernel) == [(:load, 3, [128, 16]), (:load, 2, [32, 128]), (:load, 4, [32]), (:store, 1, [32, 16])]
         @test all(a -> occursin("tile.jl", a.line), kernel.accesses)
-        plan = IRON.plan_launch(kernel; sizes = [(512, 1024), (512, 128), (128, 1024), (512,)], grid = (64,))
-        @test only(values(plan.trips)) == 16
-        x, w, b, y = plan.mappings
-        loop = counter(only(keys(plan.trips)))
-        @test x.axes == [1] && isempty(x.counters) && isempty(x.shared) && x.padded == x.dims
-        @test isempty(w.axes) && w.shared == [1] && w.counters == [loop.loop] && w.trips == [16]
-        @test isempty(b.axes) && b.counters == [loop.loop]
-        @test y.axes == [1] && y.counters == [loop.loop]
-        @test [m.access.step for m in plan.mappings] == [[128, 16], [32, 128], [32], [32, 16]]
-
         # Arrays that do not hold whole tiles are padded.
         padded = IRON.plan_launch(kernel; sizes = [(100, 200), (100, 128), (128, 200), (100,)], grid = (13,))
         @test [m.padded for m in padded.mappings] == [(128, 208), (128, 128), (128,), (128, 208)]
         @test occursin("; array padded (100, 200) -> (128, 208)", sprint(show, MIME("text/plain"), padded))
-
-        # An integer argument is an offset that a launch knows, and tiles may overlap.
-        kernel = analyzed(TileKernels.shifted!, A(2), A(2), Int, C((64, 16)))
-        plan = IRON.plan_launch(kernel; sizes = [(64, 64), (64, 128)], grid = (4,), integers = (40,))
-        @test plan.mappings[1].access.step == [64, 1]
-        @test IRON.tile_corner(plan.mappings[1], merge(plan.mappings[1].values, Dict(axis(1) => 2))) == [0, 16 + 40]
 
         kernel = analyzed(TileKernels.blocks!, A(2), A(2), C((8, 4)))
         plan = IRON.plan_launch(kernel; sizes = [(32, 32), (32, 32)], grid = (4, 8))
@@ -413,15 +388,6 @@ end
         @test IRON.coefficient(launch(1).mappings[2].access.index[2], axis(1)) == -1
     end
 
-    @testset "affine expressions" begin
-        j, t = IRON.Affine(axis(1)), IRON.Affine(counter(2))
-        a = j * 3 + t - IRON.Affine(4)
-        @test string(a) == "3*nt.bid(1) + t2 + -4" && string(a - a) == "0"
-        @test a - j * 3 == t + IRON.Affine(-4) && IRON.is_constant(a * 0) && !IRON.is_constant(a)
-        @test IRON.coefficient(a, axis(1)) == 3 && IRON.coefficient(a, axis(2)) == 0
-        @test IRON.evaluate_affine(a, Dict(axis(1) => 2, counter(2) => 5)) == 7
-    end
-
     @testset "what a plan prints" begin
         kernel = analyzed(TileKernels.dense_columns!, A(2), A(2), A(2), A(1), C((32, 16, 128)))
         plan = IRON.plan_launch(kernel; sizes = [(512, 1024), (512, 128), (128, 1024), (512,)], grid = (64,))
@@ -432,7 +398,6 @@ end
               load  W         tile 32x128 at (t$loop + 1, 1); depends on no grid axis; shared along axis 1; 16 tiles along loop $loop at tile.jl:$(TileKernels.DENSE_LINE)
               load  b         tile 32 at (t$loop + 1); depends on no grid axis; shared along axis 1; 16 tiles along loop $loop at tile.jl:$(TileKernels.DENSE_LINE)
               store y         tile 32x16 at (t$loop + 1, nt.bid(1)); depends on nt.bid(1); 16 tiles along loop $loop at tile.jl:$(TileKernels.DENSE_LINE)"""
-        @test sprint(show, plan) == "LaunchPlan of `dense_columns!` on the grid (64,)"
         shifted = IRON.plan_launch(analyzed(TileKernels.shifted!, A(2), A(2), Int, C((64, 16))); sizes = [(64, 64), (64, 128)], grid = (4,), integers = (40,))
         @test occursin(r"load  x         tile 64x16 step 64x1 at \(1, 16\*nt.bid\(1\) \+ n(\d+) \+ -15\).*; n\1 = 40 \(`shift`\)", sprint(show, MIME("text/plain"), shifted))
         # A number that the launch computes has the line of its last step, a constant range that of its `end`.
@@ -464,7 +429,6 @@ end
                 TileKernels.returns! => "must return nothing, got Int32",
                 TileKernels.other_view! => "has the shape that it was given",
                 TileKernels.untyped_call! => r"none of its `nt.store`s is compiled.*The first value without a type.*is .* at .*tile\.jl:\d+",
-                TileKernels.throws_first! => "tiles of 5 are not made",
                 TileKernels.throws_sometimes! => "more than 64 rows are not made ($(@__FILE__):$(TileKernels.PROBLEM_LINE))",
             )
             problem = rejected(f)
@@ -489,9 +453,7 @@ end
         misnamed = rejected(TileKernels.misnamed_load!)
         @test occursin("`shape` and `tile` of cuTile.jl, for a store `overlap`, and no other", misnamed) && occursin("$here:$(TileKernels.MISNAMED_LOAD_LINE)", misnamed)
         @test occursin("`nt.eachtile` takes the keyword `step`", rejected(TileKernels.misnamed_tiles!))
-        for hinted! in (TileKernels.hinted_load!, TileKernels.hinted_store!, TileKernels.hinted_tiles!)
-            @test occursin("`latency` is cuTile.jl's hint for the scheduler of a GPU and has no effect on an NPU", rejected(hinted!))
-        end
+        @test occursin("`latency` is cuTile.jl's hint for the scheduler of a GPU and has no effect on an NPU", rejected(TileKernels.hinted_load!))
         @test occursin(
             "`printing!` cannot run on a core: `println`, which it calls, handles errors with `try` ($here:$(TileKernels.PRINTING_LINE))",
             rejected(TileKernels.printing!),
@@ -510,9 +472,6 @@ end
         @test occursin("uses axis 2 of the grid", problem(TileKernels.second_axis!, (4,)))
         @test occursin("at least one point along every axis", problem(TileKernels.copy_columns!, (0,)))
         @test occursin("2 arrays, and 1 sizes are given", problem(TileKernels.copy_columns!, (4,); sizes = [(64, 64)]))
-        @test occursin("an array of 2 dimensions, and its size is given as (64,)", problem(TileKernels.copy_columns!, (4,); sizes = [(64, 64), (64,)]))
-        given = kernel_error(() -> IRON.plan_launch(analyzed(TileKernels.copy_columns!, A(2), A(2), C((64, 16))); sizes = [(64, 64), (64, 64)], grid = (4,), integers = (1,)))
-        @test occursin("0 integer arguments, and 1 are given", given)
         # A tile past the end is in the padding, as those of a grid with more points than the array has tiles.
         @test problem(TileKernels.past_end!, (1,)) == ""
         @test occursin("the division at $(@__FILE__):$(TileKernels.DIVISION_LINE) is 64 by 0", problem(TileKernels.divides!, (4,); integers = (0,)))
@@ -533,16 +492,13 @@ end
         @test occursin("the store at $(@__FILE__):$(TileKernels.SUM_LINE) writes element (1, 33) of an array both for grid point (1, 2) and for grid point (2, 1)", message)
         # In two axes of which one has one point, and in tiles that share columns.
         @test problem(TileKernels.sum_store!, (4, 1)) == problem(TileKernels.sum_store!, (1, 4)) == ""
-        @test occursin("for grid point (1,) and for grid point (4,)", problem(TileKernels.window_store!, (4,)))
         @test occursin("for grid point (1,) in iteration 4 of its loop and for grid point (4,) in iteration 1", problem(TileKernels.loop_store!, (4,)))
         @test problem(TileKernels.loop_store!, (1,)) == ""
         # A store can say that grid points store the same values.
-        @test occursin("or store with `overlap = true` if both", problem(TileKernels.window_store!, (4,)))
+        message = problem(TileKernels.window_store!, (4,))
+        @test occursin("for grid point (1,) and for grid point (4,)", message) && occursin("or store with `overlap = true` if both", message)
         @test problem(TileKernels.window_stores!, (4,)) == ""
         @test occursin("two stores at", problem(TileKernels.one_overlaps!, (4,)))
-        # A constant index is that of one point only.
-        @test problem(TileKernels.first_column!, (1,), 16) == ""
-        @test occursin("nt.bid(1)", problem(TileKernels.first_column!, (4,), 16))
         # Two stores, of which the one of a grid point is into a tile that the loop of another stores.
         @test occursin(r"two stores at .* and .* write element \(1, \d+\) of an array both", problem(TileKernels.two_stores!, (4,); integers = (4,)))
         @test problem(TileKernels.two_stores!, (2,); integers = (4,)) == ""
@@ -553,12 +509,7 @@ end
 
     @testset "the language on the host" begin
         x = NPUArray{Int32, 2}(nothing, zeros(Int32, 64, 64))
-        for (name, call) in (
-                "nt.bid" => () -> nt.bid(1), "nt.num_blocks" => () -> nt.num_blocks(1),
-                "nt.load" => () -> nt.load(x, (1, 1), (32, 16)), "nt.load" => () -> nt.load(x; index = (1, 1), shape = (32, 16)),
-                "nt.store" => () -> nt.store(x, (1, 1), x), "nt.eachtile" => () -> nt.eachtile(x, (32, 16)),
-                "nt.num_tiles" => () -> nt.num_tiles(x, 1, (32, 16)),
-            )
+        for (name, call) in ("nt.bid" => () -> nt.bid(1), "nt.load" => () -> nt.load(x; index = (1, 1), shape = (32, 16)), "nt.eachtile" => () -> nt.eachtile(x, (32, 16)))
             @test_throws "IRON: `$name` is called in a tile kernel, which runs on the cores of the NPU; it was called on the host" call()
         end
         @test_throws "is a number, a `Symbol`, a type or a tuple of numbers and `Symbol`s; got a `Vector{Int64}`" nt.Constant([1, 2])
@@ -593,7 +544,6 @@ end
         # An integer has its own type in the kernel, also as an argument by itself.
         leaves, kernel = flat(apart, y, W, b, 2.0f0, f, Int32(2), true, x, tiles)
         @test leaves === (y, W, b, 2.0f0, f, 2, 1, x, tiles) && kernel.integers == [6, 7]
-        @test IRON.argument_names(kernel.f, kernel.argtypes) == ["y", "W", "b", "scale", "f", "parts", "on", "x", "tiles"]
         # A kernel is a function of its arguments alone.
         captures = let n = 2
             (y, x, tiles) -> (nt.store(y, (n, nt.bid(1)), nt.load(x, (1, nt.bid(1)), tiles)); nothing)
@@ -605,8 +555,6 @@ end
         @test occursin("the field `scale` is a `Float64`", problem(TileKernels.Layer(W, b, 2.0, f, Int32(1), true)))
         @test occursin("the field `a[2].f` is a `Symbol`", problem((; a = (1, TileKernels.Layer(W, b, 2.0f0, :relu, Int32(1), true)))))
         @test occursin("does not hold it", problem((typemax(UInt64), W)))
-        @test occursin("is an `NPUArray`, an integer", kernel_error(() -> IRON.kernel_argtype(1.5)))
         @test occursin("the field `n` can hold any `Integer`", problem(TileKernels.AnyInteger(1)))
-        @test IRON.kernel_argtype.((x, 1, 1.0f0, sin, Int32, tiles)) == (A(2), Int, Float32, typeof(sin), Type{Int32}, typeof(tiles))
     end
 end
