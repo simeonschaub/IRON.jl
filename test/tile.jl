@@ -3927,6 +3927,20 @@ end
         @test length(core.loads) == 2 && all(l -> l.hold > 0, values(core.loads)) && allunique(core.buffer)
     end
 
+    @testset "shapes of tiles that do not fit" begin
+        # An error, as tiles of other sizes would be read or written past their end.
+        for (problem, f) in (
+                ("tiles of (16, 4), (32, 2) do not broadcast to one shape", t -> t .+ reshape(t, 32, 2)),
+                ("a broadcast that gives a tile of (32, 2) is stored in one of (16, 4)", t -> (zeros(Float32, 16, 4) .= reshape(t, 32, 2) .+ 1)),
+                ("`copyto!` of a tile of 64 elements to one of 32", t -> copyto!(zeros(Float32, 16, 2), t)),
+                ("a tile of (16, 4) has 64 elements, and one of (5, 5) has 25", t -> reshape(t, 5, 5)),
+            )
+            A = nt.TileArray{Float32, 2}
+            message = kernel_error(() -> IRON.tile_kernel(TileKernels.applied!, Tuple{A, A, typeof(nt.Constant(f)), typeof(nt.Constant((16, 4)))}))
+            @test occursin(problem, message) && occursin(r" at .*tile\.jl:\d+$", message)
+        end
+    end
+
     @testset "rows of a tile that are inserted" begin
         # Rows are copied in the longest vectors that both tiles are multiples of, from 16 bytes on, others an element at a time.
         lanes(T, rows, blocks) = IRON.part_lanes(nt.Tile{T, Tuple{rows * blocks, 16}}, nt.Tile{T, Tuple{rows, 16}})

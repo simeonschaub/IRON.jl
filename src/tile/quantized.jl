@@ -91,8 +91,8 @@ const ENDED_PROBLEM = "the last tile of rows of this matrix in low precision end
         ::QuantizedTileArray{T, Chunk, State}, ::Val{Shape}, ::Val{Step}, ::Val{Ends},
     ) where {T, Chunk, State, Shape, Step, Ends}
     problem = chunk_problem(Chunk, T, Shape, Step)
-    problem === nothing || return :(kernel_problem($problem))
-    any(((state, edge),) -> state === :ended && edge === :pad, zip(State, Ends)) && return :(kernel_problem($ENDED_PROBLEM))
+    problem === nothing || return problem_code(problem)
+    any(((state, edge),) -> state === :ended && edge === :pad, zip(State, Ends)) && return problem_code(ENDED_PROBLEM)
     return map((state, edge) -> edge === :pad ? :pad : state === :whole ? :overlap : state, State, Ends)
 end
 

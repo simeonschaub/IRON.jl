@@ -231,6 +231,10 @@ The tiles of `shape` along `axis` of `A`: `cld(size(A, axis), shape[axis])`.
 @inline tile_index(index::Integer) = (Int(index),)
 @inline tile_index(index::Tuple) = map(Int, index)
 
+# The code of a generated function that reports `message`. It has a line, as what has none is on no
+# line of the kernel that it is inlined into.
+problem_code(message::String) = Expr(:block, LineNumberNode(@__LINE__, Symbol(@__FILE__)), :(kernel_problem($message)))
+
 # cuTile.jl's `load` and `store` take hints for a transfer as keywords, none
 # of which means anything on the NPU.
 @inline check_keywords(::@NamedTuple{}) = nothing
@@ -502,12 +506,12 @@ end
 # `zeros(Float32, tm, tn)` is what a sum of products starts from. The methods
 # are in the method table of IRON's interpreter, so on the host the functions
 # make arrays as ever.
-Base.Experimental.@overlay IRONMethodTable @inline Base.zeros(::Type{T}, dims::NTuple{N, Int}) where {T, N} =
-    filled_tile(Tile{T, Tuple{dims...}}, zero(T))
-Base.Experimental.@overlay IRONMethodTable @inline Base.ones(::Type{T}, dims::NTuple{N, Int}) where {T, N} =
-    filled_tile(Tile{T, Tuple{dims...}}, one(T))
-Base.Experimental.@overlay IRONMethodTable @inline Base.fill(x, dims::NTuple{N, Int}) where {N} =
-    filled_tile(Tile{typeof(x), Tuple{dims...}}, x)
+Base.Experimental.@overlay IRONMethodTable @inline Base.zeros(::Type{T}, dims::NTuple{N, Integer}) where {T, N} =
+    filled_tile(Tile{T, Tuple{map(Int, dims)...}}, zero(T))
+Base.Experimental.@overlay IRONMethodTable @inline Base.ones(::Type{T}, dims::NTuple{N, Integer}) where {T, N} =
+    filled_tile(Tile{T, Tuple{map(Int, dims)...}}, one(T))
+Base.Experimental.@overlay IRONMethodTable @inline Base.fill(x, dims::NTuple{N, Integer}) where {N} =
+    filled_tile(Tile{typeof(x), Tuple{map(Int, dims)...}}, x)
 
 """
     nt.arange(n; dtype = Int32, start = 1, step = 1) -> Tile
@@ -553,6 +557,14 @@ end
 @inline counting_number(::Type{T}, x) where {T <: Integer} = unsafe_trunc(T, x)
 @inline counting_number(::Type, x) = Float32(x)
 
+# Tells a kernel that a tile of the size `From` is none of the size `To`, as `What` needs it.
+@generated function size_problem(::Val{What}, ::Val{From}, ::Val{To}) where {What, From, To}
+    message = What === :copyto! ? "`copyto!` of a tile of $(prod(From)) elements to one of $(prod(To))" :
+        What === :reshape ? "a tile of $From has $(prod(From)) elements, and one of $To has $(prod(To))" :
+        "a broadcast that gives a tile of $From is stored in one of $To"
+    return problem_code(message)
+end
+
 # copyto!(dest::Tile, src::Tile) -> dest
 #
 # Copy the elements of `src` to `dest`, a tile of as many elements of the same
@@ -560,7 +572,7 @@ end
 # tile in place is.
 @inline function Base.copyto!(dest::Tile{T}, src::Tile{T}) where {T}
     n = length(dest)
-    length(src) == n || throw(KernelError("`copyto!` of a tile of $(length(src)) elements to one of $n"))
+    length(src) == n || size_problem(Val(:copyto!), Val(size(src)), Val(size(dest)))
     copy_whole!(tile_view(Tile{T, Tuple{n}}, dest, 0), tile_view(Tile{T, Tuple{n}}, src, 0))
     return dest
 end
@@ -715,7 +727,7 @@ end
     else
         return nothing
     end
-    return :(kernel_problem($message))
+    return problem_code(message)
 end
 
 # `index` with a 1 for each of the `N` dimensions that it leaves out, as an index of an array may leave
@@ -777,8 +789,7 @@ end
 # The elements of `tile` as a tile of the constant size `dims`, without a copy:
 # the same memory, as `reshape` of an array is.
 @inline function Base.reshape(t::Tile{T}, dims::Vararg{Int, N}) where {T, N}
-    prod(dims) == length(t) ||
-        throw(KernelError("a tile of $(size(t)) has $(length(t)) elements, and one of $dims has $(prod(dims))"))
+    prod(dims) == length(t) || size_problem(Val(:reshape), Val(size(t)), Val(dims))
     return tile_view(Tile{T, Tuple{dims...}}, t, 0)
 end
 # One dimension may be `:`, as for an array.
@@ -1024,6 +1035,8 @@ struct TileStyle <: Base.Broadcast.BroadcastStyle end
 Base.Broadcast.BroadcastStyle(::Type{<:Tile}) = TileStyle()
 Base.Broadcast.BroadcastStyle(s::TileStyle, ::Base.Broadcast.DefaultArrayStyle{0}) = s
 Base.Broadcast.BroadcastStyle(s::TileStyle, ::TileStyle) = s
+# The shapes are checked where the loop of a broadcast is made, which says what is wrong with them.
+@inline Base.Broadcast.instantiate(bc::Base.Broadcast.Broadcasted{TileStyle}) = bc
 Base.Broadcast.broadcastable(t::Tile) = t
 
 # `T.(x)` converts the elements, which for a vector is `convert_elements`.
@@ -1206,13 +1219,10 @@ function ruled_code(@nospecialize(BC); lanes::Bool = false)
     end
     top = node(BC, :bc)
     lanes || (push!(code.args, :(return $(top[1]))); return code)
-    # The rows of the result, if the tiles broadcast: `copy` reports those
-    # that do not.
-    M = try
-        first(broadcast_matrix(tiles))
-    catch
-        0
-    end
+    # The rows of the result, if the tiles broadcast: `broadcast_loop` reports
+    # those that do not.
+    shape = broadcast_matrix(tiles)
+    M = shape isa String ? 0 : first(shape)
     l = name(:l)
     push!(code.args, :($l = widest_lanes(Val($M), $(widths...))))
     for a in applied
@@ -1226,7 +1236,7 @@ end
 
 # The problem of a function of a broadcast that has no method for `lanes`,
 # what it is applied to.
-@generated no_lanes(::F, lanes::Vararg{Any, A}) where {F, A} = :(kernel_problem($(no_lanes_message(F, lanes))))
+@generated no_lanes(::F, lanes::Vararg{Any, A}) where {F, A} = problem_code(no_lanes_message(F, lanes))
 function no_lanes_message(@nospecialize(F), lanes)
     operand(@nospecialize(V)) = V <: Vec ? "a tile of $(eltype(V))" : "a $V"
     operands = Any[L.parameters[1] for L in lanes if !(L.parameters[1] <: Base.RefValue)]
@@ -1245,19 +1255,20 @@ matrix_shape(::Type{<:Tile{T, Tuple{M, N}}}) where {T, M, N} = (M, N)
 
 tiles_among(types) = Any[T for T in types if T <: Union{Tile, Window}]
 
-# The shape of the result of a broadcast over arguments of these types, as a matrix.
+# The shape of the result of a broadcast over arguments of these types, as a matrix, or a `String`
+# that says why there is none.
 function broadcast_matrix(types)
     tiles = tiles_among(types)
     if any(T -> ndims(T) > 2, tiles)
         split = split_dimensions(tiles)
-        return split isa String ? throw(KernelError(split)) : map(prod, split)
+        return split isa String ? split : map(prod, split)
     end
     shapes = Tuple{Int, Int}[matrix_shape(T) for T in tiles]
-    isempty(shapes) && throw(KernelError("a broadcast over tiles has a tile among its arguments"))
+    isempty(shapes) && return "a broadcast over tiles has a tile among its arguments"
     M, N = maximum(first, shapes), maximum(last, shapes)
     for (m, n) in shapes
         ((m == M || m == 1) && (n == N || n == 1)) ||
-            throw(KernelError("tiles of $(join(shapes, ", ")) do not broadcast to one shape"))
+            return "tiles of $(join(map(size, tiles), ", ")) do not broadcast to one shape"
     end
     return M, N
 end
@@ -1296,15 +1307,9 @@ end
 
 # Tells a kernel why a broadcast over these arguments is none of matrices.
 @generated function check_dimensions(args::Vararg{Any, A}) where {A}
-    tiles = tiles_among(args)
-    problem = any(T -> ndims(T) > 2, tiles) ? split_dimensions(tiles) : nothing
-    return problem isa String ? :(kernel_problem($problem)) : nothing
+    shape = broadcast_matrix(args)
+    return shape isa String ? problem_code(shape) : nothing
 end
-
-# The element type of an argument of a broadcast.
-lane_type(::Type{<:Tile{T}}) where {T} = T
-lane_type(::Type{T}) where {T <: Number} = T
-lane_type(@nospecialize(T)) = throw(KernelError("a broadcast over tiles takes tiles and numbers, not a $T"))
 
 # The vector of `L` lanes that argument `x` of a broadcast to `M x N` has for
 # the rows from `i` on of column `j`.
@@ -1330,10 +1335,11 @@ end
 end
 
 # The element type of the vectors that the function of a broadcast returns.
-lanes_eltype(::Type{Vec{L, T}}, ::Val{L}) where {L, T} = T
-lanes_eltype(@nospecialize(V), ::Val{L}) where {L} = throw(
-    KernelError("the function of a broadcast over tiles has to return a `Vec` of $L lanes for vectors of the elements; it returns a $V")
-)
+@inline lanes_eltype(::Type{Vec{L, T}}, ::Val{L}) where {L, T} = T
+@generated function lanes_eltype(::Type{V}, ::Val{L}) where {V, L}
+    message = "the function of a broadcast over tiles has to return a `Vec` of $L lanes for vectors of the elements; it returns a `$V`"
+    return problem_code(message)
+end
 
 @inline flat(bc::Base.Broadcast.Broadcasted{TileStyle}) = Base.Broadcast.flatten(ruled(bc))
 
@@ -1398,7 +1404,7 @@ end
 @inline Base.copyto!(dest::Tile, bc::Base.Broadcast.Broadcasted{TileStyle}) = copy_lanes!(dest, bc)
 @inline function copy_lanes!(dest::Tile{T}, bc::Base.Broadcast.Broadcasted{TileStyle}) where {T}
     f, shape, m, l, args = broadcast_loop(bc)
-    size(dest) == shape || throw(KernelError("a broadcast that gives a tile of $shape is stored in one of $(size(dest))"))
+    size(dest) == shape || size_problem(Val(:broadcast), Val(shape), Val(size(dest)))
     M = lane_count(m)
     N = length(dest) ÷ M
     out = tile_view(Tile{T, Tuple{M, N}}, dest, 0)
@@ -1445,10 +1451,10 @@ lane_count(::Val{L}) where {L} = L
 @generated function permuted_matrix(t::Tile{T, D}, ::Val{perm}) where {T, D, perm}
     dims = (D.parameters...,)
     isperm(perm) && length(perm) == length(dims) ||
-        return :(kernel_problem("`permutedims` takes a permutation of the dimensions of its tile"))
+        return problem_code("`permutedims` takes a permutation of the dimensions of its tile")
     long = [d for d in perm if dims[d] > 1]
     length(long) <= 2 ||
-        return :(kernel_problem("`permutedims` is of a tile with at most two dimensions of more than one element"))
+        return problem_code("`permutedims` is of a tile with at most two dimensions of more than one element")
     shape = map(d -> dims[d], perm)
     issorted(long) && return :(reshape(t, $shape))
     return :(reshape(transpose(reshape(t, $(dims[long[2]]), $(dims[long[1]]))), $shape))

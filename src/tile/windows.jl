@@ -131,7 +131,7 @@ end
         else
             continue
         end
-        return :(kernel_problem($message))
+        return problem_code(message)
     end
     return nothing
 end

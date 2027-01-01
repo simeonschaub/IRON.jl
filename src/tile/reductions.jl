@@ -92,7 +92,7 @@ end
 
 @generated function reduced(op::F, t::Tile{T, D}, ::Val{Dims}) where {F, T, D, Dims}
     all(d -> d isa Int && d >= 1, Dims) ||
-        return :(kernel_problem($("the dimensions that a tile is reduced over are positive integers, not $Dims")))
+        return problem_code("the dimensions that a tile is reduced over are positive integers, not $Dims")
     shape = (D.parameters...,)
     steps, result = reduction_steps(T, shape, Dims)
     kept = isempty(steps) || (length(steps) == 1 && steps[1][1] === :pairs) ? T : kept_type(F, T)

@@ -29,7 +29,7 @@ column of a matrix whose rows are not whole vectors starts within one, at a
 place that repeats every 8 columns.
 """
 @generated function blocked!(out::Tile{Int8, Tuple{L}}, tile::Tile{Int8, Tuple{M, N}}, first::Int, ::Val{C}) where {L, M, N, C}
-    (M % 8 == 0 && C % 8 == 0 && L == M * C) || return :(kernel_problem($INT8_PROBLEM))
+    (M % 8 == 0 && C % 8 == 0 && L == M * C) || return problem_code(INT8_PROBLEM)
     # The vectors of the 64 rows from `row` (from 0) on, of which the matrix has `held`.
     function rows(row, held)
         columns = map(0:7) do c

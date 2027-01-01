@@ -817,8 +817,14 @@ function launch_fields(kernel::TileKernel)
     fields, host = launch_values(ir, dead)
     for v in fields
         T = RegionIR.type(ir, v)
-        (T === Bool || T === Float32 || (T isa DataType && T <: Integer && sizeof(T) <= 8)) || throw(
-            KernelError("the tile kernel `$(kernel.f)` uses a value of type $T that is known when a launch starts: a core is sent integers and `Float32` numbers")
+        (T === Bool || T === Float32 || (T isa DataType && T <: Integer && sizeof(T) <= 8)) && continue
+        d = RegionIR.def(ir, v)
+        line = d isa RegionIR.ArgumentOf ? "" : " at $(kernel_line(ir, d.op))"
+        throw(
+            KernelError(
+                "the tile kernel `$(kernel.f)` computes a $T when a launch starts$line: a core is sent \
+                integers and `Float32` numbers, so convert what it is computed from, as in `1 / Float32(n)`"
+            )
         )
     end
     return fields, union(dead, host)
