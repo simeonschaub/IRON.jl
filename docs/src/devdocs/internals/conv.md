@@ -11,6 +11,7 @@ programs (`src/nn`).
 
 ```@docs
 Base.copy(::IRON.Conv{S}) where {S}
+Base.Array(::Union{IRON.Conv, IRON.Pooled})
 ```
 ```@autodocs
 Modules = [IRON]

@@ -691,13 +691,23 @@ Base.show(io::IO, p::MatMul{S}) where {S} = print(io, "MatMul{", S, "}(", size(p
 
 """
     copy(p::MatMul) -> NPUArray
-    NPUArray(p::MatMul) -> NPUArray
-    Array(p::MatMul) -> Array
 
 Compute the product on the NPU.
 """
 Base.copy(p::MatMul{S}) where {S} = mul!(_npu_empty(S, size(p)), p.a, p.b)
+
+"""
+    NPUArray(p::MatMul) -> NPUArray
+
+The same as `copy(p)`.
+"""
 NPUArray(p::MatMul) = copy(p)
+
+"""
+    Array(p::MatMul) -> Array
+
+Compute the product on the NPU and read it.
+"""
 Base.Array(p::MatMul) = Array(copy(p))
 Base.collect(p::MatMul) = Array(p)
 
@@ -1121,16 +1131,21 @@ Base.show(io::IO, ::MIME"text/plain", x::Union{Unevaluated, ColumnReduction}) = 
 
 """
     sum(x; dims = 1) -> ColumnReduction
-    maximum(x; dims = 1) -> ColumnReduction
 
-The sums or the largest elements of the columns of `x`, a matrix product or a
-broadcast expression over one that is not computed yet, to broadcast with `x` in a
-fused expression: `x ./ sum(x; dims = 1)` is then computed by the cores, for a
-product of `BFloat16` matrices (see [`@fuse`](@ref)). With other `dims`, `:`
+The sums of the columns of `x`, a matrix product or a broadcast expression over one
+that is not computed yet, to broadcast with `x` in a fused expression:
+`x ./ sum(x; dims = 1)` is then computed by the cores, for a product of `BFloat16`
+matrices (see [`@fuse`](@ref)). With other `dims`, `:`
 included, `x` is computed and read, and reduced on the host: the result is a
 number for `dims = :` and an `NPUArray` otherwise.
 """
 Base.sum(x::LazyMatrix; dims = :) = dims == 1 ? ColumnReduction(+, x) : host_reduction(sum, x, dims)
+
+"""
+    maximum(x; dims = 1) -> ColumnReduction
+
+The largest elements of the columns of `x`, for the same `x` and `dims` as `sum`.
+"""
 Base.maximum(x::LazyMatrix; dims = :) = dims == 1 ? ColumnReduction(max, x) : host_reduction(maximum, x, dims)
 
 function host_reduction(f, x::LazyMatrix, dims)

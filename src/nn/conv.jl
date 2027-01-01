@@ -113,15 +113,25 @@ Base.show(io::IO, ::MIME"text/plain", c::Union{Conv, Pooled}) = print(
 
 """
     copy(c::Conv) -> NPUArray
-    NPUArray(c::Conv) -> NPUArray
-    Array(c::Conv) -> Array
 
 Compute the convolution on the NPU. The same of a [`Pooled`](@ref) computes the
 pooled convolution.
 """
 Base.copy(c::Conv{S}) where {S} = fused_conv!(_npu_empty(S, size(c)), nothing, c, Any[])
 Base.copy(p::Pooled) = copy(Broadcast.broadcasted(identity, p))
+
+"""
+    NPUArray(c::Conv) -> NPUArray
+
+The same as `copy(c)`, also of a [`Pooled`](@ref).
+"""
 NPUArray(c::Union{Conv, Pooled}) = copy(c)
+
+"""
+    Array(c::Conv) -> Array
+
+Compute the convolution, or a [`Pooled`](@ref) one, on the NPU and read it.
+"""
 Base.Array(c::Union{Conv, Pooled}) = Array(copy(c))
 Base.collect(c::Union{Conv, Pooled}) = Array(c)
 

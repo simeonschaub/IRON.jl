@@ -28,6 +28,9 @@ Base.:>>(::Vec, ::Integer)
 Base.:<<(::Vec, ::Integer)
 vwindow
 vlt
+vle
+veq
+vne
 vselect
 vreinterpret
 Base.exp(::Vec{N, Float32}) where {N}
@@ -95,6 +98,7 @@ IRON.erfc
 Mat
 vmatmul
 vtranspose
+Base.transpose(::Mat)
 ```
 
 ## Element types in lower precision

@@ -37,6 +37,7 @@ MatMul
 Fused
 shift_round_saturate
 Base.sum(::Union{IRON.ColumnReduction, MatMul, IRON.Unevaluated{<:Any, 2}})
+Base.maximum(::Union{IRON.ColumnReduction, MatMul, IRON.Unevaluated{<:Any, 2}})
 ```
 
 ## Quantized and packed arrays
