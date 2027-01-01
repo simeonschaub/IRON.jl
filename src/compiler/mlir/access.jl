@@ -208,6 +208,28 @@ const SHIM_DMA = DMALimits(3, [1023, 1023], 2^20)
 const MEMTILE_DMA = DMALimits(4, [1023, 1023, 1023], 2^17)
 const CORE_DMA = DMALimits(3, [255, 255], 2^13, 255)
 
+"""
+    MemoryTileLimits
+
+What a memory tile supports besides its size. Its DMAs walk a buffer within `dma`. A lock
+counts to `lock_count`; more hangs the launch. A task runs `task_runs` times at most. A DMA
+channel queues `queued_tasks` besides the one that it runs, and loses any more, and has
+`channel_descriptors` buffer descriptors, which the channels with an even number share, of both
+directions, and those with an odd one.
+"""
+struct MemoryTileLimits
+    dma::DMALimits
+    lock_count::Int
+    task_runs::Int
+    queued_tasks::Int
+    channel_descriptors::Int
+end
+
+# NPU1 has the same limits: they are those of `AIE2TargetModel` in MLIR-AIE
+# (`getDmaBdWrapBits`, `getMaxLockValue`, `getMaxRepeatCount`, which leaves out the first run,
+# `getDmaTaskQueueDepth`, `getNumBDsInPool`), which the models of both devices inherit.
+const NPU2_MEMORY_TILE = MemoryTileLimits(MEMTILE_DMA, 63, 256, 4, 24)
+
 # The largest divisor of `n` that is at most `limit` and a multiple of `unit`.
 function largest_divisor(n::Int, limit::Int, unit::Int)
     for d in max(min(n, limit), 0):-1:1

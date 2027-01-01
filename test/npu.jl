@@ -1026,6 +1026,41 @@ if npu_present()
     end
 
     @testset "designs on the NPU" begin
+        @testset "a memory tile that sends what it keeps" begin
+            rng = Xoshiro(29)
+            compiled = IRON.compile(kept_program(1024, 5); checkpoint = true)
+            # Sent once by the host, twice up to 64 times, and every time beyond that or where it does not fit.
+            # Then several in a row: some sent once with the one before, and with waits between them.
+            for (K, times, wait) in (
+                    (1024, 5, false), (1024, 32, false), (1024, 33, false), (1024, 63, false), (1024, 64, false), (1024, 65, false),
+                    (4096, 40, false), (8192, 3, false), (1024, (4, 1, 1, 1, 1), false), (1024, (5, 1, 3, 7, 1, 2), true),
+                )
+                sequence = IRON.instructions(compiled, kept_program(K, times...; wait))
+                x = rand(rng, Int8, 16, K * length(times))
+                y = NPUArray(zeros(Int8, 16, K * sum(times)))
+                IRON.run!(sequence, NPUArray(x), y)
+                copies = map(enumerate(times)) do (i, n)
+                    objects = eachslice(reshape(view(x, :, (i - 1) * K .+ (1:K)), 16, 32, :); dims = 3)
+                    repeat(mapreduce(object -> vec(in_strips(object)), vcat, objects), n)
+                end
+                @test vec(Array(y)) == reduce(vcat, copies)
+            end
+            IRON.close_design!(compiled)
+        end
+
+        @testset "two links that keep what they send on one memory tile" begin
+            rng = Xoshiro(31)
+            compiled = IRON.compile(two_kept_program(1024, 5); checkpoint = true)
+            for (K, times) in ((1024, 5), (2048, 7))
+                sequence = IRON.instructions(compiled, two_kept_program(K, times))
+                a, b = rand(rng, Int8, 16, K), rand(rng, Int8, 16, K)
+                c = NPUArray(zeros(Int8, 16, K * times))
+                IRON.run!(sequence, NPUArray(a), NPUArray(b), c)
+                @test Array(c) == repeat(a .+ b, 1, times)
+            end
+            IRON.close_design!(compiled)
+        end
+
         @testset "another sequence on a compiled design" begin
             rng = Xoshiro(23)
             compiled = IRON.compile(add_one_words_program(256); checkpoint = true)

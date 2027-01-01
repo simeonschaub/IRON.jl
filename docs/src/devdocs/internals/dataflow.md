@@ -29,7 +29,7 @@ this context lacks the dialect; `aie-opt` accepts either.
 Modules = [IRON]
 Public = false
 Filter = x -> !(x isa Union{Function, Type}) || parentmodule(x) === IRON
-Pages = ["src/compiler/mlir/aie.jl", "src/compiler/mlir/dataflow.jl"]
+Pages = ["src/compiler/mlir/aie.jl", "src/compiler/mlir/dataflow.jl", "src/compiler/mlir/kept.jl"]
 ```
 
 ## Access patterns

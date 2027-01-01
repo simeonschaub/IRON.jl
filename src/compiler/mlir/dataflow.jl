@@ -208,6 +208,8 @@ struct Link
     src_offsets::Vector{Int}
     dst_offsets::Vector{Int}
     col::Union{Nothing, Int}
+    # The bytes of the memory tile for what is sent again, or 0 (see `kept.jl`).
+    kept::Int
 end
 
 # A DMA between host buffers and a FIFO endpoint. Each part is a host buffer
@@ -259,7 +261,7 @@ Register `worker` to run on the device for the lifetime of the sequence.
 start!(rt::Runtime, w::Worker) = (push!(rt.workers, w); rt)
 
 """
-    link!(rt, input => output; col)
+    link!(rt, input => output; col, kept = 0)
     link!(rt, input => outputs; offsets, col)
     link!(rt, inputs => output; offsets, col)
 
@@ -281,8 +283,31 @@ stream from the host is staged, fanned out and re-laid-out on its way to the cor
 `col` is the column of the memory tile to use. Without it `aiecc` chooses, by DMA
 channels alone; give it when the objects of several links would not fit in one
 memory tile's 512 KiB together.
+
+With `kept`, for one input that the host fills and one output, the memory tile has a
+buffer of that many bytes instead of the objects of the two FIFOs. It keeps what a
+[`fill!`](@ref) with `repeat` sends, if it fits, and sends it to the cores that many
+times. The host sends it once, twice for more than 32 times, and every time for more
+than 64 or if it does not fit. How much that is and how often is not part of the
+design, so it can differ between its sequences (see [`instructions`](@ref)). While one
+half of the buffer is sent, the next transfer is received into the other, if each fits
+a half. `output` sends its objects as they are or in strips of rows (`to_stream`).
+
+A memory tile takes only so many transfers from a sequence:
+
+  - A channel queues four besides the one that it runs. A `fill!` is one of them, two
+    if it is sent again, and up to four for more than 32 times or if it does not fit.
+    What is sent once goes with the `fill!` before it. A sequence that starts more
+    without an [`await!`](@ref) of a [`drain!`](@ref) between them is an error. The drain
+    has to take the results of all that was sent before: with less, the launch can hang.
+  - Transfers that differ in size, `repeat` or half of the buffer have buffer
+    descriptors of their own, until the end of the sequence. It can use 24 for both ways
+    of a link together, less those of other links: about twelve different `fill!`s. More
+    is an error.
+
+The `depth` of the two FIFOs has no effect, only the `consumer_depth` of `output`.
 """
-function link!(rt::Runtime, p::Pair; offsets = nothing, col::Union{Nothing, Integer} = nothing)
+function link!(rt::Runtime, p::Pair; offsets = nothing, col::Union{Nothing, Integer} = nothing, kept::Integer = 0)
     inputs = p.first isa ObjectFifo ? ObjectFifo[p.first] : collect(ObjectFifo, p.first)
     outputs = p.second isa ObjectFifo ? ObjectFifo[p.second] : collect(ObjectFifo, p.second)
     (isempty(inputs) || isempty(outputs)) && error("IRON: a link needs an input and an output")
@@ -299,9 +324,19 @@ function link!(rt::Runtime, p::Pair; offsets = nothing, col::Union{Nothing, Inte
             "IRON: cannot link \"$(inputs[1].name)\" ($(nbytes(inputs[1])) bytes per \
             object) to \"$(outputs[1].name)\" ($(nbytes(outputs[1])) bytes per object)"
         )
-        push!(rt.links, Link(inputs, outputs, Int[], Int[], col))
+        kept >= 0 || error("IRON: a memory tile cannot keep $kept bytes")
+        link = Link(inputs, outputs, Int[], Int[], col, kept)
+        if is_kept(link)
+            for f in (inputs[1], outputs[1])
+                f.repeat == 1 && f.from_stream === nothing || error("IRON: \"$(f.name)\" has `repeat` or `from_stream`, which a memory tile with `kept` does not follow")
+            end
+            kept_order(link)
+            kept_room(link, 1) > 0 || error("IRON: the $kept bytes that a memory tile keeps for \"$(inputs[1].name)\" are less than two objects")
+        end
+        push!(rt.links, link)
         return rt
     end
+    kept == 0 || error("IRON: a memory tile keeps what one FIFO sends to one other, and this link has $(length(parts)) at one end")
     T = eltype(tiletype(whole))
     for f in parts
         eltype(tiletype(f)) === T || error(
@@ -323,8 +358,8 @@ function link!(rt::Runtime, p::Pair; offsets = nothing, col::Union{Nothing, Inte
             \"$(whole.name)\" ($(length(tiletype(whole))) elements)"
         )
     end
-    link = length(inputs) > 1 ? Link(inputs, outputs, offsets, Int[], col) :
-        Link(inputs, outputs, Int[], offsets, col)
+    link = length(inputs) > 1 ? Link(inputs, outputs, offsets, Int[], col, 0) :
+        Link(inputs, outputs, Int[], offsets, col, 0)
     push!(rt.links, link)
     return rt
 end
@@ -621,6 +656,7 @@ function check_sequence(p::Program)
             push!(retired, t)
         end
     end
+    check_kept_names(p)
     return nothing
 end
 
@@ -641,7 +677,7 @@ end
 DesignContext() = DesignContext(Dict{String, String}(), Dict{Type, RegionIR.IR}())
 
 """
-    CoreContext(design)
+    CoreContext(design, endpoints = Dict())
 
 What the kernels of one core of a design share while they are compiled.
 """
@@ -649,14 +685,17 @@ mutable struct CoreContext
     const design::DesignContext
     # Whether the core has a `vsrs` that shifts, and so rounds halves upwards.
     shifts::Bool
+    # The names of the core's endpoints that have others than their FIFOs, by the
+    # FIFO's: those that a memory tile's program feeds (see `kept_endpoint`).
+    const endpoints::Dict{String, String}
 end
-CoreContext(design::DesignContext) = CoreContext(design, false)
+CoreContext(design::DesignContext, endpoints = Dict{String, String}()) = CoreContext(design, false, endpoints)
 
 # The core body of a worker: an unbounded scf.for, so the core loops forever and is
 # paced by FIFO backpressure. Each iteration either acquires one tile per endpoint,
 # runs the kernel and releases them, or runs the worker's own program, which does
 # its acquiring and releasing itself.
-function emit_core_body!(ctx::IR.Context, design::DesignContext, @nospecialize(w::Worker), scratch::Vector{IR.Value}, device)
+function emit_core_body!(ctx::IR.Context, core::CoreContext, @nospecialize(w::Worker), scratch::Vector{IR.Value}, device)
     body = IR.Block(IR.Type[], IR.Location[])
 
     lower = arith.constant(;
@@ -673,7 +712,6 @@ function emit_core_body!(ctx::IR.Context, design::DesignContext, @nospecialize(w
     push!(body, step)
 
     loop_body = IR.Block([IR.IndexType(; context = ctx)], [loc(ctx)])
-    core = CoreContext(design)
     emit_loop_body!(ctx, core, loop_body, w, scratch)
     # `aiecc` makes a core with an `aievec.srs` round halves upwards, for all it
     # rounds, its `BFloat16` results too. `aie-opt` makes such an operation of
@@ -707,7 +745,7 @@ function emit_loop_body!(ctx::IR.Context, core::CoreContext, loop_body::IR.Block
         tiles = IR.Value[]
         for ep in w.endpoints
             T = tiletype(ep)
-            acquire = objectfifo_acquire_op(ctx, ep.fifo.name, ep.port, memref_type(ctx, T))
+            acquire = objectfifo_acquire_op(ctx, core, ep.fifo.name, ep.port, memref_type(ctx, T))
             push!(loop_body, acquire)
             push!(tiles, IR.result(acquire, 1))
         end
@@ -716,7 +754,7 @@ function emit_loop_body!(ctx::IR.Context, core::CoreContext, loop_body::IR.Block
         compile_kernel!(ctx, loop_body, w.kernel, argtypes, tiles; core)
 
         for ep in w.endpoints
-            push!(loop_body, objectfifo_release_op(ctx, ep.fifo.name, ep.port, 1))
+            push!(loop_body, objectfifo_release_op(ctx, core, ep.fifo.name, ep.port, 1))
         end
     end
     return nothing
@@ -744,36 +782,51 @@ function transfer_bd(p::Program, t::Transfer, (arg, pattern)::Pair)
     return pattern.offset, length(pattern), dims
 end
 
-function emit_runtime_sequence!(ctx::IR.Context, p::Program)
+# The runtime sequence of `p`. `kept` has the parts of the design for its links that keep what they
+# are sent (see `kept_design!`), and `allocation` tells by which name the design has a FIFO of the
+# host's.
+function emit_runtime_sequence!(ctx::IR.Context, p::Program, kept::AbstractDict; allocation = identity)
     arg_types = IR.Type[memref_type(ctx, T) for T in p.argtypes]
     body = IR.Block(arg_types, [loc(ctx) for _ in arg_types])
 
+    transfer_bytes(t) = sum(t.parts) do (arg, pattern)
+        length(access_pattern(pattern, size(p.argtypes[arg]))) * sizeof(eltype(p.argtypes[arg]))
+    end
+    # The programs of the memory tiles that keep what they are sent, and what the
+    # sequence has not started yet for each, as `(elements, repeat)`.
+    programs = Dict(only(l.inputs).name => KeptProgram(ctx, body, l, kept[only(l.inputs).name]) for l in p.runtime.links if is_kept(l))
+    coming = Dict(name => Tuple{Int, Int}[] for name in keys(programs))
+    for t in transfers(p.runtime)
+        haskey(coming, t.endpoint.fifo.name) || continue
+        push!(coming[t.endpoint.fifo.name], (transfer_bytes(t) ÷ sizeof(eltype(tiletype(t.endpoint))), t.repeat))
+    end
     tasks = Dict{Transfer, IR.Value}()
     outstanding = Transfer[]
     retire!(t) = filter!(!=(t), outstanding)
     for step in p.runtime.sequence
         if step isa Transfer
             # One block per part, each handing over to the next.
-            bds = IR.Region()
             blocks = [IR.Block(IR.Type[], IR.Location[]) for _ in step.parts]
-            bytes = sum(step.parts) do (arg, pattern)
-                length(access_pattern(pattern, size(p.argtypes[arg]))) * sizeof(eltype(p.argtypes[arg]))
-            end
+            bytes = transfer_bytes(step)
             object_bytes = length(tiletype(step.endpoint)) * sizeof(eltype(tiletype(step.endpoint)))
             bytes % object_bytes == 0 || error(
                 "IRON: the transfer on \"$(step.endpoint.fifo.name)\" moves $bytes bytes, \
                 which is not a whole number of the FIFO's $object_bytes-byte objects"
             )
+            name, repeat = step.endpoint.fifo.name, step.repeat
+            if haskey(programs, name)
+                elements, _ = popfirst!(coming[name])
+                kept_transfer!(programs[name], elements, repeat, coming[name])
+                repeat = kept_host_repeat(programs[name].link, elements, repeat)
+            end
             for (i, part) in enumerate(step.parts)
                 offset, len, dims = transfer_bd(p, step, part)
                 push!(blocks[i], dma_bd_op(ctx, IR.argument(body, part.first), dims, len; offset))
-                push!(blocks[i], i < length(blocks) ? next_bd_op(ctx, blocks[i + 1]) : end_op(ctx))
-                push!(bds, blocks[i])
             end
             # A task only needs a completion token when the sequence may wait on it.
-            task = dma_configure_task_for_op(
-                ctx, step.endpoint.fifo.name, bds;
-                issue_token = step.wait, repeat = step.repeat,
+            task = dma_configure_task_op(
+                ctx, allocation(name), descriptor_chain(ctx, blocks);
+                issue_token = step.wait, repeat,
             )
             push!(body, task)
             push!(body, dma_start_task_op(ctx, IR.result(task, 1)))
@@ -782,10 +835,21 @@ function emit_runtime_sequence!(ctx::IR.Context, p::Program)
         elseif step isa Await
             push!(body, dma_await_task_op(ctx, tasks[step.transfer]))
             retire!(step.transfer)
+            step.transfer.endpoint.port === Consume && foreach(note_result!, values(programs))
         else
             push!(body, dma_free_task_op(ctx, tasks[step.transfer]))
             retire!(step.transfer)
         end
+    end
+
+    # `aiecc` gives both ways of a link channels that share their descriptors, with those of the
+    # rings that the design runs by itself.
+    most = NPU2_MEMORY_TILE.channel_descriptors
+    for (name, program) in programs
+        program.descriptors <= most || error(
+            "IRON: the transfers of \"$name\" take $(program.descriptors) buffer descriptors, \
+            and the memory tile has $most for both ways of a link"
+        )
     end
 
     # Await the outstanding tasks that asked for it, every drain among them, then
@@ -796,6 +860,9 @@ function emit_runtime_sequence!(ctx::IR.Context, p::Program)
     end
     for t in outstanding
         t.wait || push!(body, dma_free_task_op(ctx, tasks[t]))
+    end
+    for name in sort!(collect(keys(programs))), (_, task) in programs[name].tasks
+        push!(body, dma_free_task_op(ctx, task))
     end
 
     return runtime_sequence_op(ctx, "sequence", region(body))
@@ -811,7 +878,15 @@ sizes of their buffers (see [`instructions`](@ref)).
 """
 function generate_sequence(p::Program; ctx::IR.Context = context())
     check_sequence(p)
-    op = emit_runtime_sequence!(ctx, p)
+    # The sequence uses parts of the memory tiles, which are in a device around it.
+    device = IR.Block(IR.Type[], IR.Location[])
+    tile(type) = IR.result(push!(device, logical_tile_op(ctx, type)), 1)
+    kept = Dict{String, KeptParts}(
+        only(l.inputs).name => kept_design!(device, ctx, l, tile(MemTile), tile(ShimNOCTile), Pair{Int, IR.Value}[])
+            for l in p.runtime.links if is_kept(l)
+    )
+    op = push!(device, emit_runtime_sequence!(ctx, p, kept))
+    device_op(ctx, p.device, p.name, region(device))
     IR.verify(op) || error("IRON: generated an invalid runtime sequence (see the diagnostics above)")
     return string(op)
 end
@@ -858,7 +933,9 @@ function generate_mlir(p::Program; canonicalize::Bool = true, ctx::IR.Context = 
         h.kind === :worker ? core_tiles[h.index] :
         h.kind === :link ? link_tiles[h.index] : shim_tiles[name]
 
+    kept = Set(f.name for l in rt.links if is_kept(l) for f in (only(l.inputs), only(l.outputs)))
     for fifo in all_fifos
+        fifo.name in kept && continue
         producers, consumers = holders(p, fifo.name)
         push!(
             device_body, objectfifo_op(
@@ -874,7 +951,16 @@ function generate_mlir(p::Program; canonicalize::Bool = true, ctx::IR.Context = 
         )
     end
 
-    for l in rt.links
+    kept_parts = Dict{String, KeptParts}()
+    for (l, tile) in zip(rt.links, link_tiles)
+        if is_kept(l)
+            from, to = only(l.inputs).name, only(l.outputs).name
+            haskey(shim_tiles, from) || error("IRON: a memory tile keeps what the host sends, and \"$from\" has another producer")
+            workers = Int[h.index for h in last(holders(p, to)) if h.kind === :worker]
+            isempty(workers) && error("IRON: a memory tile keeps what cores take, and no worker takes \"$to\"")
+            kept_parts[from] = kept_design!(device_body, ctx, l, tile, shim_tiles[from], [w => core_tiles[w] for w in workers])
+            continue
+        end
         push!(
             device_body, objectfifo_link_op(
                 ctx, String[f.name for f in l.inputs], String[f.name for f in l.outputs],
@@ -892,7 +978,8 @@ function generate_mlir(p::Program; canonicalize::Bool = true, ctx::IR.Context = 
             push!(device_body, op)
             IR.result(op, 1)
         end
-        body = emit_core_body!(ctx, design, w, collect(IR.Value, scratch), p.device)
+        endpoints = Dict{String, String}(ep.fifo.name => kept_endpoint(ep.fifo, i) for ep in w.endpoints if ep.fifo.name in kept)
+        body = emit_core_body!(ctx, CoreContext(design, endpoints), w, collect(IR.Value, scratch), p.device)
         push!(device_body, core_op(ctx, tile, body; stack_size = w.stack_size))
     end
     # The functions the cores call by name, declared without a body.
@@ -910,7 +997,7 @@ function generate_mlir(p::Program; canonicalize::Bool = true, ctx::IR.Context = 
         )
     end
 
-    push!(device_body, emit_runtime_sequence!(ctx, p))
+    push!(device_body, emit_runtime_sequence!(ctx, p, kept_parts))
     push!(device_body, end_op(ctx))
 
     mod = IR.Module(loc(ctx))

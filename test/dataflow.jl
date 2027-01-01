@@ -563,3 +563,192 @@ end
     fill!(rt, producer(f), 1); drain!(rt, consumer(g), 2)
     @test_throws "must return nothing" generate_mlir(program(rt))
 end
+
+# Copies of `K` columns of 16 rows for each of `times`, that many times over, through a memory
+# tile that keeps up to `bytes` bytes and sends the columns in strips of 8 rows. With `wait`
+# the sequence waits for the copies of each before it goes on.
+const KEPT_OBJECT = Tile{Int8, Tuple{16, 32}}
+in_strips(x) = PermutedDimsArray(reshape(x, 8, 2, 32), (1, 3, 2))
+function pass_on!(y, x)
+    for j in 1:size(x, 2), i in 1:size(x, 1)
+        y[i, j] = x[i, j]
+    end
+    return nothing
+end
+function kept_program(K, times...; bytes = 65536, wait = false, in = "a_in", out = "c")
+    rt = Runtime()
+    a_in, a, c = ObjectFifo{KEPT_OBJECT}(in), ObjectFifo{KEPT_OBJECT}("a"; to_stream = in_strips), ObjectFifo{KEPT_OBJECT}(out)
+    start!(rt, Worker(pass_on!, [producer(c), consumer(a)]))
+    link!(rt, a_in => a; kept = bytes, col = 0)
+    for (i, n) in enumerate(times)
+        fill!(x -> view(x, :, (i - 1) * K .+ (1:K)), rt, producer(a_in), 1; repeat = n)
+        if wait
+            before = sum(times[1:(i - 1)]; init = 0)
+            await!(rt, drain!(y -> view(y, :, (before * K + 1):((before + n) * K)), rt, consumer(c), 2))
+        end
+    end
+    wait || drain!(rt, consumer(c), 2)
+    return Program(npu2, rt, [Tile{Int8, Tuple{16, K * length(times)}}, Tile{Int8, Tuple{16, K * sum(times)}}])
+end
+
+# The sum of two such streams, whose links are on one memory tile.
+function sum_of_two!(c, a, b)
+    for j in 1:size(a, 2), i in 1:size(a, 1)
+        c[i, j] = a[i, j] + b[i, j]
+    end
+    return nothing
+end
+function two_kept_program(K, times)
+    rt = Runtime()
+    in, out, c = ObjectFifo{KEPT_OBJECT}.(("a_in", "b_in")), ObjectFifo{KEPT_OBJECT}.(("a", "b")), ObjectFifo{KEPT_OBJECT}("c")
+    start!(rt, Worker(sum_of_two!, [producer(c), consumer.(out)...]))
+    for i in 1:2
+        link!(rt, in[i] => out[i]; kept = 65536, col = 0)
+        fill!(rt, producer(in[i]), i; repeat = times)
+    end
+    drain!(rt, consumer(c), 3)
+    matrix(columns) = Tile{Int8, Tuple{16, columns}}
+    return Program(npu2, rt, [matrix(K), matrix(K), matrix(K * times)])
+end
+
+@testset "memory tiles that send what they keep" begin
+    mlir = generate_mlir(kept_program(1024, 5))
+    @test occursin(r"\"aie.buffer\"\(%\d+\) <\{sym_name = \"a_in_kept\"\}> : \(index\) -> memref<65536xi8>", mlir)
+    @test occursin("\"aie.route\"() <{destinations = [@a_core1_dma], sources = [@a_in_send]}>", mlir) && !occursin("iron.", mlir)
+    @test !occursin("aie.objectfifo.link", mlir)
+
+    # How often each task of the sequence runs, those that run once left out, the host's last.
+    repeats(p) = [parse(Int, m[1]) + 1 for m in eachmatch(r"repeat_count = (\d+) : i32", IRON.generate_sequence(p))]
+    # Half of the buffer: four times, and a last time that frees it. The host sends it once.
+    @test repeats(kept_program(1024, 5)) == [4]
+    # As often as the lock counts for two pieces, and once more, which the host sends again.
+    @test repeats(kept_program(1024, 32)) == [31] && repeats(kept_program(1024, 33)) == [31, 2]
+    # As often as the queue of the channel allows, and once more, which the host sends every time.
+    @test repeats(kept_program(1024, 64)) == [31, 31, 2] && repeats(kept_program(1024, 65)) == [20, 20, 65]
+    # More than the buffer goes through it, and is sent again by the host.
+    @test repeats(kept_program(8192, 3)) == [6, 6, 3]
+
+    # Two links on one memory tile, each on the channels that the placed design has for its buffer.
+    parts(name) = join(
+        "%$(name)_$part = \"aie.$op\"(%tile) <{sym_name = \"$(name)_$part\"}> : (index) -> $type\n"
+            for (op, part, type) in (("buffer", "kept", "memref<65536xi8>"), ("lock", "space", "index"), ("lock", "full", "index"))
+    )
+    task(name, direction, channel) = """
+    %t$direction$channel = "aiex.dma_configure_task"(%tile) <{channel = $channel : i32, direction = $direction : i32}> ({
+      "aie.dma_bd"(%$(name)_kept) : (memref<65536xi8>) -> ()
+      "aie.end"() : () -> ()
+    }) : (index) -> index
+    """
+    placed(parts, tasks, hosts) = """
+    "aie.device"() ({
+      %tile = "aie.tile"() : () -> index
+      $(join(parts))
+      "aie.runtime_sequence"() <{sym_name = "sequence"}> ({
+        $(join(tasks))
+      }) : () -> ()
+      $(join("\"aie.shim_dma_allocation\"(%tile) <{sym_name = \"$(host)__shim_alloc\"}> : (index) -> ()\n" for host in hosts))
+    }) : () -> ()
+    """
+    design = placed(parts.(("a_in", "b_in")), [task("a_in", 0, 0), task("a_in", 1, 2), task("b_in", 0, 1), task("b_in", 1, 3)], ("a_in", "b_in", "c"))
+    other = IRON.with_sequence(design, two_kept_program(1024, 5))
+    # In the text the values have numbers, in the order of the design: `%1` is the buffer of `a_in` and `%4` that of `b_in`.
+    used(text) = Set((m[2], m[1], m[3]) for m in eachmatch(r"task\"\(%0\) <\{channel = (\d) : i32, direction = (\d).*?dma_bd\"\((%\d+)\)"s, text))
+    @test used(other) == Set([("0", "0", "%1"), ("1", "2", "%1"), ("0", "1", "%4"), ("1", "3", "%4")])
+    @test count("use_lock\"(%2, ", other) == count("use_lock\"(%5, ", other) == 2
+    @test occursin("alloc = @b_in__shim_alloc", other) && count("aie.runtime_sequence", other) == 1
+    one = kept_program(1024, 5)
+    @test_throws "uses \"a_in_kept\" of a memory tile, which the checkpointed design does not have" IRON.with_sequence(placed([], [], ["a_in", "c"]), one)
+    @test_throws "no channel for the memory tile of \"a_in\"" IRON.with_sequence(placed([parts("a_in")], [task("a_in", 0, 0)], ["a_in", "c"]), one)
+
+    # A FIFO of the host's can have a name that ends as those of the memory tile's parts, and names
+    # can be ones that MLIR's text quotes.
+    for (in, out) in (("a_in", "x_recv"), ("a_in", "a_in_send.x"), ("a-in", "1out"), ("a_in_recv", "c"))
+        program = kept_program(1024, 5; in, out)
+        @test occursin("\"$(in)_kept\"", generate_mlir(program))
+        other = IRON.with_sequence(placed([parts(in)], [task(in, 0, 0), task(in, 1, 0)], [in, out]), program)
+        @test count("dma_configure_task\"(%0)", other) == 3 && count("dma_configure_task_for", other) == 2
+    end
+    for out in ("a_in_send", "a_in_full", "a_core1", "a_core1_dma"), generate in (generate_mlir, IRON.generate_sequence)
+        @test_throws "has a part named \"$out\": rename the FIFO" generate(kept_program(1024, 5; out))
+    end
+
+    # The buffer is part of the design, and what goes through it is not.
+    @test IRON.design_difference(kept_program(1024, 5), kept_program(2048, 7)) === nothing
+    @test all(bytes -> IRON.design_difference(kept_program(1024, 5), kept_program(1024, 5; bytes)) == "link 1 is another", (0, 131072))
+
+    link = only(kept_program(1024, 5).runtime.links)
+    ctx = IRON.context()
+    function kept_sequence(link)
+        body = IRON.IR.Block(IRON.IR.Type[], IRON.IR.Location[])
+        tile = IRON.IR.result(push!(body, IRON.logical_tile_op(ctx, IRON.MemTile)), 1)
+        return IRON.KeptProgram(ctx, body, link, IRON.kept_design!(body, ctx, link, tile, tile, Pair{Int, IRON.IR.Value}[]))
+    end
+    # Never more tasks than the queue of the channel takes.
+    for repeat in 1:200, elements in (512, 1024 * 16, 1024 * 48, 1024 * 128)
+        program = kept_sequence(link)
+        IRON.kept_transfer!(program, elements, repeat)
+        program.queued == IRON.kept_sends(link, elements, repeat) <= IRON.NPU2_MEMORY_TILE.queued_tasks || error("$elements elements $repeat times: $(program.queued) tasks")
+    end
+    @test IRON.kept_sends(link, 1024 * 16, 64) == IRON.NPU2_MEMORY_TILE.queued_tasks
+    # What is sent once is in the task that sends the piece before for the last time, so rounds
+    # of one such piece and one that is sent again start two tasks each.
+    program = kept_sequence(link)
+    transfers = [(512, 1); repeat([(512, 1), (1024 * 16, 4)], 3)]
+    starts() = count(op -> IRON.IR.name(op) == "aiex.dma_start_task", program.body)
+    started = map(eachindex(transfers)) do i
+        IRON.note_result!(program)
+        before = starts()
+        IRON.kept_transfer!(program, transfers[i]..., transfers[(i + 1):end])
+        starts() - before
+    end
+    @test started == [2, 1, 3, 1, 3, 1, 3] && program.chained == 0
+
+    # What does not fit goes through the halves in chunks that leave nothing over: here of 48
+    # of the 55 objects that a half has room for. Else in chunks of all of them.
+    link, object = only(kept_program(1024, 5; bytes = 2 * 56 * 512 - 1024).runtime.links), 512
+    @test IRON.kept_room(link, 1) == 55 * object
+    @test IRON.ring_chunk(link, 384 * object) == 48 * object && IRON.kept_sends(link, 192 * object, 2) == 1
+    @test IRON.ring_chunk(link, 2 * 55 * object) == IRON.ring_chunk(link, 383 * object) == 55 * object
+
+    # What the hardware does not take is an error.
+    full_queue = "starts more than 5 transfers of the memory tile of \"a_in\""
+    @test_throws full_queue IRON.generate_sequence(kept_program(24576, 256))
+    # Two tasks each: three are too many at once, and not with a result between them.
+    @test IRON.generate_sequence(kept_program(1024, 5, 5)) isa String
+    @test_throws full_queue IRON.generate_sequence(kept_program(1024, 5, 5, 5))
+    @test IRON.generate_sequence(kept_program(1024, 5, 5, 5, 5; wait = true)) isa String
+    # A result does not end a task that also sends the next pieces.
+    program.queued, program.chained = 5, 2
+    IRON.note_result!(program)
+    @test program.queued == 1
+    program = kept_sequence(link)
+    IRON.count_full!(program, IRON.KEPT_REPEATS)
+    @test_throws "would send two pieces 32 and 33 times, and its lock counts to 63" IRON.count_full!(program, IRON.KEPT_REPEATS + 1)
+    # Every number of repeats has buffer descriptors of its own, for both ways together.
+    several(n) = IRON.generate_sequence(kept_program(1024, (5:(4 + n))...; wait = true))
+    @test several(7) isa String
+    @test_throws "buffer descriptors, and the memory tile has 24 for both ways" several(12)
+    @test_throws "less than two objects" kept_program(1024, 5; bytes = 1000)
+    wide = ObjectFifo{Tile{Int8, Tuple{8, 8192}}}("wide"; to_stream = x -> PermutedDimsArray(reshape(x, 4, 2, 8192), (1, 3, 2)))
+    @test_throws "cannot send strips of 8192 columns" link!(Runtime(), ObjectFifo{Tile{Int8, Tuple{8, 8192}}}("in") => wide; kept = 2^18)
+    @test_throws "as they are or in strips of rows" link!(
+        Runtime(), ObjectFifo{KEPT_OBJECT}("in") => ObjectFifo{KEPT_OBJECT}("out"; to_stream = transpose); kept = 65536
+    )
+    @test_throws "strips of 2 rows, which are not whole 32-bit words" link!(
+        Runtime(), ObjectFifo{KEPT_OBJECT}("in") => ObjectFifo{KEPT_OBJECT}("out"; to_stream = x -> PermutedDimsArray(reshape(x, 2, 8, 32), (1, 3, 2)));
+        kept = 65536
+    )
+    @test_throws "cannot keep -1 bytes" kept_program(1024, 5; bytes = -1)
+    drained, a_in, a = Runtime(), ObjectFifo{KEPT_OBJECT}("a_in"), ObjectFifo{KEPT_OBJECT}("a")
+    link!(drained, a_in => a; kept = 65536)
+    fill!(drained, producer(a_in), 1)
+    drain!(drained, consumer(a), 2)
+    @test_throws "no worker takes \"a\"" generate_mlir(Program(npu2, drained, [KEPT_OBJECT, KEPT_OBJECT]))
+    for option in ((; repeat = 2), (; from_stream = transpose))
+        @test_throws "a memory tile with `kept` does not follow" link!(
+            Runtime(), ObjectFifo{KEPT_OBJECT}("in") => ObjectFifo{KEPT_OBJECT}("out"; option...); kept = 65536
+        )
+    end
+    halves = [ObjectFifo{Tile{Int8, Tuple{16, 16}}}("half$i") for i in 1:2]
+    @test_throws "keeps what one FIFO sends to one other" link!(Runtime(), ObjectFifo{KEPT_OBJECT}("in") => halves; kept = 65536)
+end

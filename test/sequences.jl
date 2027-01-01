@@ -32,38 +32,25 @@ function add_one_words_program(n; drain = true, names = ("in", "out"), kernel = 
 end
 
 @testset "runtime sequences for another program's design" begin
-    @testset "splicing a sequence into a placed design" begin
-        design = """
-        module {
-          aie.device(npu2) {
-            %t = aie.tile(0, 0)
-            aie.shim_dma_allocation @in__shim_alloc(%t, MM2S, 0)
-            aie.shim_dma_allocation @out(%t, S2MM, 0)
-            aie.runtime_sequence(%arg0: memref<16xi32>) attributes {note = "{ not a region"} {
-              %0 = aiex.dma_configure_task_for @in__shim_alloc {
-                aie.end
-              }
-            } loc(#loc3)
-            aie.end
-          } loc(#loc1)
-        }"""
-        sequence = "\"aie.runtime_sequence\"() <{sym_name = \"sequence\"}> ({ @in @out })"
-        spliced = IRON.splice_sequence(design, sequence)
-        # The old sequence is gone, the new one names the allocations as the
-        # design does, and what follows the sequence is kept.
-        @test !occursin("memref<16xi32>", spliced)
-        @test occursin("({ @in__shim_alloc @out })", spliced)
-        @test occursin("    aie.end\n  } loc(#loc1)\n}", spliced)
-        @test occursin("aie.shim_dma_allocation @in__shim_alloc", spliced)
-        @test_throws "does not allocate" IRON.splice_sequence(design, "\"aie.runtime_sequence\"() ({ @c_out1 })")
+    @testset "a sequence in a placed design" begin
+        placed(names...; sequences = 1) = """
+        "aie.device"() ({
+          %tile = "aie.tile"() : () -> index
+          $(join("\"aie.shim_dma_allocation\"(%tile) <{sym_name = \"$name\"}> : (index) -> ()\n" for name in names))
+          $("\"aie.runtime_sequence\"() <{sym_name = \"old\"}> ({}) : () -> ()\n"^sequences)
+          "aie.end"() : () -> ()
+        }) : () -> ()
+        "aie.device"() ({ "aie.end"() : () -> () }) : () -> ()
+        """
+        p = add_one_words_program(1024)
+        design = IRON.with_sequence(placed("in__shim_alloc", "out"), p)
+        # The old sequence is gone, and the new one names the allocations as the design does.
+        @test count("aie.runtime_sequence", design) == 1 && !occursin("\"old\"", design)
+        @test occursin("alloc = @in__shim_alloc", design) && occursin("alloc = @out,", design)
+        @test_throws "uses \"in\", which the checkpointed design does not allocate" IRON.with_sequence(placed("out"), p)
         # The allocation of a FIFO `in` is that of one named `in__shim_alloc` too.
-        @test_throws "ends in `__shim_alloc`" IRON.splice_sequence(design, "\"aie.runtime_sequence\"() ({ @in__shim_alloc @out })")
-        @test_throws "has no runtime sequence" IRON.splice_sequence("module {}", sequence)
-        @test_throws "does not end" IRON.splice_sequence(design[1:(findfirst("} loc(#loc3)", design).start - 1)], sequence)
-        # MLIR quotes a name that is not an identifier.
-        quoted = replace(design, "@in__shim_alloc" => "@\"in-1__shim_alloc\"", "@out(" => "@\"1out\"(")
-        spliced = IRON.splice_sequence(quoted, "\"aie.runtime_sequence\"() ({ @\"in-1\" @\"1out\" })")
-        @test occursin("({ @\"in-1__shim_alloc\" @\"1out\" })", spliced)
+        @test_throws "ends in `__shim_alloc`" IRON.with_sequence(placed("in__shim_alloc", "out"), add_one_words_program(1024; names = ("in__shim_alloc", "out")))
+        @test_throws "has 0 runtime sequences, not one" IRON.with_sequence(placed("in", "out"; sequences = 0), p)
     end
 
     @testset "sequences that only a design checks" begin
@@ -106,7 +93,7 @@ end
             @test moved != kept.manifest
             @test IRON.relocate_manifest(moved) == kept.manifest
             elsewhere = IRON.Checkpoint(moved, kept.design, kept.insts)
-            @test quiet(() -> IRON.aiecc_instructions(elsewhere, IRON.generate_sequence(p))) == compiled.insts
+            @test quiet(() -> IRON.aiecc_instructions(elsewhere, p)) == compiled.insts
         end
         @test IRON.relocate_manifest(kept.manifest) == kept.manifest
         other = "\"--peano=/opt/llvm-aie\", \"/opt/$("0"^40)/bin/aiecc\""
