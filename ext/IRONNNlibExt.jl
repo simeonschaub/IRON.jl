@@ -106,10 +106,11 @@ NNlib.relu(x::Vec) = max(x, zero(x))
 # NNlib's `sigmoid` takes the exponential of a magnitude it selects with a
 # comparison, and its `tanh_fast` is a rational function with a division of
 # lanes. Of a `Vec` the first is `IRON.logistic`, and the second `@fastmath tanh`. For
-# `BFloat16` lanes that is `tanh`.
+# `BFloat16` lanes it is `tanh`: `@fastmath` has only about four bits there.
 NNlib.sigmoid(x::Vec) = IRON.logistic(x)
 NNlib.sigmoid_fast(x::Vec) = IRON.logistic(x)
 NNlib.tanh_fast(x::Vec) = @fastmath tanh(x)
+NNlib.tanh_fast(x::IRON.ShortLanes) = tanh(x)
 # Of `BFloat16` lanes these round once, not after each of their operations.
 NNlib.swish(x::IRON.ShortLanes) = IRON.swish(x)
 NNlib.gelu_tanh(x::IRON.ShortLanes) = IRON.gelu_tanh(x)

@@ -98,6 +98,7 @@ include("compiler/interpreter.jl")
 # After the interpreter, whose method table it adds to.
 include("device/transcendental.jl")
 include("device/transcendental_bf16.jl")
+include("device/fastmath.jl")
 include("compiler/compiler.jl")
 include("compiler/intrinsics.jl")
 include("compiler/aiecc.jl")

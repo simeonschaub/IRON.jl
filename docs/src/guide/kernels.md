@@ -248,6 +248,25 @@ a vector, and with SpecialFunctions its `erf` and `erfc`. A function of
 docstrings give the ranges of the functions, and their results at zeros,
 infinities and NaNs.
 
+`@fastmath` makes `tanh`, `exp` and `exp2` of `BFloat16` lanes the approximations that the
+vector unit has instructions for, right to about four bits:
+
+```julia
+for i in 1:32:1024
+    vstore!(@fastmath(tanh(vload(Vec{32, BFloat16}, a, i))), c, i)
+end
+```
+
+| `@fastmath` | relative error | 1024 elements, NPU2 (Strix) | without `@fastmath` |
+|:------------|:---------------|:---------------------------|:--------------------|
+| `tanh` | 8.2%, 1.8% beyond one | 203 cycles | 3495 cycles |
+| `exp` | 8.6% up to 10 in magnitude, 36% up to 87 | 238 cycles | 2627 cycles |
+| `exp2` | 6.2% up to 126 in magnitude | 203 cycles | 2566 cycles |
+
+Apart from these, it changes only the `tanh` of `Float32` lanes and of a single `Float32`,
+as the table above says. `IRON.logistic` and NNlib's activations are the same with and
+without it.
+
 Four things differ from the host:
 
 - The negation of a zero is a positive zero, so nothing here gives a negative

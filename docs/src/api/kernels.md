@@ -87,6 +87,7 @@ Base.FastMath.tanh_fast(::Vec{N, Float32}) where {N}
 IRON.logistic
 IRON.erf
 IRON.erfc
+Base.FastMath.tanh_fast(::IRON.ShortLanes)
 ```
 
 ## Small matrices
