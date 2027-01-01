@@ -2310,6 +2310,7 @@ if npu_present()
                     end for _ in 1:2
                 ]
             )
+            @test all(results) && fetch(making) isa IRON.SharedDesign
             IRON.empty_plans!()
         end
 

@@ -285,24 +285,20 @@ end
     @test run_key(ops) == run_key(copy(ops))
     @test run_key(ops) != run_key(ops[[1, 3]])
 
-    # Float32 results alone are accumulated in place, in tiles of their own type.
-    c = host_array(Float32, 512, 1024)
+    @test launch_ranges(ops) == [1:3]
 
-    # Layers of other heights share the launch's tiles: on fewer columns, and in
-    # blocks that overlap where the height is not a multiple of the tile's.
+    # Layers of other heights share a launch, and so do products of other numbers of columns
+    # and one whose operands are one matrix.
     narrow, small = host_array(BFloat16, 256, 1024), host_array(BFloat16, 100, 1024)
-    Wn, Ws = host_array(BFloat16, 256, 512), host_array(BFloat16, 100, 256)
-
-    # What cannot share a launch: a result that the next product would read from
-    # a padded copy, other numbers of columns, other element types.
-    odd = host_array(BFloat16, 33, 1024)
-    Wo, Wn = host_array(BFloat16, 33, 512), host_array(BFloat16, 512, 33)
+    heights = [
+        ops[1], statement(nothing, narrow, host_array(BFloat16, 256, 512), h1, NPUArray[]),
+        statement(nothing, small, host_array(BFloat16, 100, 256), narrow, NPUArray[]),
+    ]
+    @test launch_ranges(heights) == [1:3]
+    @test launch_ranges([ops[1], statement(nothing, host_array(Float32, 512, 512), W2, W2, NPUArray[])]) == [1:2]
+    # Products of other element types are another launch.
     i8 = host_array(Int8, 64, 64)
-    square = host_array(BFloat16, 33, 33)
-    # A plain `Int8` product has a design with a buffer for each operand; a
-    # matrix that is both is one buffer, of a staged design.
-    i8, j8 = host_array(Int8, 128, 128), host_array(Int8, 128, 128)
-    squared = [statement(nothing, host_array(Int32, 128, 128), i8, i8, NPUArray[])]
+    @test launch_ranges([ops[1], statement(nothing, host_array(Int32, 64, 64), i8, i8, NPUArray[])]) == [1:1, 2:2]
 end
 
 @testset "fused exp" begin
@@ -415,18 +411,6 @@ end
     @test_throws "that have the size of the product" fuse(Broadcast.broadcasted(identity, sum(MatMul(W, h); dims = 1)))
     @test_throws "takes Float32 values" fuse(Broadcast.broadcasted(/, MatMul(W, h), sum(unevaluated.(BFloat16.(MatMul(W, h))); dims = 1)))
     @test_throws "takes Float32 values" epilogue_of(x -> unevaluated.(x .- maximum(x; dims = 1)); T = Int8)
-
-    # A column of up to 64 rows is reduced by the core that holds it: the product
-    # is one tile of one column of the array, in a launch of its own if the tiles
-    # of the others would be too small for it.
-    out(M) = host_array(Float32, M, 256)
-    soft(M) = (
-        W = host_array(BFloat16, M, 128); f = fuse(softmax(unevaluated.(MatMul(W, h) .+ host_array(BFloat16, M))).broadcast);
-        statement(f[1], out(M), W, h, f[3])
-    )
-    hidden = statement(narrowed_product(), host_array(BFloat16, 128, 256), host_array(BFloat16, 128, 128), h, NPUArray[])
-
-    wide = epilogue_of(x -> unevaluated.(x ./ sum(x; dims = 1)); M = 40)
 end
 
 @testset "functions of columns longer than a tile" begin
@@ -455,11 +439,12 @@ end
     @test occursin("numbers after its first reduction", split_columns(scaled))
 
     # Next to other layers, in their launch.
-    hidden = statement(narrowed_product(), host_array(BFloat16, 128, 1024), host_array(BFloat16, 128, 128), h, NPUArray[])
+    hidden = statement(narrowed_product(), h, host_array(BFloat16, 128, 128), host_array(BFloat16, 128, 1024), NPUArray[])
+    @test all(M -> launch_ranges([hidden, soft(M)]) == [1:2], (10, 64, 100, 1000))
 
+    @test IRON.keeps_operand(soft_of(100))
     @test !IRON.keeps_operand(epilogue_of(x -> unevaluated.(x .- maximum(x; dims = 1)); M = 100))
     @test !IRON.keeps_operand(epilogue_of(x -> unevaluated.(x .+ softmax(x)); M = 100))
-
 end
 
 @testset "@fuse outside functions" begin
@@ -792,25 +777,6 @@ end
         host_array(Int32, 64, 256), fuse(Broadcast.broadcasted(+, MatMul(W, x), 7))[1], MatMul(W, x), (),
     )
 
-    # The bytes of the arguments as a core finds them: a strip's 8 values twice,
-    # down the 8 rows of the strip and along 8 columns.
-    values = Int32[i * 1000003 - 7 for i in 1:16]
-
-    # A plain product keeps the design with taller tiles; anything fused, or
-    # several products, are stages of one design with one `k` and one result type.
-    op(c, a, b, f = nothing, args = NPUArray[]) = statement(f, c, a, b, args)
-    quantized(O, M, K, N) = op(
-        host_array(O, M, N), host_array(Int8, M, K), host_array(Int8, K, N),
-        (O === Int8 ? (fused, [host_array(Int32, M)]) : (nothing, NPUArray[]))...,
-    )
-    x0 = host_array(Int8, 784, 1024)
-    h1, h2, y = host_array(Int8, 512, 1024), host_array(Int8, 512, 1024), host_array(Int8, 10, 1024)
-    network = [
-        op(h1, host_array(Int8, 512, 784), x0, fused, NPUArray[host_array(Int32, 512)]),
-        op(h2, host_array(Int8, 512, 512), h1, fused, NPUArray[host_array(Int32, 512)]),
-        op(y, host_array(Int8, 10, 512), h2, fused, NPUArray[host_array(Int32, 10)]),
-    ]
-
     # A fused function shifts the product right with `>>`: its 16 `Int32` lanes
     # fill a register. There is no `>>>` to fuse.
     quartered = epilogue_of(p -> unevaluated.(shift_round_saturate.(Int8, quarter.(p), 3)); T = Int8)
@@ -847,9 +813,8 @@ end
 
     @testset "functions of columns and Float32 lanes" begin
         lazy(f, args...) = Broadcast.instantiate(Broadcast.broadcasted(f, args...))
-        x, bias = host_array(BFloat16, 512, 256), host_array(BFloat16, 10)
+        x = host_array(BFloat16, 512, 256)
         for W in (host_array(E4, 10, 512), quantized(Packed{F4}, 10, 512), quantized(MX{F6}, 10, 512))
-            TA = eltype(W)
             p = MatMul(W, x)
             # A function of `Float32` lanes is one of the product.
             @test unevaluated.(exp.(p)) isa IRON.Unevaluated
@@ -919,7 +884,7 @@ end
     end
 
     @testset "products" begin
-        x, b = host_array(BFloat16, 70, 30), host_array(BFloat16, 100)
+        x = host_array(BFloat16, 70, 30)
         @test operand_family(E4) === BFloat16 && operand_family(MX{Int8}) === BFloat16
         @test operand_family(Int8) === Int8 && acctype(Packed{F4}) === Float32
         @test_throws "Float32 is not one of them" operand_family(Float32)
@@ -1025,7 +990,7 @@ end
         M = 32
         W, x = host_array(T, M, k), host_array(T, k, 64)
         bias = NPUArray{E, 2}(nothing, reshape(E.(1:M), M, 1))
-        fused, product, arguments = fuse(Broadcast.instantiate(Broadcast.broadcasted(+, MatMul(W, x), bias)))
+        arguments = last(fuse(Broadcast.instantiate(Broadcast.broadcasted(+, MatMul(W, x), bias))))
         @test only(arguments) === bias
     end
 end
@@ -1140,15 +1105,6 @@ end
 end
 
 @testset "arrays of one buffer in a launch" begin
-    stage(arrays, arguments = Int[]; buffers = arrays, argument_buffers = arguments) = IRON.StageInfo(
-        :matmul, nothing, (BFloat16, BFloat16), Float32, (64, 64, 64), arrays, arguments, buffers, argument_buffers,
-    )
-    none, direct = [Int[], Int[]], [false, false]
-    # A stage reads what the one before it stored where it is: through the
-    # array itself, or through a `reshape` of it (array 6 on the buffer of 3).
-    chain = [stage((1, 2, 3)), stage((4, 3, 5))]
-    aliased = [stage((1, 2, 3)), stage((4, 6, 5); buffers = (4, 3, 5))]
-
     # Arrays are told apart by their buffers: a `reshape` is another array of
     # the same one, and the key of a run says which of its arrays share one.
     W1, X, W2 = host_array(BFloat16, 50, 64), host_array(BFloat16, 64, 256), host_array(BFloat16, 32, 50)
@@ -1392,7 +1348,6 @@ end
     @test length(info.more) == 2 && info.terms == [512]
 
     # Stages of one launch have each their own number of columns.
-    wide = host_array(BFloat16, d, 64)
     P4, K4, Q4, mask = host_array(BFloat16, d, 64), host_array(BFloat16, d, d), host_array(BFloat16, 512, N), host_array(BFloat16, d, 64)
     statements = statements_of() do
         @fuse begin
@@ -1562,9 +1517,6 @@ shared_scale(x) = 2.0f0 * x
     W, x, y, z = host_array(T, 64, 64), host_array(T, 64, 16), host_array(T, 64, 16), host_array(T, 64, 16)
     scaled!() = @fuse y .= T.(shared_scale.(W * x))
     plain!() = @fuse z .= T.(relu.(W * x))
-    design = IRON.SharedDesign(() -> (scaled!(); plain!()); compiling = nothing)
-    @eval shared_scale(x) = 3.0f0 * x
-    @eval shared_scale(x) = 2.0f0 * x
     # A design of tile kernels has the kernel of that function made again, and
     # its launches stay on it.
     let

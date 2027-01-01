@@ -202,9 +202,7 @@ end
         ]
     end
 
-    # Batches of other sizes, and results of other types, are other launches
-    # of the design of convolutions. Tile kernels run them in one.
-    ops = [lenet(64)[1], lenet(128)[2]]
+    # Batches of other sizes, and products between convolutions, share a launch.
     launches(statements) = [launch.statements for launch in IRON.launches_of(statements)]
     @test launches([lenet(64)[1], lenet(128)[2]]) == [1:2]
     @test launches(lenet(64)) == [1:2]
