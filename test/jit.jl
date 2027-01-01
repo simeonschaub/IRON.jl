@@ -71,7 +71,7 @@ function jit_kernel(@nospecialize(f), @nospecialize(argtypes); core::Bool = fals
     push!(IR.body(mod), fn)
     if core
         names = ("__truncsfbf2" => "julia__truncsfbf2", "__truncsfhf2" => "julia__gnu_f2h_ieee")
-        text = replace(string(IR.Operation(mod)), "\"$(IRON.EXTERNAL_CALL)\"" => "\"func.call\"", names...)
+        text = replace(string(IR.Operation(mod)), IRON.OPERATION_NAMES..., names...)
         declared = join("func.func private @$(replace(name, names...))$type\n" for (name, type) in design.externals)
         mod = parse(IR.Module, replace(text, "module {" => "module {\n" * declared; count = 1); context = ctx)
     end

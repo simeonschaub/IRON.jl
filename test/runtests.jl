@@ -1975,7 +1975,7 @@ end
         pointers = 0
         function with_pointers(ctx, block)
             IRON.carry_pointers!(ctx, IRON.CoreContext(IRON.DesignContext()), block)
-            pointers = count(op -> IR.name(op) in ("llvm.load", "llvm.store"), IRON.nested_operations!(IR.Operation[], block))
+            pointers = count(op -> IR.name(op) in (IRON.POINTER_LOAD, IRON.POINTER_STORE), IRON.nested_operations!(IR.Operation[], block))
         end
         run_kernel(walks_tiles!, Tuple{T, T, Tile{Int32, Tuple{64, 8}}}, a, b, o; core = true, change! = with_pointers)
         @test o == walked_tiles(a, b) && pointers > 10

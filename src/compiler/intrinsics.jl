@@ -263,16 +263,27 @@ function element_bytes(type::IR.Type)
     return bits % 8 == 0 ? Int(bits ÷ 8) : nothing
 end
 
+# What loads and stores through pointers are emitted as. The MLIR of this process and the newer one of
+# `aiecc` write `llvm.load` and `llvm.store` in two ways. Both read the generic form, which is how
+# operations print that this process does not know.
+const POINTER_LOAD, POINTER_STORE = "iron.load", "iron.store"
+
+# The names that a module's text gives the operations that are emitted under names of our own.
+const OPERATION_NAMES = (
+    "\"$EXTERNAL_CALL\"" => "\"func.call\"", "\"$POINTER_LOAD\"" => "\"llvm.load\"", "\"$POINTER_STORE\"" => "\"llvm.store\"",
+)
+
 # A load and a store of the lanes of a vector at a pointer, which is a multiple of `alignment`
 # bytes. Both say so. Where a load says nothing it promises the alignment of its type, 128 bytes
 # for two registers. Where a store says nothing `aiecc` goes by the element, and takes the store
 # of a vector of two halves apart into one of each element.
 pointer_load(ctx::IR.Context, pointer::IR.Value, type::IR.Type, at, alignment::Int = lane_alignment(type)) = create_op(
-    "llvm.load", at; operands = IR.Value[pointer], results = IR.Type[type], properties = [stated_alignment(ctx, alignment)],
+    POINTER_LOAD, at; operands = IR.Value[pointer], results = IR.Type[type], properties = access_properties(ctx, alignment),
 )
 pointer_store(ctx::IR.Context, value::IR.Value, pointer::IR.Value, at, alignment::Int = lane_alignment(IR.type(value))) =
-    create_op("llvm.store", at; operands = IR.Value[value, pointer], properties = [stated_alignment(ctx, alignment)])
-stated_alignment(ctx::IR.Context, bytes::Int) = "alignment" => parse(IR.Attribute, "$bytes : i64"; context = ctx)
+    create_op(POINTER_STORE, at; operands = IR.Value[value, pointer], properties = access_properties(ctx, alignment))
+access_properties(ctx::IR.Context, alignment::Int) =
+    [name => parse(IR.Attribute, "$n : i64"; context = ctx) for (name, n) in ("alignment" => alignment, "ordering" => 0)]
 
 # The bytes that the address of an access to lanes of `type` at the cursor `pointer` is a multiple
 # of: those of `lane_alignment`, or fewer where the place of the cursor is known and says so.
