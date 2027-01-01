@@ -222,14 +222,11 @@ end
 as_i64!(add!, ctx::IR.Context, n::IR.Value, at) =
     add!(arith.index_cast(n; out = parse(IR.Type, "i64"; context = ctx), location = at))
 
-# The pointer to the start of the buffer that the tile `tile` is in: the second field of what a memref is
-# lowered to. The cast to that is gone once the lowering of the memref gives a value of the same type.
+# The pointer to the start of the buffer that the tile `tile` is in, made of its address as an
+# integer, which LLVM drops again.
 function buffer_pointer!(add!, ctx::IR.Context, tile::IR.Value, at)
-    pointer, n = pointer_type(ctx), ndims(IR.type(tile))
-    lowered = parse(IR.Type, "!llvm.struct<(ptr, ptr, i64, array<$n x i64>, array<$n x i64>)>"; context = ctx)
-    fields = add!(create_op("builtin.unrealized_conversion_cast", at; operands = IR.Value[tile], results = IR.Type[lowered]))
-    position = "position" => parse(IR.Attribute, "array<i64: 1>"; context = ctx)
-    return add!(create_op("llvm.extractvalue", at; operands = IR.Value[fields], results = IR.Type[pointer], properties = [position]))
+    address = add!(memref.extract_aligned_pointer_as_index(tile; aligned_pointer = IR.IndexType(; context = ctx), location = at))
+    return add!(create_op("llvm.inttoptr", at; operands = IR.Value[as_i64!(add!, ctx, address, at)], results = IR.Type[pointer_type(ctx)]))
 end
 
 # The pointer `n` elements of `T` after `p`. A constant is part of the operation, which is
