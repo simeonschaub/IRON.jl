@@ -212,9 +212,8 @@ head = mod1(nt.bid(2), H % Int32)              # `H` is an integer argument
 odd = (nt.bid(2) - 1i32) % 2i32 == 0i32
 ```
 
-A plain literal makes an `Int` of an `nt.bid`. A core can divide those too, but not an `Int` that may
-need more than 32 bits and is never negative, such as `Int(nt.bid(2))^2`, by a plain literal such as 3.
-With `Int32`s it can always divide.
+A plain literal makes an `Int` of an `nt.bid`. A core divides those too: in 32 bits where the number always
+fits, as that of `(nt.bid(2) - 1) % 7` does, and otherwise, as for `nt.bid(2) * 3`, by a slower call.
 
 A variable has one type in all iterations of a loop and on both sides of a condition, as in
 `ifelse(c, nt.bid(2), 1i32)`. A function of your own that takes an `nt.bid` takes an `Integer`, not an

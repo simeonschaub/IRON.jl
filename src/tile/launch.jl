@@ -245,38 +245,10 @@ function compiled_tile_design(kernels::Vector{TileKernel}; options::TileOptions,
     return try
         built_tile_design(kernels; options, held, kept, borders, small = true)
     catch e
-        divisions = e isa ToolFailure && occursin(LONG_DIVISION, e.message) ? unique!(reduce(vcat, map(long_divisions, kernels))) : String[]
-        isempty(divisions) || throw(
-            KernelError(
-                "a core cannot divide a 64-bit integer that is never negative by a constant, as one of the divisions at \
-                $(join(divisions, ", ")) does. Divide `Int32`s, as in `mod1(nt.bid(2), H % Int32)` for an integer \
-                argument `H`, or `cld(n % Int32, Int32(3))` for a literal"
-            )
-        )
         e isa Union{ProgramOverflow, StackShortfall} || rethrow()
         throw(unfit_error(kernels, e))
     end
 end
-
-# What the core compiler says of an unsigned division of a 64-bit integer by a constant, which it makes a product of
-# 128 bits. It also makes one of a signed division where it knows that the number is not negative.
-const LONG_DIVISION = r"unable to legalize instruction: .*\(s128\) = G_MUL"
-
-# The lines of the divisions of 64-bit integers that the cores compute for `kernel`.
-function long_divisions(kernel::TileKernel)
-    ir, lines = kernel.ir, String[]
-    indices = index_only_ops(ir)
-    skipped = union(indices, last(launch_values(ir, indices)))
-    RegionIR.walk(ir) do op
-        (op in skipped || !(called(ir, op) in INTEGER_DIVISIONS)) && return
-        any(v -> RegionIR.type(ir, v) in (Int64, UInt64), RegionIR.results(ir, op)) && push!(lines, kernel_line(ir, op))
-    end
-    return lines
-end
-const INTEGER_DIVISIONS = (
-    Base.sdiv_int, Base.srem_int, Base.udiv_int, Base.urem_int,
-    Base.checked_sdiv_int, Base.checked_srem_int, Base.checked_udiv_int, Base.checked_urem_int,
-)
 
 # The error that says what of `kernels` does not fit a core, where a build of them threw `e`.
 function unfit_error(kernels::Vector{TileKernel}, e)

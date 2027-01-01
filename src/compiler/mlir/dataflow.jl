@@ -1073,10 +1073,13 @@ function generate_mlir(p::Program; canonicalize::Bool = true, ctx::IR.Context = 
     end
     # The functions the cores call by name, declared without a body.
     for name in sort!(collect(keys(design.externals)))
+        # A quotient that is the same in all iterations of a loop is moved out of it, as a division is.
+        pure = name in values(LONG_QUOTIENTS) ? ("llvm.readnone", "llvm.no_unwind", "llvm.will_return") : ()
         push!(
             device_body, create_op(
                 "func.func", loc(ctx);
                 regions = [IR.Region()],
+                attributes = IR.NamedAttribute[IR.NamedAttribute(a, IR.Attribute(API.mlirUnitAttrGet(ctx))) for a in pure],
                 properties = [
                     "sym_name" => IR.Attribute(name; context = ctx),
                     "function_type" => parse(IR.Attribute, design.externals[name]; context = ctx),

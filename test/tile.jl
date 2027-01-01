@@ -3855,10 +3855,7 @@ end
         A = nt.TileArray{Int32, 2}
         built(f) = IRON.compiled_tile_design([IRON.tile_kernel(TileKernels.divided_number!, Tuple{A, A, typeof(f)})]; options = IRON.TileOptions(; columns = 1))
         # By a constant where the number is not negative, which is known of the last two only to the core compiler.
-        for f in (n -> (n % UInt64) * n ÷ UInt64(3) % Int32, n -> (n * n & typemax(Int)) ÷ 3 % Int32, n -> (n * n) ÷ 3 % Int32)
-            message = kernel_error(() -> built(f))
-            @test occursin(r"a core cannot divide a 64-bit integer that is never negative by a constant, as one of the divisions at \S+\.jl:\d+, \S+\.jl:\d+ does", message) && occursin("H % Int32", message)
-        end
+        @test all(f -> built(f) isa IRON.CompiledTileDesign, (n -> (n % UInt64) * n ÷ UInt64(3) % Int32, n -> (n * n & typemax(Int)) ÷ 3 % Int32, n -> (n * n) ÷ 3 % Int32))
         # Those of grid numbers, which fit 32 bits, are computed in 32 bits.
         @test all(f -> built(f) isa IRON.CompiledTileDesign, (n -> (n - 1) % 7 % Int32 + isodd(n), n -> (n - 5) ÷ 3 % Int32, n -> isodd(n * (n - 5)) % Int32, n -> cld(n, 4) % Int32, n -> cld(n % Int32, Int32(3))))
         # That of the end of a loop, which divides by a number of the launch.
@@ -5739,7 +5736,7 @@ if npu_present()
 
         @testset "divisions of 64-bit integers on a core" begin
             x = rand(rng, Int32(-99):Int32(99), 32, 64)
-            for f in (n -> (n - 3) ÷ 3 % Int32, n -> (n - 3) % 3 % Int32, n -> rem(n - 3, 4) % Int32, n -> isodd(n) % Int32, n -> cld(n + 2^33, n) % Int32)
+            for f in (n -> (n - 3) ÷ 3 % Int32, n -> (n - 3) % 3 % Int32, n -> rem(n - 3, 4) % Int32, n -> isodd(n) % Int32, n -> cld(n + 2^33, n) % Int32, n -> (n * n + 2^33) ÷ 3 % Int32)
                 y = NPUArray{Int32}(undef, size(x))
                 quiet(() -> @npu grid = (4,) TileKernels.divided_number!(y, NPUArray(x), f))
                 @test Array(y) == reduce(hcat, [x[:, (16n - 15):16n] .+ (f(n) + Int32(5)) for n in 1:4])

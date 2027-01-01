@@ -595,6 +595,7 @@ function emit_call!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
 
     short = T === Int && haskey(UNSIGNED_DIVISIONS, fn)
     extra = short ? emit_short_division!(kc, block, fn, ops) : emit_scalar!(kc, block, T, fn, ops)
+    extra === nothing && (extra = emit_long_quotient!(kc, block, T, fn, ops))
     if extra !== nothing
         kc.values[ssa] = extra
         return nothing
@@ -719,6 +720,22 @@ function emit_scalar!(kc::KernelContext, block::IR.Block, T, fn, ops)
     end
     return nothing
 end
+
+# The quotient of two 64-bit integers on a core, as the call of compiler-rt that the core compiler makes of most, or
+# `nothing` if `fn` is none or the divisor is a literal power of two. Of a division of an unsigned number by a constant,
+# and of a signed one that it knows not to be negative, it makes a product of 128 bits, which it cannot compile.
+function emit_long_quotient!(kc::KernelContext, block::IR.Block, T, fn, ops)
+    in_core(kc) && T in (Int, UInt) && haskey(LONG_QUOTIENTS, fn) || return nothing
+    ops[2] isa Integer && ispow2(ops[2]) && return nothing
+    wide = IR.Type(Int64; context = kc.ctx)
+    cast(v, type) = IR.type(v) == type ? v : push_result!(block, arith.index_cast(v; out = type, location = loc(kc.ctx)))
+    args = IR.Value[cast(lookup!(kc, block, o), wide) for o in ops]
+    return cast(external_call!(kc, block, LONG_QUOTIENTS[fn], args, wide), mlir_type(kc.ctx, T))
+end
+const LONG_QUOTIENTS = Dict{Any, String}(
+    Base.sdiv_int => "__divdi3", Base.checked_sdiv_int => "__divdi3",
+    Base.udiv_int => "__udivdi3", Base.checked_udiv_int => "__udivdi3",
+)
 
 const BIT_COUNTS = Dict{Any, Any}(
     Base.ctpop_int => math.ctpop, Base.ctlz_int => math.ctlz, Base.cttz_int => math.cttz,
@@ -1091,8 +1108,8 @@ end
 # `i` from that in the body. `exclusive_loops!` would make two nested loops of it, as the
 # last increment of `i` could overflow. The compiler of the cores cannot tell from those
 # that a subscript is a multiple of the step, and takes a vector access apart that it cannot
-# tell to be aligned. Their number fits the type of `i`, and a shift gives it. The compiler
-# of the cores has no code for some divisions of an `Int` by a constant that is no power of two.
+# tell to be aligned. Their number fits the type of `i`, and a shift gives it: a division of
+# an `Int` by a constant that is no power of two is a slow call.
 function count_iterations!(ir::RegionIR.IR)
     loops = RegionIR.Op[]
     RegionIR.walk(ir) do op
