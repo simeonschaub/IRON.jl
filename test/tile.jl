@@ -30,6 +30,13 @@ const RUN_BOTH_WAYS = quote
         nt.store(nt.eachtile(y, tiles; step = (rows, 2 * columns)), (nt.bid(1), nt.num_blocks(2) + 1 - nt.bid(2)), t)
         return nothing
     end
+    # A loop by 4 whose counter is an `Int32`, as the number of tiles that ends it.
+    function stepped!(y, x, tiles)
+        for i in Int32(1):Int32(4):nt.num_tiles(x, 1, tiles)
+            nt.store(y, (i, nt.bid(1)), nt.load(x, (i, nt.bid(1)), tiles))
+        end
+        return nothing
+    end
     # Conversions in an index, and numbers of types of their own.
     function converted!(y, x, n::Int8, on::Bool, tiles)
         for i in Int8(1):Int8(4), k in UInt8(1):UInt8(2)
@@ -210,7 +217,16 @@ module TileKernels
     end
     narrow_index!(y, x, tiles) = (nt.store(y, (1, nt.bid(1)), nt.load(x, (1, Int((nt.bid(1) * 100) % Int8)), tiles)); nothing)
     no_sign!(y, x, tiles) = (nt.store(y, (1, nt.bid(1)), nt.load(x, (1, Int((nt.bid(1) - 2) % UInt32) + 1), tiles)); nothing)
-    checked_index!(y, x, tiles) = (nt.store(y, (1, nt.bid(1)), nt.load(x, (1, Int32(nt.bid(1))), tiles)); nothing)
+    checked_index!(y, x, tiles) = (nt.store(y, (1, nt.bid(1)), nt.load(x, (1, Int16(nt.bid(1))), tiles)); nothing)
+    # An `Int32` that is an `Int` after the first iteration.
+    function of_two_types!(y, x, tiles)
+        k = nt.bid(1)
+        for i in 1:size(x, 1)
+            k = k + 1
+        end
+        nt.store(y, (1, k), nt.load(x, (1, nt.bid(1)), tiles))
+        return nothing
+    end
     past_end!(y, x, tiles) = (nt.store(y, (1, nt.bid(1)), nt.load(x, (1, nt.bid(1) + 100), tiles)); nothing)
     const DIVISION_LINE = @__LINE__() + 2
     function divides!(y, x, n::Int, tiles)
@@ -366,6 +382,7 @@ end
         for (f, tiles, sizes, grids, launches) in (
                 (TileKernels.nested!, (16, 8, 4), [(64, 40, 8), (60, 200, 7)], [(1,), (5,)], [(1,), (2,), (3,)]),
                 (TileKernels.windows!, (16, 8), [(64, 100), (61, 40)], [(1, 1), (4, 3)], [(1,), (2,), (5,), (64,)]),
+                (TileKernels.stepped!, (16, 8), [(160, 40), (150, 40)], [(1,), (5,)], [()]),
                 (TileKernels.converted!, (8, 16), [(256, 512), (64, 200)], [(4,)], [(Int8(1), true), (Int8(5), false)]),
             )
             N = length(tiles)
@@ -438,12 +455,13 @@ end
                 TileKernels.every_other! => "the loop at $(@__FILE__):$(TileKernels.OTHER_LINE) has loads or stores, and a launch cannot tell its iterations",
                 TileKernels.data_branch! => "the condition at",
                 TileKernels.checked_index! => "write `i % Int32` and not `Int32(i)`",
+                TileKernels.of_two_types! => "is not of one type but a `Union{Int32, Int64}`",
                 TileKernels.data_while! => "is not a `for` loop over a range",
                 TileKernels.axis_of_data! => "the axis of a grid is a constant from 1, not a value computed at run time",
                 TileKernels.third_dimension! => "the dimension of a `size` of an array of 2 dimensions is a constant from 1 to 2",
                 TileKernels.one_index! => "a load of an array of 2 dimensions has a tile of 2 dimensions and 2 indices; got a tile of (64, 16) and 1 index",
                 TileKernels.stores_nothing! => "it stores nothing",
-                TileKernels.returns! => "must return nothing, got Int64",
+                TileKernels.returns! => "must return nothing, got Int32",
                 TileKernels.other_view! => "has the shape that it was given",
                 TileKernels.untyped_call! => r"none of its `nt.store`s is compiled.*The first value without a type.*is .* at .*tile\.jl:\d+",
                 TileKernels.throws_first! => "tiles of 5 are not made",
@@ -498,6 +516,8 @@ end
         # A tile past the end is in the padding, as those of a grid with more points than the array has tiles.
         @test problem(TileKernels.past_end!, (1,)) == ""
         @test occursin("the division at $(@__FILE__):$(TileKernels.DIVISION_LINE) is 64 by 0", problem(TileKernels.divides!, (4,); integers = (0,)))
+        # `nt.num_tiles` is an `Int32`.
+        @test occursin("a dimension that an `Int32` does not hold", problem(TileKernels.copy_columns!, (4,); sizes = [(64, 64), (64, 2^31)]))
         # An index that its type does not hold for some grid point.
         wide = [(64, 6400), (64, 6400)]
         @test occursin("is computed as `Int8`, which does not hold its values from 100 to 400", problem(TileKernels.narrow_index!, (4,); sizes = wide))

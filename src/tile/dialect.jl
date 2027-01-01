@@ -4,7 +4,7 @@
 # intrinsics of `language.jl` in it become these operations (`convert_calls!`).
 # The rest of the kernel stays in the `julia` dialect: code for a core.
 #
-#     %5 = nputile.bid 1 :: Int
+#     %5 = nputile.bid 1 :: Int32
 #     %9 = nputile.load %3, 1, %5 {step = (128, 4)} :: Tile{BFloat16, Tuple{128, 4}}
 #     %12 = nputile.size %2, 1 :: Int
 #     ...

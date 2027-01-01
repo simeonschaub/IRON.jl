@@ -61,8 +61,8 @@ end
 
 # --- what stays a call through inference ---------------------------------------------
 
-@intrinsic block_id(axis::Int)::Int
-@intrinsic block_count(axis::Int)::Int
+@intrinsic block_id(axis::Int)::Int32
+@intrinsic block_count(axis::Int)::Int32
 @intrinsic array_size(a::TileArray, axis::Int)::Int
 @intrinsic load_tile(a::TileArray{T}, ::Val{Shape}, ::Val{Step}, index::Int...)::Tile{T, Tuple{Shape...}} where {T, Shape, Step}
 @intrinsic store_tile(a::TileArray, tile::Tile, ::Val{Step}, ::Val{Overlap}, index::Int...)::Nothing where {Step, Overlap}
@@ -75,7 +75,7 @@ end
 @noinline host_call(name) = error("IRON: `$name` is called in a tile kernel, which runs on the cores of the NPU; it was called on the host")
 
 """
-    nt.bid(axis) -> Int
+    nt.bid(axis) -> Int32
 
 The index of the grid point a tile kernel computes along `axis` of the grid,
 from 1.
@@ -84,7 +84,7 @@ bid(axis::Integer) = host_call("nt.bid")
 Base.Experimental.@overlay IRONMethodTable @inline bid(axis::Integer) = block_id(Int(axis))
 
 """
-    nt.num_blocks(axis) -> Int
+    nt.num_blocks(axis) -> Int32
 
 The extent of the grid of a launch along `axis`. It is known when a launch
 starts: it may be a loop bound, or anything computed from one.
@@ -96,11 +96,11 @@ Base.Experimental.@overlay IRONMethodTable @inline num_blocks(axis::Integer) = b
 @inline Base.size(a::TileArray{T, N}) where {T, N} = ntuple(d -> array_size(a, d), Val(N))
 
 """
-    nt.num_tiles(A, axis, shape) -> Int
+    nt.num_tiles(A, axis, shape) -> Int32
 
 The tiles of `shape` along `axis` of `A`: `cld(size(A, axis), shape[axis])`.
 """
-@inline num_tiles(a::TileArray, axis::Integer, shape::Tuple) = cld(size(a, axis), shape[axis])
+@inline num_tiles(a::TileArray, axis::Integer, shape::Tuple) = cld(size(a, axis), shape[axis]) % Int32
 num_tiles(::IRON.NPUArray, rest...) = host_call("nt.num_tiles")
 
 @inline tile_index(index::Integer) = (Int(index),)

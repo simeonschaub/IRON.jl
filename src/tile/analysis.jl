@@ -379,6 +379,23 @@ function untyped_call(ir::RegionIR.IR)
     return found
 end
 
+# A number that is an `Int32` or an `Int`, also one that a loop carries: no core has a place for it.
+function check_types(@nospecialize(f), ir::RegionIR.IR)
+    RegionIR.walk(ir) do op
+        carried = (v for r in RegionIR.regions(ir, op) for v in RegionIR.arguments(ir, r))
+        for v in Iterators.flatten((RegionIR.results(ir, op), carried))
+            T = RegionIR.type(ir, v)
+            T isa Union && T <: Number && throw(
+                KernelError(
+                    "a value of the tile kernel `$(latest_string(f))` is not of one type but a `$T` ($(kernel_line(ir, op))): give a variable the \
+                    same type in every iteration of a loop and on both sides of a condition, as in `c ? nt.bid(2) : Int32(1)`"
+                )
+            )
+        end
+    end
+    return nothing
+end
+
 # A `try` in the code of a kernel, which a core cannot run, by the line of the
 # kernel and the function that it calls there: a function of the host, such as
 # `println`, is known by its `try`.
@@ -426,7 +443,7 @@ function tile_kernel_ir(@nospecialize(f), @nospecialize(argtypes))
         throw(KernelError("$name captures values. Give them to it as arguments: a function that captures values can be one"))
     at(ir, op) = (line = kernel_line(ir, op); line == UNKNOWN_LINE ? "" : " ($line)")
     signature = Tuple{Core.Typeof(f), argtypes.parameters...}
-    ir = structure_kernel(kernel_entry, signature; name, at, check = ir -> check_try(f, ir))
+    ir = structure_kernel(kernel_entry, signature; name, at, check = ir -> (check_types(f, ir); check_try(f, ir)))
     RegionIR.batch!(() -> convert_calls!(ir), ir)
     problems = String[]
     RegionIR.walk(ir) do op
@@ -505,7 +522,7 @@ function launch_value_of(env::LaunchValues, v::RegionIR.Value)
     k = RegionIR.kind(ir, op)
     axis() = constant_operand(ir, RegionIR.operand(ir, op, :axis))
     k == k"nputile.size" && return env.sizes[root_argument(ir, RegionIR.operand(ir, op, :array))][axis()]
-    k == k"nputile.num_blocks" && return env.grid[axis()]
+    k == k"nputile.num_blocks" && return Int32(env.grid[axis()])
     (k == k"julia.pi" || k == k"julia.value") && return launch_value(env, RegionIR.operand(ir, op, :value))
     if k == k"core.if"
         yes, no = RegionIR.regions(ir, op)
@@ -599,6 +616,8 @@ function plan_launch(kernel::TileKernel; sizes, grid, integers = ())
     length(integers) == length(kernel.integers) ||
         throw(KernelError("the tile kernel `$name` has $(length(kernel.integers)) integer arguments, and $(length(integers)) are given"))
     (!isempty(grid) && all(>=(1), grid)) || throw(KernelError("a grid has at least one point along every axis; got $grid"))
+    all(s -> all(<=(typemax(Int32)), s), sizes) ||
+        throw(KernelError("the tile kernel `$name` is given an array with a dimension that an `Int32` does not hold, as `nt.num_tiles` is one"))
     kernel.axes <= length(grid) ||
         throw(KernelError("the tile kernel `$name` uses axis $(kernel.axes) of the grid, and the grid $grid has $(length(grid))"))
     by_arg = Dict{Int, Dims}(arg => Dims(dims) for (arg, dims) in zip(kernel.arrays, sizes))

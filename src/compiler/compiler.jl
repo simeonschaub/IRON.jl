@@ -1060,24 +1060,24 @@ end
 # `i` from that in the body. `exclusive_loops!` would make two nested loops of it, as the
 # last increment of `i` could overflow. The compiler of the cores cannot tell from those
 # that a subscript is a multiple of the step, and takes a vector access apart that it cannot
-# tell to be aligned. The iterations of a step above 2 are an `Int`, whatever the bounds
-# are, and a shift counts them for a power of two. The compiler of the cores has no code
-# for the division of an `Int` by another constant.
+# tell to be aligned. Their number fits the type of `i`, and a shift gives it. The compiler
+# of the cores has no code for the division of an `Int` by a constant that is no power of two.
 function count_iterations!(ir::RegionIR.IR)
     loops = RegionIR.Op[]
     RegionIR.walk(ir) do op
         (RegionIR.kind(ir, op) == k"scf.for" && RegionIR.attributes(ir, op).inclusive) || return
         counter = first(RegionIR.arguments(ir, RegionIR.region(ir, op, :body)))
-        RegionIR.type(ir, counter) === Int || return
+        RegionIR.type(ir, counter) in (Int, Int32) || return
         lower, upper, step = (RegionIR.known_constant(ir, RegionIR.operand(ir, op, role)) for role in (:lower, :upper, :step))
         (step !== nothing && something(step) > 2 && ispow2(something(step)) && (lower === nothing || upper === nothing)) && push!(loops, op)
     end
     for op in loops
         lower, upper, step = (RegionIR.operand(ir, op, role) for role in (:lower, :upper, :step))
-        literal(x) = x isa Int ? RegionIR.Literal(x) : x
-        call(b, f, args...; type = Int) = RegionIR.value!(b, k"julia.call", RegionIR.Literal(f), map(literal, args)...; type)
+        T = RegionIR.type(ir, first(RegionIR.arguments(ir, RegionIR.region(ir, op, :body))))
+        literal(x) = x isa Int ? RegionIR.Literal(T(x)) : x
+        call(b, f, args...; type = T) = RegionIR.value!(b, k"julia.call", RegionIR.Literal(f), map(literal, args)...; type)
         b = RegionIR.Builder(ir, RegionIR.before(op))
-        # The bounds are compared once, before the loop. Their distance fits `UInt`.
+        # The bounds are compared once, before the loop. Their distance fits the type without its sign.
         distance = call(b, Base.sub_int, upper, lower)
         shift = trailing_zeros(something(RegionIR.known_constant(ir, step)))
         trips = call(b, Base.add_int, call(b, Base.lshr_int, distance, shift), 1)
