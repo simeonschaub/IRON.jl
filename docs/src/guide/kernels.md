@@ -229,7 +229,7 @@ except for the sign of a zero.
 | `sqrt` | `x * inverse_sqrt(x)`, 5e-7; a NaN for a negative `x` | two multiply-accumulates with it |
 | `round`, `floor`, `ceil`, `trunc` | the rounding of the unit's adder, `(abs(x) + 2^23) - 2^23`, corrected by one; exact | as `Float32` |
 | `round(Int32, x)` and the like, `Vec{16,Int32}(x)`, `Vec{16,Float32}(n)` | the core compiler's conversion, lane after lane; exact | to and from `Int16`, 16 or 32 lanes |
-| `exp`, `exp2`, `exp10` | 1.2e-5 | one unit in the last place |
+| `exp`, `exp2`, `exp10` | 1.2e-5, `exp2` above 127.5 1.3e-5 | one unit in the last place |
 | `tanh`, `expm1` | 3e-6, 8e-6; `@fastmath tanh` within 5e-6 of the value | one unit in the last place |
 | `logistic` | within 5e-6 of the value, 1.5e-5 where it is small | one unit in the last place |
 | `log`, `log2`, `log10`, `log1p` | 3e-6 | one unit in the last place |
@@ -254,6 +254,27 @@ a vector, and with SpecialFunctions its `erf` and `erfc`. A function of
 docstrings give the ranges of the functions, and their results at zeros,
 infinities and NaNs.
 
+`@fastmath` makes `tanh`, `exp` and `exp2` of `BFloat16` lanes the approximations that the
+vector unit has instructions for, right to about four bits:
+
+```julia
+for i in 1:32:1024
+    vstore!(@fastmath(tanh(vload(Vec{32, BFloat16}, a, i))), c, i)
+end
+```
+
+| `@fastmath` | relative error | 1024 elements, NPU2 (Strix) | without `@fastmath` |
+|:------------|:---------------|:---------------------------|:--------------------|
+| `tanh` | 8.2%, 1.8% beyond one | 203 cycles | 3495 cycles |
+| `exp` | 8.6% up to 10 in magnitude, 36% up to 87 | 238 cycles | 2627 cycles |
+| `exp2` | 6.2% up to 126 in magnitude | 203 cycles | 2566 cycles |
+
+Apart from these, it changes only the `tanh` of `Float32` lanes and of a single `Float32`,
+as the table above says. `IRON.logistic` and NNlib's activations are the same with and
+without it. Under `@fuse` the macro comes second, and a function is applied to the `Float32`
+sums of the product: `@fuse @fastmath C .= tanh.(BFloat16.(A * B))` takes the approximation,
+and `tanh.(A * B)` the faster `tanh` of `Float32` lanes.
+
 Four things differ from the host:
 
 - The negation of a zero is a positive zero, and other functions may give a zero
@@ -261,7 +282,7 @@ Four things differ from the host:
 - The unit's arithmetic takes a subnormal number as zero, and a function of
   `BFloat16` lanes may give zero where its value is near `floatmin`.
 - An infinity does not stay one through a product of `Float32` lanes, which
-  gives a NaN.
+  gives a NaN. `max`, `min` and `exp2` take infinities as the host does.
 - Nothing is an error: `sqrt` of a negative lane is a NaN, and a float that an
   integer type cannot hold converts to an unspecified integer.
 

@@ -541,10 +541,11 @@ const POWER_ERROR = 1.2e-5
 for `Float32` lanes and a float `y`, or a number `x` and lanes `y`:
 `exp2(y * log2(x))`, within a relative `$(POWER_SMALL_ERROR) + 1e-6 * abs(y)` of its value.
 
-- The smallest and the largest result are 2^$(Int(EXP2_RANGE[1])) and 2^$(Int(EXP2_RANGE[2])): a zero to a positive
-  power gives the first, not zero, and a zero to a negative power and an infinity to a
-  positive one the second. For a `y` that is not zero but below 1e-27 in magnitude
-  they give a number between that and one.
+- A result beyond the range of `Float32` is a zero or an infinity, as are the powers of
+  those two. So is one next to the largest `Float32`, as `2^127.99999f0`, and those from
+  2^127.5 on are off by up to 3e-6 more. Where Julia's result is subnormal it is some number
+  below `floatmin(Float32)`. For a `y` that is not zero but below 1e-27 in magnitude they give a number
+  between that and one.
 - `x^0` is one unless `x` is negative or a NaN.
 - A negative `x` gives a NaN, for a `y` that is an integer too. A power with an integer
   literal, `x^3`, is a product and has no such limit.

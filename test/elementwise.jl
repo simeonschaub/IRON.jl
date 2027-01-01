@@ -513,6 +513,30 @@ end
         @test products(NNlib.tanh_fast, Float32, 16) < products(tanh, Float32, 16)
         @test count("vector.fma", elementwise(x -> @fastmath(tanh(x)), Float32)) == products(NNlib.tanh_fast, Float32, 16)
         @test lanewise(NNlib.tanh_fast, BFloat16, 32) == lanewise(tanh, BFloat16, 32)
+        # `@fastmath` takes the instructions of the vector unit for these, two for 32 lanes,
+        # and is nothing else for other functions and for numbers.
+        for (f, op, steps) in (
+                    (x -> @fastmath(tanh(x)), "tanh", 0), (x -> @fastmath(exp2(x)), "exp2", 0),
+                    (x -> @fastmath(exp(x)), "exp2", 1),        # of the product with `log2(e)`
+                ), N in (16, 32)
+            ir = lanewise(f, BFloat16, N)
+            @test count("aievec.$op", ir) == count(r"aievec\.(tanh|exp2)", ir) == N ÷ 16
+            @test count("vector.fma", ir) == steps * N ÷ 16
+        end
+        @test occursin("arith.constant 1.445310e+00 : bf16", lanewise(x -> @fastmath(exp(x)), BFloat16, 16))
+        @test lanewise(x -> @fastmath(tanh(x)), Float32, 16) == lanewise(NNlib.tanh_fast, Float32, 16)
+        for (T, N) in ((Float32, 16), (BFloat16, 16), (BFloat16, 32))
+            @test lanewise(x -> @fastmath(max(x^2 + 2x, 1)), T, N) == lanewise(x -> max(x^2 + 2x, 1), T, N)
+            @test lanewise(x -> @fastmath(logistic(x) - log(x) / 3), T, N) == lanewise(x -> logistic(x) - log(x) / 3, T, N)
+        end
+        @test lanewise(x -> @fastmath(exp(x) + exp2(x)), Float32, 16) == lanewise(x -> exp(x) + exp2(x), Float32, 16)
+        for T in (Float32, BFloat16)
+            @test elementwise(x -> @fastmath(exp(x) * x - 2x / 3), T) == elementwise(x -> exp(x) * x - 2x / 3, T)
+            @test elementwise(x -> @fastmath(x < 1 ? x^2 : -x), T) == elementwise(x -> x < 1 ? x^2 : -x, T)
+            @test elementwise(x -> @fastmath(exp2(x) + log(x)), T) == elementwise(x -> exp2(x) + log(x), T)
+        end
+        @test elementwise(x -> @fastmath(x^2.5f0), Float32) == elementwise(x -> x^2.5f0, Float32)
+        @test elementwise(x -> @fastmath(tanh(x)), BFloat16) == elementwise(tanh, BFloat16)
         # Each step of a polynomial of `BFloat16` lanes is one product.
         @test count("vector.fma", lanewise(x -> evalpoly(x, (0.5f0, -1.0f0, 0.25f0, 2.0f0)), BFloat16, 32, Float32)) == 3
         @test lanewise(NNlib.relu6, BFloat16, 32) == lanewise(x -> clamp(x, 0, 6), BFloat16, 32)
