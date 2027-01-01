@@ -760,6 +760,14 @@ end of the array. All of them unless there is a method for `f`: the kernels of
 needed_padding(@nospecialize(f), kernel::TileKernel, arg::Int) = 1:ndims(kernel.argtypes.parameters[arg])
 
 """
+    stores_zeros(f, kernel::TileKernel) -> Bool
+
+Whether `kernel`, written as the function `f`, stores zeros in the rows past the end
+of its result.
+"""
+stores_zeros(@nospecialize(f), kernel::TileKernel) = false
+
+"""
     padding_reloads(plans, buffers, memory) -> Vector
 
 Where the stages of `plans` cannot be one launch, as one loads the padding of an
@@ -784,9 +792,13 @@ function padding_reloads(plans, buffers::Vector{Dict{Int, Int}}, memory)
             push!(found, (; stage = s, earlier, load = m))
             empty!(stored)
         end
+        zero_rows = stores_zeros(written_kernel(plan.kernel.f), plan.kernel)
         for (m, b) in reaches(:store)
             _, c, ends = get(stored, memory[b], (0, b, collect(m.dims)))
-            stored[memory[b]] = (s, b, b == c ? max.(ends, tiles_end(m)) : tiles_end(m))
+            reached = tiles_end(m)
+            # The padding of an array that such a kernel stores is zeros for every load of it.
+            zero_rows && (reached[1] = m.dims[1])
+            stored[memory[b]] = (s, b, b == c ? max.(ends, reached) : reached)
         end
     end
     return found

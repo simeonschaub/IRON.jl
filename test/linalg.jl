@@ -883,6 +883,41 @@ end
         @test_throws "is stored as" QuantizedMatrix{Packed{F4}}(host_array(Packed{F4}, 64, 70), (100, 70))
     end
 
+    # MX blocks are 8 columns, so a product loads rows past the end of an `x` of 300 or 100, where the
+    # one before stores zeros, whatever its function is.
+    @testset "an `x` whose padding the product before stored" begin
+        scaled(v, s) = v * s
+        layers!(f, y, hs, Ws, bs, x, s...) = statements_of() do
+            @fuse begin
+                hs[1] .= BFloat16.(f.(Ws[1] * x .+ bs[1], s...))
+                hs[2] .= BFloat16.(f.(Ws[2] * hs[1] .+ bs[2], s...))
+                y .= Ws[3] * hs[2]
+            end
+        end
+        ranges(f, s...) = launch_ranges(
+            layers!(
+                f, host_array(Float32, 10, 64), (host_array(BFloat16, 300, 64), host_array(BFloat16, 100, 64)),
+                (quantized(MX{Int8}, 300, 128), quantized(MX{Int8}, 100, 300), quantized(MX{Int8}, 10, 100)),
+                (host_array(BFloat16, 300), host_array(BFloat16, 100)), host_array(BFloat16, 128, 64), s...,
+            )
+        )
+        @test ranges(relu) == ranges(log) == ranges(scaled, 2.0f0) == [1:3]
+        # Packed codes of an odd number of columns, too.
+        function two(V, W)
+            y, h, x = host_array(Float32, 10, 64), host_array(BFloat16, size(W, 1), 64), host_array(BFloat16, size(W, 2), 64)
+            return launch_ranges(statements_of(() -> @fuse (h .= BFloat16.(log.(W * x)); y .= V * h)))
+        end
+        @test two(quantized(Packed{F4}, 10, 33), quantized(Packed{F4}, 33, 128)) == [1:2]
+        # Weights without rows of zeros leave what their function gives.
+        for T in (BFloat16, E4)
+            @test two(host_array(T, 10, 51), host_array(T, 51, 128)) == [1:1, 2:2]
+        end
+        # As weights, the result is padded in its columns as well, which are no zeros.
+        y, W, x = host_array(Float32, 100, 64), host_array(BFloat16, 100, 51), host_array(BFloat16, 51, 64)
+        A, B = quantized(MX{Int8}, 100, 128), host_array(BFloat16, 128, 51)
+        @test launch_ranges(statements_of(() -> @fuse (W .= BFloat16.(A * B .+ 1); y .= W * x))) == [1:1, 2:2]
+    end
+
     @testset "products" begin
         x = host_array(BFloat16, 70, 30)
         @test operand_family(E4) === BFloat16 && operand_family(MX{Int8}) === BFloat16

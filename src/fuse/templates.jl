@@ -249,8 +249,9 @@ column_argument!(b::RegionIR.Builder, a, j) = code_type(b.ir, a) <: Tile{<:Any, 
 # overlap, and a core is sent the arguments a tile of rows at a time. Or they
 # are stored with zeros after their last rows, and then the tiles are padded.
 @inline rows_edge(W, arguments::Tuple) = pads_rows(W) ? :pad : holds_rows(W) ? rows_edge(arguments) : :overlap
-@inline pads_rows(W) = false
-@inline pads_rows(::QuantizedTileArray{T, Chunk, State}) where {T, Chunk, State} = first(State) === :padded
+@inline pads_rows(W) = pads_rows(typeof(W))
+pads_rows(::Type) = false
+pads_rows(::Type{<:QuantizedTileArray{T, Chunk, State}}) where {T, Chunk, State} = first(State) === :padded
 @inline rows_edge(::Tuple{}) = :overlap
 @inline rows_edge(arguments::Tuple) = first(arguments) isa TileArray ? :pad : rows_edge(Base.tail(arguments))
 @inline holds_rows(W) = true
@@ -269,6 +270,22 @@ column_argument!(b::RegionIR.Builder, a, j) = code_type(b.ir, a) <: Tile{<:Any, 
 # The function of the stage of the tile `acc` of sums for the tile `i` of rows.
 @inline staged_rows(W, acc::Tile{S, Tuple{tm, tn}}, ::Type{O}, i::Int, held::Tuple) where {S, tm, tn, O} =
     holds_rows(W) ? staged(acc, O, (i - 1) * tm, held) : staged(acc, O, 0, map(a -> band_tile(a, i, Val(tm)), held))
+
+# `out`, the tile `i` of rows of the result of a product with the weights `W`, with zeros past the last row of the
+# result where the next product may load them as rows of its `x` (see `stores_zeros`).
+@inline zero_padding(W, out::Tile, i::Int) = out
+@inline function zero_padding(W::QuantizedTileArray, out::Tile{BFloat16, Tuple{tm, tn}}, i::Int) where {tm, tn}
+    pads_rows(W) || return out
+    V = Vec{32, BFloat16}
+    rows = clamp(size(W, 1) - tm * (i - 1), 0, tm)
+    for c in 1:tn, v in (rows ÷ 32 + 1):(tm ÷ 32)
+        first = 32 * (v - 1) + 1
+        kept = max(rows - first + 1, 0)
+        ended = vwindow(zero(V), vload(V, out, first, c), kept)
+        vstore!(vwindow(ended, zero(V), 32 - kept), out, first, c)
+    end
+    return out
+end
 
 # The type that a core adds up the products of the weights `W` in.
 @inline sums_type(W) = eltype(W) === Int8 ? Int32 : Float32
@@ -336,7 +353,7 @@ function fused_columns!(y, W, x, tiles, ::Type{O}, arguments::Vararg{Any, Q}) wh
     held = held_rows(W, arguments, Val(M))
     for i in 1:nt.num_tiles(W, 1, (tm, K))
         acc = muladd(decoded(nt.load(W, (i, 1), (tm, K); edge = (rows, :pad))), xs, zeros(sums_type(W), tm, tn))
-        nt.store(y, (i, j), staged_rows(W, acc, O, i, held); edge = (rows, :overlap))
+        nt.store(y, (i, j), zero_padding(W, staged_rows(W, acc, O, i, held), i); edge = (rows, :overlap))
     end
     return nothing
 end
@@ -361,7 +378,7 @@ function fused_columns_parts!(y, W, x, parts::Int, tiles, ::Type{O}, arguments::
     held = held_rows(W, arguments, Val(M))
     sums = add_terms(zeros(sums_type(W), tm, tn * (M ÷ tm)), y, j, (tm, tn), rows, ((Kp, step, parts),), (W, x), Val(true))
     for i in 1:nt.num_tiles(y, 1, (tm, tn))
-        out = staged_rows(W, sums_rows(sums, i, (tm, tn)), O, i, held)
+        out = zero_padding(W, staged_rows(W, sums_rows(sums, i, (tm, tn)), O, i, held), i)
         nt.store(y, (i, j), out; edge = (rows, :overlap))
     end
     return nothing
@@ -439,7 +456,7 @@ function fused_sum_columns!(y, tiles, ::Type{O}, operands::Vararg{Any, Q}) where
     held = held_rows(W, arguments, Val(M))
     sums = add_terms(zeros(sums_type(W), tm, tn * (M ÷ tm)), y, j, (tm, tn), rows, forms, operands, Val(false))
     for i in 1:nt.num_tiles(y, 1, (tm, tn))
-        out = staged_rows(W, sums_rows(sums, i, (tm, tn)), O, i, held)
+        out = zero_padding(W, staged_rows(W, sums_rows(sums, i, (tm, tn)), O, i, held), i)
         nt.store(y, (i, j), out; edge = (rows, :overlap))
     end
     return nothing
@@ -478,7 +495,7 @@ function fused_bands!(y, W, x, groups::Int, tiles, ::Type{O}, arguments::Vararg{
     for g in 1:groups
         c = CORE_ROWS * (g - 1) + j
         acc = muladd(w, decoded(nt.load(x, (1, c), (K, tn); edge = (:pad, :overlap))), zeros(sums_type(W), tm, tn))
-        nt.store(y, (i, c), staged(acc, O, 0, held); edge = :overlap)
+        nt.store(y, (i, c), zero_padding(W, staged(acc, O, 0, held), i); edge = :overlap)
     end
     return nothing
 end
@@ -510,7 +527,7 @@ function fused_bands_parts!(y, W, x, parts::Int, tiles, ::Type{O}, arguments::Va
     end
     last = part_rows(nt.load(columns, (parts, j)), x, Val(inner), parts, parts)
     sums = muladd(nt.load(weights, (i, parts)), last, sums)
-    nt.store(y, (i, j), staged(sums, O, 0, held); edge = :overlap)
+    nt.store(y, (i, j), zero_padding(W, staged(sums, O, 0, held), i); edge = :overlap)
     return nothing
 end
 
@@ -590,7 +607,7 @@ function fused_shared!(y, blocks::Int, wide::Int, tiles, ::Type{O}, operands::Va
         given = map(a -> band_tile(a, i, Val(tm)), arguments)
         sums = add_shared_terms(zeros(sums_type(W), tm, tn * held), i, j, wide, (tm, tn), forms, operands)
         for c in 1:wide
-            nt.store(y, (i, j + CORE_ROWS * (c - 1)), staged(sums_rows(sums, c, (tm, tn)), O, 0, given); edge = :overlap)
+            nt.store(y, (i, j + CORE_ROWS * (c - 1)), zero_padding(W, staged(sums_rows(sums, c, (tm, tn)), O, 0, given), i); edge = :overlap)
         end
     end
     return nothing
@@ -663,7 +680,7 @@ end
             sums = muladd(nt.extract(w, (1, 1), (tm, step)), nt.extract(part, (1, 1), (step, tn)), sums)
         end
         sums = muladd(nt.load(weights, (i, parts)), nt.load(xs, (parts, c)), sums)
-        nt.store(ys, (i, c), staged(sums, O, 0, held); overlap = true)
+        nt.store(ys, (i, c), zero_padding(W, staged(sums, O, 0, held), i); overlap = true)
         return nothing
     end
     n = loaded_columns(x, tn, Kp)
@@ -676,7 +693,7 @@ end
             end
         end
         for q in 1:(tn ÷ n)
-            nt.store(ys, (i, c + next * (q - 1)), staged(sums_rows(sums, q, (tm, n)), O, 0, held); overlap = true)
+            nt.store(ys, (i, c + next * (q - 1)), zero_padding(W, staged(sums_rows(sums, q, (tm, n)), O, 0, held), i); overlap = true)
         end
         return nothing
     end
@@ -688,14 +705,14 @@ end
             p == 1 || clear_rows!(part, Kp - step)
             sums = muladd(nt.load(weights, (i, p)), part, sums)
         end
-        nt.store(ys, (i, c), staged(sums, O, 0, held); overlap = true)
+        nt.store(ys, (i, c), zero_padding(W, staged(sums, O, 0, held), i); overlap = true)
         return nothing
     end
     for p in 1:parts
         part = part_rows(decoded(nt.load(xs, (p, c))), x, Val(inner), p, parts)
         sums = muladd(decoded(nt.load(W, (i, p), (tm, Kp); edge = (:overlap, inner))), part, sums)
     end
-    nt.store(ys, (i, c), staged(sums, O, 0, held); overlap = true)
+    nt.store(ys, (i, c), zero_padding(W, staged(sums, O, 0, held), i); overlap = true)
     return nothing
 end
 
@@ -756,7 +773,7 @@ spread_tail(cols::Int) = cols == CORE_COLUMNS ? () : (cols,)
             q == c && (sums = add_part(sums, w, part, p, parts, Val(parts_apart(tiles))))
         end
     end
-    nt.store(ys, (1, first + next * (c - 1)), staged(sums, O, 0, held); overlap = true)
+    nt.store(ys, (1, first + next * (c - 1)), zero_padding(W, staged(sums, O, 0, held), 1); overlap = true)
     return nothing
 end
 @inline add_part(sums, w::Tile{A, Tuple{tm, Kp}}, part, p::Int, parts::Int, ::Val{Kp}) where {A, tm, Kp} = muladd(w, part, sums)

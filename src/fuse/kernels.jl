@@ -170,6 +170,12 @@ function needed_padding(f::ProductTemplates, kernel::TileKernel, arg::Int)
     iseven(place) && return (1, 2)
     return eltype(kernel.argtypes.parameters[arg]) <: AbstractFloat ? (1,) : ()
 end
+# The result can be the `x` of the next product (see `zero_padding`).
+function stores_zeros(::ProductTemplates, kernel::TileKernel)
+    types = source_types(kernel.f, kernel.argtypes)
+    weights = types[findfirst(T -> T <: Union{TileArray, QuantizedTileArray}, types[2:end]) + 1]
+    return eltype(first(types)) === BFloat16 && pads_rows(weights)
+end
 # A function of columns is told how many rows they have.
 needed_padding(::Union{typeof(fused_column_pass!), typeof(fused_spread_pass!)}, ::TileKernel, ::Int) = ()
 

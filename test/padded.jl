@@ -2,6 +2,7 @@
 # refuse and, on a machine with an NPU, what the host's functions do with them.
 
 @isdefined(IRON_TEST_SETUP) || include("setup.jl")
+using NNlib: relu
 
 # Tiles with a padding mode, plus one: what `y` holds past its end tells what was loaded there.
 function one_more!(y, x, mode, tiles)
@@ -69,6 +70,25 @@ function last_row(X, past = 0.0f0)
     whole = fill(past, 128, 64)
     whole[1:100, 1:60] = X
     return (whole .+ 1 .+ repeat(whole[[64, 128], :]; inner = (64, 1)))[1:100, 1:60]
+end
+# The sum of each row and the one 32 rows after it, from windows of 64 rows that are 32 apart.
+function row_pairs!(y, x, mode)
+    j = nt.bid(1)
+    windows = nt.eachtile(x, (64, 16); step = (32, 16), padding_mode = mode)
+    for i in 1:nt.num_tiles(y, 1, (32, 16))
+        t = nt.load(windows, (i, j))
+        out = Tile{Float32}(undef, 32, 16)
+        for c in 1:16, k in 1:32
+            out[k, c] = t[k, c] + t[k + 32, c]
+        end
+        nt.store(y, (i, j), out)
+    end
+    return nothing
+end
+function row_pairs_program!(z, y, x, mode)
+    @tile grid = (4,) row_pairs!(y, x, nt.Constant(mode))
+    @tile grid = (4,) row_pairs!(z, y, nt.Constant(mode))
+    return nothing
 end
 function last_row_program!(z, y, x, mode)
     @tile grid = (4,) last_row!(y, x, nt.Constant(mode), nt.Constant((64, 16)))
@@ -187,6 +207,8 @@ end
         three(size) = ntuple(_ -> host_array(Float32, size...), 3)
         @test ranges(last_row_program!, three((100, 60))..., zero_) == [1:1, 2:2]
         @test ranges(last_row_program!, ntuple(_ -> host_padded(zeros(Float32, 100, 60), (128, 64)), 3)..., zero_) == [1:1, 2:2]
+        # Windows load what the stage before stored past the end, too.
+        @test ranges(row_pairs_program!, three((100, 64))..., zero_) == [1:1, 2:2]
         # Tiles that divide the size, or a load that takes any padding, need no other launch.
         @test ranges(last_row_program!, three((128, 64))..., zero_) == [1:2]
         @test ranges(last_row_program!, three((100, 60))..., any_) == [1:2]
@@ -366,6 +388,27 @@ end
                 logs!(y, h, V, W, x)
                 @test all(≈(K * Float32(BFloat16(log(2.0f0))); rtol = 1.0f-2), Array(y))
             end
+        end
+
+        # MX blocks are 8 columns: the second and the third product load what the ones before stored past
+        # the end of their results, which is zeros also where the function is infinite there.
+        # With 300 rows the last vector of 32 is filled in part, with 70 the last but one.
+        @testset "zeros that a product stores past the end, with $f and $M rows" for f in (relu, log), (M, K) in ((300, 100), (70, 20))
+            layers!(y, h, g, U, V, W, x, a, b) = @fuse begin
+                h .= BFloat16.(f.(W * x .+ a))
+                g .= BFloat16.(f.(V * h .+ b))
+                y .= U * g
+            end
+            weights = (fill(0.5f0, M, 32), fill(0.0625f0, K, M), fill(0.25f0, 10, K))
+            W, V, U = map(w -> IRON.QuantizedMatrix{IRON.MX{Int8}}(w), weights)
+            A, B, x = fill(1.0f0, M), fill(2.0f0, K), repeat(Float32.(1:64)'; inner = (32, 1)) ./ 8
+            y, h, g = NPUArray{Float32}(undef, 10, 64), NPUArray{BFloat16}(undef, M, 64), NPUArray{BFloat16}(undef, K, 64)
+            layers!(y, h, g, U, V, W, NPUArray(BFloat16.(x)), NPUArray(BFloat16.(A)), NPUArray(BFloat16.(B)))
+            first_ = f.(weights[1] * x .+ A)
+            second = f.(weights[2] * first_ .+ B)
+            @test Array(h) ≈ first_ rtol = 1.0f-2
+            @test Array(g) ≈ second rtol = 2.0f-2
+            @test Array(y) ≈ weights[3] * second rtol = 2.0f-2
         end
 
         @testset "`IRON.prepare`" begin
