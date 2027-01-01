@@ -880,9 +880,9 @@ end
     object, strips = Tile{Int8, Tuple{16, 32}}, x -> PermutedDimsArray(reshape(x, 8, 2, 32), (1, 3, 2))
     pass_on!(y, x) = (copyto!(y, x); nothing)
     # What a memory tile keeps is sent by the host once, if it fits, and to the cores as often as it says.
-    function kept(K, times; bytes = 65536, sent = nothing, steps = [0])
+    function kept(K, times; bytes = 65536, sent = nothing, steps = [0], in = "a_in", out = "c")
         rt = Runtime()
-        a_in, a, c = ObjectFifo{object}("a_in"), ObjectFifo{object}("a"; to_stream = strips), ObjectFifo{object}("c")
+        a_in, a, c = ObjectFifo{object}(in), ObjectFifo{object}("a"; to_stream = strips), ObjectFifo{object}(out)
         start!(rt, Worker(pass_on!, [producer(c), consumer(a)]))
         link!(rt, a_in => a; kept = bytes, col = 0)
         fill!(rt, producer(a_in), [1 => sent]; repeat = times, wait = true, steps)
@@ -890,8 +890,8 @@ end
         return Program(npu2, rt, [Tile{Int8, Tuple{16, K}}, Tile{Int8, Tuple{16, K}}])
     end
     design = IRON.generate_mlir(kept(1024, 5))
-    @test occursin(r"%a_in_kept = aie.buffer\(%\d+\) \{sym_name = \"a_in_kept\"\} : memref<65536xi8>", design)
-    @test occursin("aie.route from @a_in_send to [@a_core1_dma]", design) && !occursin("iron.text", design)
+    @test occursin(r"\"aie.buffer\"\(%\d+\) <\{sym_name = \"a_in_kept\"\}> : \(index\) -> memref<65536xi8>", design)
+    @test occursin("\"aie.route\"() <{destinations = [@a_core1_dma], sources = [@a_in_send]}>", design) && !occursin("iron.", design)
     @test !occursin("aie.objectfifo.link", design)
     repeats(p) = (s = IRON.generate_sequence(p); [parse(Int, m[1]) + 1 for m in eachmatch(r"repeat_count = (\d+) : i32", s)])
     # Half of the buffer: four times, and a last time that frees it.
@@ -901,15 +901,38 @@ end
     # At what the queue of the channel takes, and one more, which the host sends every time.
     @test repeats(kept(1024, 64)) == [31, 31, 2, 64] && repeats(kept(1024, 65)) == [20, 20, 65, 65]
     # Two links on one memory tile, each on the channels that the placed design has for its buffer.
-    placed = join(
+    placed = join("%$(name)_$(what) = aie.$op(%mem_tile_0_1) {sym_name = \"$(name)_$what\"}\n" for name in ("a_in", "b_in") for (op, what) in (("buffer", "kept"), ("lock", "space"), ("lock", "full"), ("lock", "zero")))
+    placed *= join(
         "%$i = aiex.dma_configure_task(%mem_tile_0_1, $way, $channel) {\n" *
             "aie.use_lock(%$(name)_full, Release, %c1_i32)\naie.dma_bd(%$(name)_kept : memref<65536xi8> offset = 0 len = 512)\n}\n"
-            for (i, (name, way, channel)) in enumerate([("a_in", "S2MM", 0), ("a_in", "MM2S", 1), ("b_in", "S2MM", 2), ("b_in", "MM2S", 3)])
+            for (i, (name, way, channel)) in enumerate([("a_in", "S2MM", 0), ("a_in", "MM2S", 2), ("b_in", "S2MM", 1), ("b_in", "MM2S", 3)])
     )
     sequence = IRON.placed_tasks(placed, IRON.generate_sequence(two_kept_program(1024, 5)))
-    used = Set((m[2], m[1]) for m in eachmatch(r"dma_configure_task\(%mem_tile_0_1, (\w+, \d)\) \{[^}]*?dma_bd\(%(\w+)_kept", sequence))
-    @test used == Set([("a_in", "S2MM, 0"), ("a_in", "MM2S, 1"), ("b_in", "S2MM, 2"), ("b_in", "MM2S, 3")])
-    @test_throws "programs the memory tile of \"a_in\", which the checkpointed design does not" IRON.placed_tasks("", IRON.generate_sequence(kept(1024, 5)))
+    used = Set((m[3], m[1], m[2]) for m in eachmatch(r"dma_configure_task\"\(%mem_tile_0_1\) <\{channel = (\d) : i32, direction = (\d).*?dma_bd\"\(%(\w+)_kept\)"s, sequence))
+    @test used == Set([("a_in", "0", "0"), ("a_in", "2", "1"), ("b_in", "1", "0"), ("b_in", "3", "1")])
+    @test count("\"aie.use_lock\"(%a_in_space, ", sequence) == count("\"aie.use_lock\"(%b_in_space, ", sequence) == 2 && !occursin("iron.placed", sequence)
+    sequence = IRON.generate_sequence(kept(1024, 5))
+    @test_throws "uses \"a_in_kept\" of a memory tile, which the checkpointed design does not have" IRON.placed_tasks("", sequence)
+    @test_throws "uses \"a_in_recv\", which the checkpointed design has no channel for" IRON.placed_tasks(replace(placed, "S2MM" => "MM2S"), sequence)
+
+    # A FIFO of the host's can have a name that ends as those of the memory tile's tasks.
+    host_tasks(text) = count("dma_configure_task_for", text)
+    for out in ("x_recv", "x_send", "a_in_recv.x", "a_in_send\$1")
+        named = IRON.generate_sequence(kept(1024, 5; out))
+        @test host_tasks(named) == 5 && host_tasks(IRON.placed_tasks(placed, named)) == 2
+        @test occursin("task_for\"() <{alloc = @$out, issue_token = true", IRON.placed_tasks(placed, named))
+        alone = IRON.generate_sequence(kept(1024, 5; out, bytes = 0))
+        @test IRON.placed_tasks("", alone) == alone
+    end
+    for out in ("a_in_send", "a_in_full", "a_core1", "a_core1_dma"), generate in (generate_mlir, IRON.generate_sequence)
+        @test_throws "has a part named \"$out\": rename the FIFO" generate(kept(1024, 5; out))
+    end
+    # Names that are quoted in MLIR's text, and others that are not plain.
+    for from in ("a-in", "1in", "a.in", "a_in_recv")
+        @test occursin(IRON.symbol_ref(from * "_send") * "]}>", generate_mlir(kept(1024, 5; in = from)))
+        named = IRON.placed_tasks(replace(placed, "a_in_" => from * "_"), IRON.generate_sequence(kept(1024, 5; in = from)))
+        @test host_tasks(named) == 2 && count("\"(%mem_tile_0_1) <{channel = ", named) == 3
+    end
 
     # The buffer is part of the design, and what goes through it is not.
     @test IRON.design_difference(kept(1024, 5), kept(2048, 7)) === nothing
@@ -923,9 +946,7 @@ end
     let link = only(kept(1024, 5).runtime.links)
         for repeat in 1:200, elements in (512, 1024 * 16, 1024 * 48, 1024 * 128)
             program = IRON.KeptProgram(link)
-            text = join(IRON.kept_transfer!(program, elements, repeat), '\n')
-            sends = Set(m[1] for m in eachmatch(r"(%a_in_task\d+) = aiex.dma_configure_task_for @a_in_send", text))
-            started = count(m -> m[1] in sends, eachmatch(r"dma_start_task\((%a_in_task\d+)\)", text))
+            started = count(i -> last(program.tasks[i]).way === :send, IRON.kept_transfer!(program, elements, repeat))
             started == IRON.kept_sends(link, elements, repeat) <= IRON.CHANNEL_QUEUE || error("$elements elements $repeat times: $started tasks")
         end
         @test IRON.kept_sends(link, 1024 * 16, 64) == IRON.CHANNEL_QUEUE
@@ -942,10 +963,10 @@ end
     # of the buffer, and the memory tile puts them in the order that the cores take.
     tiles = IRON.AccessPattern(0, [(32, 16), (32, 512), (16, 1)])
     let sequence = IRON.generate_sequence(kept(1024, 5; sent = tiles))
-        @test count("sizes = [32, 64, 8] strides = [8, 256, 1]", sequence) == 1 && count(r"_kept : [^\n]* sizes", sequence) == 1
+        @test count("static_sizes = array<i64: 32, 64, 8>, static_strides = array<i64: 8, 256, 1>", sequence) == 1 && count(r"static_sizes = array<i64: \d+, \d+, \d+>", sequence) == 1
         @test count("static_sizes = array<i64: 1, 1, 1, 16384>", sequence) == 2
         # What is sent once is sent as it is.
-        @test !occursin("strides = [8, 256, 1]", IRON.generate_sequence(kept(1024, 1; sent = tiles)))
+        @test !occursin("strides = array<i64: 8, 256, 1>", IRON.generate_sequence(kept(1024, 1; sent = tiles)))
     end
     # It would send the first run again in place of the next.
     @test_throws "its memory tile keeps what it is sent" IRON.generate_sequence(kept(1024, 2; sent = IRON.AccessPattern(0, [(8192, 1)]), steps = [8192]))
@@ -983,11 +1004,12 @@ end
         transfers = [(512, 1); repeat(round, 3)]
         tasks = map(eachindex(transfers)) do i
             IRON.note_result!(program)
-            text = join(IRON.kept_transfer!(program, transfers[i]..., transfers[(i + 1):end]), '\n')
-            count(r"dma_start_task", text), count(r"_send \{", text), count(r"aie.dma_bd", text)
+            before = length(program.tasks)
+            length(IRON.kept_transfer!(program, transfers[i]..., transfers[(i + 1):end])), map(last, program.tasks[(before + 1):end])
         end
         # The header with the first piece, whose own transfer is only received.
-        @test map(first, tasks) == [2, 1, 3, 1, 3, 1, 3] && tasks[1] == (2, 1, 3)
+        @test map(first, tasks) == [2, 1, 3, 1, 3, 1, 3]
+        @test [(task.way, length(task.descriptors)) for task in last(tasks[1])] == [(:recv, 1), (:send, 2)]
         @test program.chained == 0 && IRON.kept_sends(link, round) == 2 && IRON.kept_sends(link, [(512, 1)]) == 1
         @test IRON.kept_sends(link, [(512, 1), (1024 * 128, 4)]) == 1 + IRON.kept_sends(link, 1024 * 128, 4)
     end

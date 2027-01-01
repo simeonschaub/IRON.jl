@@ -294,22 +294,34 @@ function relocate_manifest(
     return replace(manifest, r"\"[^\"\\]*\"" => string -> "\"" * relocate_paths(string[2:(end - 1)], here) * "\"")
 end
 
-# `sequence` with the memory tiles' transfers of links that keep what they are sent (see
-# `kept.jl`) on the tiles and channels that `design` was placed with. Several links can be on
-# one tile, so the channels of a link are those of the tasks that use its buffer.
+# `sequence` with the transfers of memory tiles that keep what they are sent (see `kept.jl`) on
+# the buffers, locks, tiles and channels of `design`. Several links can be on one tile, so the
+# channels of a link are those of the tasks that use its buffer.
 function placed_tasks(design::AbstractString, sequence::AbstractString)
-    endpoint = r"aiex\.dma_configure_task_for @([\w$.-]+)_(recv|send) "
-    occursin(endpoint, sequence) || return sequence
-    placed = r"aiex\.dma_configure_task(\(%[\w$.-]+, (S2MM|MM2S), \d+\)) \{[^}]*?aie\.dma_bd\(%([\w$.-]+)_kept "
-    channels = Dict((m[3], m[2]) => m[1] for m in eachmatch(placed, design))
-    return replace(
-        sequence, endpoint => function (task)
-            name, way = match(endpoint, task)
-            channel = get(channels, (name, way == "recv" ? "S2MM" : "MM2S"), nothing)
-            channel === nothing && error("IRON: the runtime sequence programs the memory tile of \"$name\", which the checkpointed design does not")
-            return "aiex.dma_configure_task$channel "
+    # Each `placed_op` is a line of its own. Its value is a number, such as `%3`, which is not its
+    # name in `design`.
+    for m in eachmatch(r"\h*(%\d+) = \"iron\.placed\"\(\) <\{sym_name = \"([^\"]+)\"\}>.*\n", sequence)
+        number, name = m
+        placed = match(Regex("(%\\S+) = aie\\.(?:buffer|lock)\\(.*sym_name = \"\\Q$name\\E\""), design)
+        placed === nothing && error("IRON: the runtime sequence uses \"$name\" of a memory tile, which the checkpointed design does not have")
+        value = placed[1]
+        sequence = replace(replace(sequence, m.match => ""), Regex("$number\\b") => value)
+        endswith(name, "_kept") || continue
+        link = chopsuffix(name, "_kept")
+        for (endpoint, way, direction) in (("$(link)_recv", "S2MM", 0), ("$(link)_send", "MM2S", 1))
+            task = Regex("\"aiex\\.dma_configure_task_for\"\\(\\) <\\{alloc = \\Q$(symbol_ref(endpoint))\\E(?=[,}])(.*?)\\}> \\(\\{(.*?)\\}\\) : \\(\\)", "s")
+            occursin(task, sequence) || continue
+            on = match(Regex("aiex\\.dma_configure_task\\((%\\S+), $way, (\\d+)\\) \\{[^}]*?aie\\.dma_bd\\(\\Q$value\\E "), design)
+            on === nothing && error("IRON: the runtime sequence uses \"$endpoint\", which the checkpointed design has no channel for")
+            tile, channel = on
+            sequence = replace(
+                sequence, task => SubstitutionString(
+                    "\"aiex.dma_configure_task\"($tile) <{channel = $channel : i32, direction = $direction : i32\\1}> ({\\2}) : (index)"
+                )
+            )
         end
-    )
+    end
+    return sequence
 end
 
 # The paths of the text of a JSON string `text`, each with the artifact of

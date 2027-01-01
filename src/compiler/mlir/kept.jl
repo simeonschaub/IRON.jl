@@ -17,36 +17,6 @@
 #   through the two halves in chunks, and is repeated by the host.
 # - Tiles whose columns are parts of longer ones, sent one after the other, arrive in those longer
 #   columns instead, which the host reads faster (see `kept_whole`).
-#
-# The context that the IR is built in does not have the dialects of the memory tiles'
-# programs, so these are text, which stands in an operation of its own until the module
-# is printed.
-
-const TEXT_OP = "iron.text"
-
-# The operation that becomes `text`, in which `{1}` is the first of `operands`.
-text_op(ctx::IR.Context, text::AbstractString, operands::Vector{IR.Value} = IR.Value[]) = create_op(
-    TEXT_OP, loc(ctx); operands,
-    attributes = [IR.NamedAttribute("text", IR.Attribute(String(text); context = ctx))],
-)
-
-# `mlir` with the text of its `text_op`s in their places.
-function expand_text(mlir::AbstractString)
-    occursin(TEXT_OP, mlir) || return String(mlir)
-    # An escape is two hexadecimal digits, or a backslash.
-    unescape(s) = replace(s, r"\\(\\|[0-9A-Fa-f]{2})" => e -> e == "\\\\" ? "\\" : string(Char(parse(UInt8, e[2:3]; base = 16))))
-    op = Regex("^\\h*\"" * replace(TEXT_OP, "." => "\\.") * "\"\\(([^)]*)\\).*?text = \"((?:[^\"\\\\]|\\\\.)*)\".*\$", "m")
-    return replace(
-        mlir, op => function (line)
-            operands, text = match(op, line)
-            text = unescape(text)
-            for (i, value) in enumerate(split(operands, ", "; keepempty = false))
-                text = replace(text, "{$i}" => value)
-            end
-            return text
-        end
-    )
-end
 
 is_kept(l::Link) = l.kept > 0
 
@@ -74,8 +44,8 @@ kept_half(l::Link) = l.kept ÷ (2 * sizeof(eltype(tiletype(only(l.outputs)))))
 kept_room(l::Link, halves::Int) = (object = length(tiletype(only(l.outputs))); halves * kept_half(l) ÷ object * object)
 kept_fits(l::Link, elements::Int) = elements <= kept_room(l, 2) && elements % length(tiletype(only(l.outputs))) == 0
 
-# The type of the buffer of `l`, as text.
-kept_buffer_type(l::Link) = string(memref_type(context(), Tile{eltype(tiletype(only(l.outputs))), Tuple{2 * kept_half(l)}}))
+# The type of the buffer of `l`.
+kept_buffer_type(ctx, l::Link) = memref_type(ctx, Tile{eltype(tiletype(only(l.outputs))), Tuple{2 * kept_half(l)}})
 
 # The rows of a strip and the rows and columns of an object that is sent in strips
 # (`to_stream`), or `nothing` where it is sent as it is.
@@ -96,38 +66,63 @@ function kept_order(l::Link)
     return strip, rows, columns
 end
 
-# The buffer, the locks and the flows of `l`, and the pools of the cores that consume it, whose
-# tiles are the operands after those of the memory tile and the shim tile.
-function kept_design(l::Link, workers::Vector{Int})
-    from, to = only(l.inputs), only(l.outputs)
-    name, T = from.name, to.consumer
-    lines = String[
-        "%$(name)_kept = aie.buffer({1}) {sym_name = \"$(name)_kept\"} : $(kept_buffer_type(l))",
-        "%$(name)_space = aie.lock({1}) {init = 2 : i32, sym_name = \"$(name)_space\"}",
-        "%$(name)_full = aie.lock({1}) {init = 0 : i32, sym_name = \"$(name)_full\"}",
-        # Always 0. To acquire 0 of a lock waits until it is 0.
-        "%$(name)_zero = aie.lock({1}) {init = 0 : i32, sym_name = \"$(name)_zero\"}",
-        "aie.route_endpoint @$(name)_recv({1}) DMA",
-        "aie.route_endpoint @$(name)_send({1}) DMA",
-        "aie.route_endpoint @$name({2}) DMA {fifoName = \"$name\"}",
-        "aie.route from @$name to [@$(name)_recv]",
-    ]
-    fed = String[]
-    for (i, w) in enumerate(workers)
-        core, tile = kept_endpoint(to, w), "{$(i + 2)}"
-        append!(
-            lines, [
-                "aie.objectfifo.pool @$(core)_pool($tile) {depth = $(to.consumer_depth) : i32} : $(string(memref_type(context(), T))) {",
-                "  aie.objectfifo.segment @whole {offset = 0 : i32, size = $(length(T)) : i32}",
-                "}",
-                "aie.objectfifo.dma_endpoint @$(core)_dma($tile) fills @$(core)_pool",
-                "aie.objectfifo.core_endpoint @$core($tile) drains @$(core)_pool",
-            ]
-        )
-        push!(fed, "@$(core)_dma")
+# What the tasks of a link use of the design: its buffer and its locks.
+struct KeptValues
+    buffer::IR.Value
+    space::IR.Value
+    full::IR.Value
+    # Always 0. To acquire 0 of a lock waits until it is 0.
+    zero::IR.Value
+end
+
+# The names that the links which keep what they are sent give to parts of the design. A FIFO of
+# one of these names would be taken for that part.
+function check_kept_names(p::Program)
+    links = filter(is_kept, p.runtime.links)
+    hidden = [only(l.outputs).name for l in links] # no part of the design has their names
+    names = setdiff([f.name for f in fifos(p)], hidden)
+    for l in links
+        parts = ["$(only(l.inputs).name)_$part" for part in ("kept", "space", "full", "zero", "recv", "send")]
+        for worker in eachindex(p.runtime.workers), part in ("", "_pool", "_dma")
+            push!(parts, kept_endpoint(only(l.outputs), worker) * part)
+        end
+        for name in intersect(names, parts)
+            error("IRON: the link of \"$(only(l.inputs).name)\", which keeps what it is sent, has a part named \"$name\": rename the FIFO of this name")
+        end
     end
-    push!(lines, "aie.route from @$(name)_send to [$(join(fed, ", "))]")
-    return join(lines, '\n')
+    return nothing
+end
+
+# Put the buffer, the locks and the flows of `l` into the design `body`, and a pool for each of
+# `cores`, a worker and its tile.
+function kept_design!(body::IR.Block, ctx, l::Link, memory_tile::IR.Value, shim_tile::IR.Value, cores::Vector{Pair{Int, IR.Value}})
+    from, to = only(l.inputs), only(l.outputs)
+    name = from.name
+    buffer = push!(body, buffer_op(ctx, memory_tile, "$(name)_kept", kept_buffer_type(ctx, l)))
+    space = push!(body, lock_op(ctx, memory_tile, "$(name)_space", 2))
+    full = push!(body, lock_op(ctx, memory_tile, "$(name)_full", 0))
+    zero = push!(body, lock_op(ctx, memory_tile, "$(name)_zero", 0))
+    push!(body, route_endpoint_op(ctx, memory_tile, "$(name)_recv"))
+    push!(body, route_endpoint_op(ctx, memory_tile, "$(name)_send"))
+    push!(body, route_endpoint_op(ctx, shim_tile, name; host = true))
+    push!(body, route_op(ctx, name, ["$(name)_recv"]))
+    for (worker, tile) in cores
+        core = kept_endpoint(to, worker)
+        push!(body, objectfifo_pool_op(ctx, tile, "$(core)_pool", to.consumer, to.consumer_depth))
+        push!(body, dma_fills_op(ctx, tile, "$(core)_dma", "$(core)_pool"))
+        push!(body, core_drains_op(ctx, tile, core, "$(core)_pool"))
+    end
+    push!(body, route_op(ctx, "$(name)_send", ["$(kept_endpoint(to, worker))_dma" for (worker, _) in cores]))
+    return KeptValues(IR.result.((buffer, space, full, zero), 1)...)
+end
+
+# The same values for a sequence `body` without its design (see `placed_op`).
+function placed_values!(body::IR.Block, ctx, l::Link)
+    index = IR.IndexType(; context = ctx)
+    ops = map((("kept", kept_buffer_type(ctx, l)), ("space", index), ("full", index), ("zero", index))) do (what, type)
+        push!(body, placed_op(ctx, "$(only(l.inputs).name)_$what", type))
+    end
+    return KeptValues(IR.result.(ops, 1)...)
 end
 
 # The one pattern of `patterns`, of `elements` of `T` that the cores take `repeat` times and the memory tile of
@@ -145,11 +140,30 @@ function kept_whole(l::Link, patterns, ::Type{T}, elements::Int, repeat::Int) wh
     return shim_walks(whole, T) ? whole : nothing
 end
 
+# One buffer descriptor of a task: the elements that it moves, its `(size, stride)` dimensions, and
+# the lock that it acquires before and the one that it releases after, with how much, or neither.
+struct KeptDescriptor
+    offset::Int
+    elements::Int
+    dims::Vector{Tuple{Int, Int}}
+    acquire::Union{Nothing, Tuple{Symbol, Int}}
+    release::Union{Nothing, Tuple{Symbol, Int}}
+end
+
+# A task of a memory tile, which receives (`way` is `:recv`) or sends (`:send`) by a chain of
+# buffer descriptors, `runs` times.
+struct KeptTask
+    way::Symbol
+    runs::Int
+    descriptors::Vector{KeptDescriptor}
+end
+
 # What a sequence has started on the memory tile of a link: the half that the next piece
 # starts at, and its tasks, which are configured once and started as often as they recur.
 mutable struct KeptProgram
     const link::Link
-    const tasks::Dict{Any, String}
+    # The tasks by what they do (see `start_task!`), in the order they are configured.
+    const tasks::Vector{Pair{Any, KeptTask}}
     half::Int
     # How often the piece before is sent.
     times::Int
@@ -157,28 +171,29 @@ mutable struct KeptProgram
     chained::Int
     # The tasks that send and that no result has been waited for since.
     queued::Int
-    # The buffer descriptors of its tasks that receive and of those that send.
-    received::Int
-    sent::Int
-    # Whether the text of the tasks is wanted, not their number alone.
-    const written::Bool
 end
-KeptProgram(l::Link; written::Bool = true) = KeptProgram(l, Dict{Any, String}(), 0, 0, 0, 0, 0, 0, written)
+KeptProgram(l::Link) = KeptProgram(l, Pair{Any, KeptTask}[], 0, 0, 0, 0)
 
 # The buffer descriptors that a channel of a memory tile can have, with every other channel. Those
 # of the rings that the design runs by itself are among them.
 const MEMORY_CHANNEL_DESCRIPTORS = 24
 
-# How many descriptors the tasks take that receive and that send `transfers`, each `(elements,
-# repeat)`, which a sequence makes one after the other on `l`. They are in use until it ends.
+# How many descriptors the tasks of `p` take that receive and that send. They are in use until the
+# sequence ends.
+function descriptors_used(p::KeptProgram)
+    used(way) = sum(((_, task),) -> task.way === way ? length(task.descriptors) : 0, p.tasks; init = 0)
+    return (received = used(:recv), sent = used(:send))
+end
+
+# The same for `transfers`, each `(elements, repeat)`, which a sequence makes one after the other on `l`.
 function kept_descriptors_used(l::Link, transfers::Vector{Tuple{Int, Int}})
-    p = KeptProgram(l; written = false)
+    p = KeptProgram(l)
     for i in eachindex(transfers)
         # When the sequence waits is not part of the plan.
         note_result!(p)
         kept_transfer!(p, transfers[i]..., @view(transfers[(i + 1):end]))
     end
-    return (; p.received, p.sent)
+    return descriptors_used(p)
 end
 
 # Note that the next piece is sent `times` times, which `full` has to count besides those that are
@@ -245,126 +260,113 @@ function kept_sends(l::Link, transfers::Vector{Tuple{Int, Int}})
     return once < length(transfers) && all(x -> kept_again(l, x...), transfers) ? sends - min(once, KEPT_CHAIN - 1) : sends
 end
 
-# The text that starts the transfers of a memory tile for one of the host's of `elements`,
-# which the cores take `repeat` times. `next` are those after it on the same link, each
-# `(elements, repeat)`. `whole` says that it arrives in the columns of all its tiles (see `kept_whole`).
+# Start the transfers of a memory tile for one of the host's of `elements`, which the cores take
+# `repeat` times, and return which of `p.tasks` these are. `next` are those after it on the same
+# link, each `(elements, repeat)`. `whole` says that it arrives in the columns of all its tiles
+# (see `kept_whole`).
 function kept_transfer!(p::KeptProgram, elements::Int, repeat::Int, next = Tuple{Int, Int}[]; whole::Bool = false)
     l = p.link
-    half, chunk, object = kept_half(l), kept_room(l, 1), length(tiletype(only(l.outputs)))
-    out = String[]
+    half, room, object = kept_half(l), kept_room(l, 1), length(tiletype(only(l.outputs)))
+    started = Int[]
     if kept_again(l, elements, repeat)
         host = kept_pieces(repeat)
-        halves = elements <= chunk ? 1 : 2
+        halves = elements <= room ? 1 : 2
         for piece in 1:host
             # A piece in both halves waits for all before it, and starts at the first.
             slot = halves == 2 ? 0 : p.half
             times = kept_times(repeat, piece)
             count_full!(p, times)
-            start_receive!(out, p, slot * half, elements, times, halves; whole)
+            pieces = [(slot * half, elements, halves, whole)]
+            push!(started, start_task!(p, :recv, pieces, 1, times))
             p.half = halves == 2 ? 0 : 1 - slot
             if p.chained > 0
                 p.chained -= 1
                 continue
             end
-            times > 1 && start_send!(out, p, :again, [(slot * half, elements, halves, whole)], times - 1)
-            pieces = [(slot * half, elements, halves, whole)]
+            times > 1 && push!(started, start_task!(p, :again, pieces, times - 1))
             if piece == host
+                pieces = copy(pieces)
                 for (i, (n, times)) in enumerate(Iterators.take(next, KEPT_CHAIN))
                     kept_once(l, n, times) || break
                     push!(pieces, ((isodd(i) ? p.half : 1 - p.half) * half, n, 1, false))
                 end
                 p.chained = length(pieces) - 1
             end
-            start_send!(out, p, :last, pieces, 1)
+            push!(started, start_task!(p, :last, pieces, 1))
         end
-        return out
+        return started
     end
     # Both halves in turns, as often as that is, and what is left.
     total = elements * repeat
     total % object == 0 || error("IRON: a transfer on \"$(only(l.inputs).name)\" is not a whole number of its objects")
     chunk = ring_chunk(l, total)
     rounds, left = divrem(total, 2 * chunk)
+    both = [(p.half * half, chunk, 1, false), ((1 - p.half) * half, chunk, 1, false)]
     while rounds > 0
         n = min(rounds, TASK_RUNS)
         count_full!(p, 1)
-        foreach(way -> start_ring!(out, p, way, chunk, n), (:recv, :last))
+        push!(started, start_task!(p, :recv, both, n, 1), start_task!(p, :last, both, n))
         rounds -= n
     end
     while left > 0
         n = min(left, chunk)
-        append!(out, kept_transfer!(p, n, 1))
+        append!(started, kept_transfer!(p, n, 1))
         left -= n
     end
-    return out
+    return started
 end
 
-# Start the task of `key`, whose text is `make(name)`. `sends` says that it sends to the cores.
-function start!(out::Vector{String}, p::KeptProgram, key, make, sends::Bool)
+# Start a task that receives (`way` is `:recv`) or sends `pieces`, each `(offset, elements,
+# halves, whole)` of the buffer, one after another, `runs` times, and return which of `p.tasks` it
+# is. Received pieces wait for the halves that they take, and are to be sent `times` times. The last
+# time that they are sent (`:last`, not `:again`) frees the halves.
+function start_task!(p::KeptProgram, way::Symbol, pieces::Vector{Tuple{Int, Int, Int, Bool}}, runs::Int, times::Int = 0)
     name = only(p.link.inputs).name
-    if sends && (p.queued += 1) > CHANNEL_QUEUE + 1
+    if way !== :recv && (p.queued += 1) > CHANNEL_QUEUE + 1
         error(
             "IRON: the sequence starts more than $(CHANNEL_QUEUE + 1) transfers of the memory tile of \"$name\" to the cores, \
             which its channel takes at once, without waiting for a result: wait for a `drain!` between them, \
             and make several of a `fill!` that is too much by itself"
         )
     end
-    task = get!(p.tasks, key) do
-        task = "%$(name)_task$(length(p.tasks))"
-        append!(out, make(task))
-        return task
+    key = (way, pieces, runs, times)
+    known = findfirst(task -> first(task) == key, p.tasks)
+    known === nothing || return known
+    push!(p.tasks, key => kept_task(p.link, key...))
+    return length(p.tasks)
+end
+
+# The task of `start_task!`: a chain of buffer descriptors, one or more for each piece, of which the
+# first acquires a lock for the piece and the last releases one.
+function kept_task(l::Link, way::Symbol, pieces::Vector{Tuple{Int, Int, Int, Bool}}, runs::Int, times::Int)
+    chain = KeptDescriptor[]
+    for (offset, elements, halves, whole) in pieces
+        taken, given = way === :recv ? ((:space, halves), (:full, times)) :
+            ((:full, 1), way === :last ? (:space, halves) : (:zero, 0))
+        parts = kept_descriptors(l, way, offset, elements; whole)
+        for (i, part) in enumerate(parts)
+            begins, ends = i == 1, i == length(parts)
+            acquire = begins ? taken : ends ? (:zero, 0) : nothing
+            release = ends ? given : begins ? (:zero, 0) : nothing
+            push!(chain, KeptDescriptor(part..., acquire, release))
+        end
     end
-    return push!(out, "aiex.dma_start_task($task)")
+    return KeptTask(way === :recv ? :recv : :send, runs, chain)
 end
 
-# Note that the sequence has waited for a result: the cores have taken all that was sent for it.
-# A task that sends the next pieces too goes on (see `chained`).
-note_result!(p::KeptProgram) = (p.queued = min(p.chained, 1); nothing)
-
-# Start receiving `elements` at `offset` of the buffer, in `halves` halves of it, to be sent
-# `times` times.
-function start_receive!(out, p::KeptProgram, offset::Int, elements::Int, times::Int, halves::Int; whole::Bool = false)
-    return start!(
-        out, p, (:recv, offset, elements, times, halves, whole), function (task)
-            bds = kept_descriptors(p.link, :recv, offset, elements; whole)
-            return kept_task(
-                task, "$(only(p.link.inputs).name)_recv", 1, [
-                    (bd, i == 1 ? ("space", halves) : i == length(bds) ? ("zero", 0) : nothing, i == length(bds) ? ("full", times) : i == 1 ? ("zero", 0) : nothing)
-                        for (i, bd) in enumerate(bds)
-                ], p
-            )
-        end, false
-    )
-end
-
-# Start sending `pieces`, each `(offset, elements, halves, whole)`, `times` times: the last time (`:last`,
-# not `:again`) frees the halves of the buffer that they take.
-function start_send!(out, p::KeptProgram, way::Symbol, pieces::Vector{Tuple{Int, Int, Int, Bool}}, times::Int)
-    return start!(
-        out, p, (way, pieces, times), function (task)
-            bds = map(pieces) do (offset, elements, halves, whole)
-                (only(kept_descriptors(p.link, :send, offset, elements; whole)), ("full", 1), way === :last ? ("space", halves) : ("zero", 0))
-            end
-            return kept_task(task, "$(only(p.link.inputs).name)_send", times, bds, p)
-        end, true
-    )
-end
-
-# Start `rounds` rounds of `chunk` elements through each half.
-function start_ring!(out, p::KeptProgram, way::Symbol, chunk::Int, rounds::Int)
-    name, half = only(p.link.inputs).name, kept_half(p.link)
-    return start!(
-        out, p, (:ring, way, p.half, chunk, rounds), function (task)
-            bds = map((p.half, 1 - p.half)) do slot
-                descriptors = kept_descriptors(p.link, way, slot * half, chunk)
-                map(enumerate(descriptors)) do (i, bd)
-                    first_one, last_one = i == 1, i == length(descriptors)
-                    way === :recv || return (bd, ("full", 1), ("space", 1))
-                    (bd, first_one ? ("space", 1) : last_one ? ("zero", 0) : nothing, last_one ? ("full", 1) : first_one ? ("zero", 0) : nothing)
-                end
-            end
-            return kept_task(task, "$(name)_$(way === :recv ? "recv" : "send")", rounds, reduce(vcat, bds), p)
-        end, way !== :recv
-    )
+# The operation of `task` on the memory tile of `l`.
+function kept_task_op(ctx, l::Link, values::KeptValues, task::KeptTask)
+    blocks = map(task.descriptors) do descriptor
+        (; offset, elements, dims, acquire, release) = descriptor
+        block = IR.Block(IR.Type[], IR.Location[])
+        number(n) = IR.result(push!(block, arith.constant(; value = i32(n, ctx), location = loc(ctx))), 1)
+        use_lock!(op, (lock, n)) = push!(block, op(ctx, getfield(values, lock), number(n)))
+        acquire === nothing || use_lock!(acquire_lock_op, acquire)
+        push!(block, dma_bd_op(ctx, values.buffer, dims, elements; offset))
+        release === nothing || use_lock!(release_lock_op, release)
+        return block
+    end
+    return dma_configure_task_for_op(ctx, "$(only(l.inputs).name)_$(task.way)", descriptor_chain(ctx, blocks); repeat = task.runs)
 end
 
 # The offset, length and `(size, stride)` dimensions of the descriptors that receive or send
@@ -388,26 +390,6 @@ function kept_descriptors(l::Link, way::Symbol, offset::Int, elements::Int; whol
     return [(offset, elements, [(all_columns ÷ columns, strip * columns), (rows ÷ strip, strip * all_columns), (strip * columns, 1)])]
 end
 
-# The text of `task`, which runs a chain of descriptors on `endpoint` `times` times. Each has the
-# lock that it acquires and the one that it releases, with how much, or neither.
-function kept_task(task::String, endpoint::String, times::Int, bds, p::KeptProgram)
-    if endswith(endpoint, "_recv")
-        p.received += length(bds)
-    else
-        p.sent += length(bds)
-    end
-    p.written || return String[]
-    name, T = only(p.link.inputs).name, kept_buffer_type(p.link)
-    out = ["$task = aiex.dma_configure_task_for @$endpoint {"]
-    for (i, ((offset, len, dims), acquire, release)) in enumerate(bds)
-        i > 1 && push!(out, "^bb$(i - 1):")
-        lock(kind, n, action) = push!(out, "%$(action[1])$i = arith.constant $n : i32", "aie.use_lock(%$(name)_$kind, $(action[2]), %$(action[1])$i)")
-        acquire === nothing || lock(acquire..., ("a", "AcquireGreaterEqual"))
-        order = isempty(dims) ? "" : " sizes = [$(join(map(first, dims), ", "))] strides = [$(join(map(last, dims), ", "))]"
-        push!(out, "aie.dma_bd(%$(name)_kept : $T offset = $offset len = $len$order)")
-        release === nothing || lock(release..., ("r", "Release"))
-        push!(out, i < length(bds) ? "aie.next_bd ^bb$i" : "aie.end")
-    end
-    push!(out, times > 1 ? "} {repeat_count = $(times - 1) : i32}" : "}")
-    return out
-end
+# Note that the sequence has waited for a result: the cores have taken all that was sent for it.
+# A task that sends the next pieces too goes on (see `chained`).
+note_result!(p::KeptProgram) = (p.queued = min(p.chained, 1); nothing)
