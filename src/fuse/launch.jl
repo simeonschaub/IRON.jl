@@ -484,17 +484,20 @@ distinct fused expression of the program, whatever the sizes (`EPILOGUES`):
 statements that other tasks hold refer to them.
 """
 function empty_plans!()
-    lock(PLANS_LOCK) do
-        # The designs of the plans are released here, each once.
-        close_tile_designs!()
+    designs = lock(PLANS_LOCK) do
+        designs = take_tile_designs!()
         empty_session!()
         # The lists of launches of compiled fused functions are old from
         # here on (`fuse/transform.jl`): one that is being made now, with
         # plans of before, is not kept.
         Threads.atomic_add!(FORGOTTEN, 1)
+        designs
     end
     # Emptied after `FORGOTTEN` was counted up: a list that is made meanwhile
     # sees either (see `list_entry`).
     forget_lists!()
+    # The designs of the plans are released here, each once. Other tasks can launch while this
+    # waits for their runs.
+    foreach(close_tile_design!, designs)
     return nothing
 end

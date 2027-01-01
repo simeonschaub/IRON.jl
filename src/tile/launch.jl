@@ -574,15 +574,17 @@ function launched_ranges(stages::Vector{TileStage}, arrays::Vector{NPUArray}, de
     end
 end
 
-# Close the compiled tile designs, whose tables `empty_plans!` empties with this.
-function close_tile_designs!()
-    return @lock TILE_DESIGNS begin
-        for design in values(TILE_DESIGNS)
-            @lock design.lock empty!(design.sequences)
-            close_design!(design.compiled)
-        end
-        empty!(TILE_DESIGNS)
-    end
+# Empty the table of the compiled tile designs, and return those that were in it.
+take_tile_designs!() = @lock TILE_DESIGNS begin
+    designs = values(TILE_DESIGNS)
+    empty!(TILE_DESIGNS)
+    designs
+end
+
+# Release a design that is out of the table, and what was made on it.
+function close_tile_design!(design::CompiledTileDesign)
+    @lock design.lock empty!(design.sequences)
+    return close_design!(design.compiled)
 end
 
 # The launch of `stages` on `arrays`, on `design` or on the design made for
