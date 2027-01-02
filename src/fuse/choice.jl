@@ -315,8 +315,11 @@ function product_call(planning, product::ProductStage, form)
     # Parts of `Int8` that overlap have the same rows in common everywhere,
     # which the kernel takes from its tiles.
     TB === Int8 && form.step != form.Kp && (K - form.Kp) % form.step != 0 && return nothing
-    # These templates multiply a part of such a tile, which is contiguous only as it is stored.
-    product.turned && form.step != form.Kp && form.kind in (:columns, :bands) && return nothing
+    # `fused_columns_parts!` and `fused_bands_parts!` multiply a part of such a tile, which is contiguous
+    # only as it is stored. `fused_bands_groups!` takes weights that are stored turned in parts that overlap,
+    # but the estimate is too low where those have many columns in common: two layers of 256x784x100 took
+    # 0.55 ms on NPU2 (Strix) with parts of 256 columns, 176 apart, and 0.25 ms without such parts.
+    product.turned && form.step != form.Kp && return nothing
     # The numbers of the launch that the kernel takes: the parts of its
     # weights, or over bands the tiles of columns of a core, or both.
     groups = cld(N, CORE_ROWS * form.tn)

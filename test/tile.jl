@@ -189,8 +189,8 @@ module TileKernels
         j = nt.bid(1)
         xs = nt.load(x, (1, j), (K, tn))
         for i in 1:nt.num_tiles(Wt, 2, (K, tm))
-            w = nt.load(Wt, (1, i), (K, tm))
-            acc = muladd(how === :transpose ? transpose(w) : w', xs, zeros(Int32, tm, tn))
+            w = how === :eachtile ? nt.load(nt.eachtile(Wt', (tm, K)), (i, 1)) : nt.load(Wt, (1, i), (K, tm))
+            acc = muladd(how === :eachtile ? w : how === :transpose ? transpose(w) : w', xs, zeros(Int32, tm, tn))
             how === :indexed && (acc[1, 1] += Int32(1))
             nt.store(y, (i, j), acc)
         end
@@ -4389,7 +4389,7 @@ end
         @test occursin("to %c17 step %c1 ", first(split(generate_mlir(IRON.canonical_program(design)), "aie.end")))
         # A first factor that is given as its transpose, in strips or not.
         turned(how, tiles = (32, 16, 64)) = IRON.tile_kernel(TileKernels.int8_transposed!, Tuple{I32, I8, I8, typeof(nt.Constant(how)), typeof(nt.Constant(tiles))})
-        for (how, strips) in ((:adjoint, ((64, 16), (64, 32), (32, 16))), (:transpose, ((64, 16), (64, 32), (32, 16))), (:indexed, none))
+        for (how, strips) in ((:adjoint, ((64, 16), (64, 32), (32, 16))), (:transpose, ((64, 16), (64, 32), (32, 16))), (:eachtile, ((64, 16), (64, 32), (32, 16))), (:indexed, none))
             design = IRON.kernels_design([turned(how)])
             @test design.streams.strips == strips && isempty(only(design.plans).work) == (how !== :indexed)
         end
