@@ -632,13 +632,15 @@ end
 
 What a launch of a [`TileKernel`](@ref) on arrays of given sizes and a grid
 moves: a [`TileMapping`](@ref) for every load and store, and the iterations of
-every loop that has any. See [`plan_launch`](@ref).
+every loop that has any. `values` computes what the kernel knows when the launch
+starts. See [`plan_launch`](@ref).
 """
 struct LaunchPlan
     kernel::TileKernel
     grid::Dims
     mappings::Vector{TileMapping}
     trips::Dict{Int, Int}
+    values::LaunchValues
 end
 
 function loop_trips(env::LaunchValues, loop::KernelLoop)
@@ -695,7 +697,7 @@ function plan_launch(kernel::TileKernel; sizes, grid, integers = ())
     mappings = TileMapping[tile_mapping(env, a, trips) for a in accesses]
     check_overlaps(mappings, grid, trips)
     whole(m) = max.((o.padded for o in mappings if o.access.arg == m.access.arg)...)
-    return LaunchPlan(kernel, grid, TileMapping[with_padded(m, whole(m)) for m in mappings], trips)
+    return LaunchPlan(kernel, grid, TileMapping[with_padded(m, whole(m)) for m in mappings], trips, env)
 end
 
 function tile_mapping(env::LaunchValues, a::TileAccess, trips::Dict{Int, Int})
@@ -736,6 +738,27 @@ end
 
 with_padded(m::TileMapping, padded::Dims) =
     TileMapping(m.access, m.dims, padded, m.axes, m.shared, m.counters, m.trips, m.values)
+
+"""
+    tile_origin(mapping, values) -> Int
+
+The element of its padded array, from 0 in storage order, that the tile of `mapping` starts at for
+`values` of the grid axes and loop counters.
+"""
+function tile_origin(m::TileMapping, values)
+    strides = cumprod([1; m.padded[1:(end - 1)]...])
+    return sum(tile_corner(m, merge(m.values, values)) .* strides)
+end
+
+"""
+    tile_stride(mapping, variable) -> Int
+
+How many elements [`tile_origin`](@ref) grows by when `variable` does by one.
+"""
+function tile_stride(m::TileMapping, v::IndexVariable)
+    strides = cumprod([1; m.padded[1:(end - 1)]...])
+    return sum(((i, step, stride),) -> coefficient(i, v) * step * stride, zip(m.access.index, m.access.step, strides))
+end
 
 Base.show(io::IO, p::LaunchPlan) = print(io, "LaunchPlan of `", p.kernel.f, "` on the grid ", p.grid)
 function Base.show(io::IO, ::MIME"text/plain", p::LaunchPlan)

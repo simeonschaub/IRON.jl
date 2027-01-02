@@ -230,6 +230,19 @@ end
 # `getDmaTaskQueueDepth`, `getNumBDsInPool`), which the models of both devices inherit.
 const NPU2_MEMORY_TILE = MemoryTileLimits(MEMTILE_DMA, 63, 256, 4, 24)
 
+# The columns of the array of an NPU2, and the cores (compute tiles) of a column.
+const CORE_COLUMNS = 8
+const CORE_ROWS = 4
+
+# The memory of a compute tile, which its FIFO buffers, its own buffers and its stack share.
+const CORE_MEMORY = 64 * 1024
+
+# The most host buffers a design has: `aiecc` builds no design with more (its `kMaxHostBOs`).
+const HOST_BUFFERS = 16
+
+# The buffer descriptors of a shim tile, which all of its channels share.
+const SHIM_DESCRIPTORS = 16
+
 # The largest divisor of `n` that is at most `limit` and a multiple of `unit`.
 function largest_divisor(n::Int, limit::Int, unit::Int)
     for d in max(min(n, limit), 0):-1:1
@@ -252,11 +265,20 @@ generator's wrap counter is split in two when a spare dimension is left for it.
 `what` names the transfer in error messages.
 """
 function hardware_dims(pattern::AccessPattern, ::Type{T}, limits::DMALimits; what) where {T}
+    dims = dma_dims(pattern, T, limits)
+    return dims isa String ? error("IRON: $what $dims") : dims
+end
+
+# Whether a DMA with `limits` can execute `pattern` over elements of `T`.
+walks(pattern::AccessPattern, ::Type{T}, limits::DMALimits) where {T} = !(dma_dims(pattern, T, limits) isa String)
+
+# The list of `hardware_dims`, or what is wrong with the transfer, as the rest
+# of a sentence that begins with its name.
+function dma_dims(pattern::AccessPattern, ::Type{T}, limits::DMALimits) where {T}
     bytes = Base.aligned_sizeof(T)
-    (pattern.offset * bytes) % 4 == 0 || error(
-        "IRON: $what starts at element $(pattern.offset) of a $(latest_string(T)) buffer, which is \
+    (pattern.offset * bytes) % 4 == 0 ||
+        return "starts at element $(pattern.offset) of a $(latest_string(T)) buffer, which is \
         not on a 32-bit word boundary"
-    )
     is_linear(pattern) && return Tuple{Int, Int}[]
 
     # Innermost first, in words; `unit` is the word count of one element where an
@@ -265,22 +287,19 @@ function hardware_dims(pattern::AccessPattern, ::Type{T}, limits::DMALimits; wha
     dims = Tuple{Int, Int}[]
     for (i, (extent, stride)) in enumerate(reverse(pattern.dims))
         if i == 1 && stride == 1
-            (extent * bytes) % 4 == 0 || error(
-                "IRON: $what moves runs of $extent $(latest_string(T)) elements, which is not a whole \
+            (extent * bytes) % 4 == 0 ||
+                return "moves runs of $extent $(latest_string(T)) elements, which is not a whole \
                 number of 32-bit words"
-            )
             push!(dims, (extent * bytes ÷ 4, 1))
         elseif i == 1
-            bytes == 4 || error(
-                "IRON: $what has an innermost stride of $stride elements; a stride \
+            bytes == 4 ||
+                return "has an innermost stride of $stride elements; a stride \
                 other than 1 there needs 32-bit elements, not $(latest_string(T))"
-            )
             push!(dims, (extent, stride))
         else
-            (stride * bytes) % 4 == 0 || error(
-                "IRON: $what has a stride of $stride $(latest_string(T)) elements, which is not a \
+            (stride * bytes) % 4 == 0 ||
+                return "has a stride of $stride $(latest_string(T)) elements, which is not a \
                 whole number of 32-bit words"
-            )
             push!(dims, (extent, stride * bytes ÷ 4))
         end
     end
@@ -296,29 +315,25 @@ function hardware_dims(pattern::AccessPattern, ::Type{T}, limits::DMALimits; wha
             a = length(dims) < limits.ndims ? largest_divisor(
                     extent, min(limits.wraps[i], limits.max_stride ÷ stride), i == 1 ? unit : 1,
                 ) : 0
-            a > 1 || error(
-                "IRON: $what needs a dimension of extent $extent at level $i of the \
+            a > 1 ||
+                return "needs a dimension of extent $extent at level $i of the \
                 address generator, which holds at most $(limits.wraps[i]), and it \
                 cannot be split into the $(limits.ndims) dimensions available"
-            )
             dims[i] = (a, stride)
             insert!(dims, i + 1, (extent ÷ a, a * stride))
         end
         i += 1
     end
-    length(dims) <= limits.ndims || error(
-        "IRON: $what needs $(length(dims)) nested dimensions; the DMA has \
+    length(dims) <= limits.ndims ||
+        return "needs $(length(dims)) nested dimensions; the DMA has \
         $(limits.ndims)"
-    )
-    (length(dims) < limits.ndims || last(dims)[1] <= limits.outermost) || error(
-        "IRON: $what needs an outermost dimension of extent $(last(dims)[1]); the DMA \
+    (length(dims) < limits.ndims || last(dims)[1] <= limits.outermost) ||
+        return "needs an outermost dimension of extent $(last(dims)[1]); the DMA \
         allows at most $(limits.outermost)"
-    )
     for (_, stride) in dims
-        stride <= limits.max_stride || error(
-            "IRON: $what has a stride of $stride 32-bit words; the DMA allows at \
+        stride <= limits.max_stride ||
+            return "has a stride of $stride 32-bit words; the DMA allows at \
             most $(limits.max_stride)"
-        )
     end
 
     # Back to elements, outermost first.

@@ -120,6 +120,7 @@ include("tile/arguments.jl")
 include("tile/analysis.jl")
 include("tile/overlaps.jl")
 include("tile/lower.jl")
+include("tile/design.jl")
 
 include("linalg/quantized.jl")
 include("linalg/kernels.jl")

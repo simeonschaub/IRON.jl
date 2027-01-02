@@ -20,6 +20,8 @@ a core from it. Nothing launches a kernel yet.
 | launch | `analysis.jl` (`plan_launch`), `overlaps.jl` | the sizes of the arrays and the grid | what every load and store moves, or an error if two grid points store the same element |
 | core plan | `lower.jl` (`core_plan`) | the kernel's IR | where every tile is in a core, and the values a core is sent |
 | core program | `lower.jl` (`tile_core`, `emit_tile_op!`) | the plan | the code of the core |
+| design | `design.jl` (`TileDesign`, `canonical_program`) | the analyzed kernels | the program of the whole array |
+| sequence | `design.jl` (`launch_program`) | the plans of a launch | the header of every core and the transfers of host memory |
 
 A core cannot ask for data: the transfers of a launch are fixed before it
 starts. So the index of a load or store is an [`Affine`](@ref), a sum of constant
@@ -72,6 +74,22 @@ as any code of a core is.
 A broadcast over tiles is one loop over vectors of 16, 32 or 64 elements, as many as
 fill a register with the widest element type in it.
 
+## The design and the sequence
+
+An [`IRON.TileDesign`](@ref) runs one or more kernels on all 32 cores. The host sends each of
+the eight columns the tiles of its cores' own grid points, which the memory tile deals to
+the four cores, and the tiles that they share, which the memory tile passes to all four. The
+results of the four cores are joined on their way back. The grid is dealt to the columns in
+rounds of four points, one for each core.
+
+The design does not depend on the sizes of the arrays or the grid. What does is in the runtime
+sequence of a launch, which [`IRON.launch_program`](@ref) makes. For each stage and column it
+sends the headers and then the tiles, in the order in which the kernel loads and stores them.
+A loop around a single load or store is a dimension of one transfer where the hardware
+has enough of them. Otherwise each tile is a piece of its own, and a column has at most 16 pieces in a
+stage, its headers included. A tile that is smaller than the objects of its stream is filled up:
+with the elements after it in the same piece, or with a piece of the header buffer for each core.
+
 ## The language and the dialect
 
 ```@autodocs
@@ -96,4 +114,13 @@ Modules = [IRON]
 Public = false
 Filter = x -> !(x isa Union{Function, Type}) || parentmodule(x) === IRON
 Pages = ["src/tile/lower.jl"]
+```
+
+## The design and the sequence, by function
+
+```@autodocs
+Modules = [IRON]
+Public = false
+Filter = x -> !(x isa Union{Function, Type}) || parentmodule(x) === IRON
+Pages = ["src/tile/design.jl"]
 ```

@@ -285,9 +285,10 @@ function stream_problem(kernel::TileKernel, streams::CoreStreams)
         slot = access_slot(a)
         T = streams.eltypes[slot]
         bytes, object = tile_bytes(a), streams.chunks[slot] * sizeof(T)
-        a.eltype === T ||
+        a.eltype === T || (bytes % 64 == 0 && bytes <= object) ||
             return "the $(a.kind) at $(a.line) moves tiles of $(a.eltype) on the stream $(STREAM_NAMES[slot]) of a core, \
-            which carries $T"
+            which carries $T in objects of $object bytes: a tile of another element type moves as its bits, in one \
+            object and in vectors of 64 bytes, and this one has $bytes bytes"
         (bytes % object == 0 || bytes < object) ||
             return "the $(a.kind) at $(a.line) moves tiles of $bytes bytes on a stream whose objects have \
             $object: a tile is a whole number of objects, or a part of one"
@@ -413,7 +414,8 @@ function plan_loads!(scratch::Vector{Type}, spans::Vector{UnitRange{Int}}, t::Ke
         next_load_first = given_back &&
             any(other -> position_of(layout, op) < position_of(layout, other) <= layout[after].last, stream_loads[slot])
         only_root = length(by_class.roots[c]) == 1
-        in_place = objects == 1 && only_root && given_back && !next_load_first
+        # A tile of another element type than its stream's is copied as its bits.
+        in_place = objects == 1 && a.eltype === streams.eltypes[slot] && only_root && given_back && !next_load_first
         in_place && push!(get!(() -> Int[], releases, after), slot)
         loads[op] = LoadPlan(slot, objects, in_place ? 0 : own_tile!(scratch, spans, t, by_class, op))
     end
@@ -593,6 +595,15 @@ end
 @inline header_field(::Type{Bool}, words::Tile{Int32}, index::Int) = words[index] != Int32(0)
 @inline header_field(::Type{T}, words::Tile{Int32}, index::Int) where {T <: Integer} = words[index] % T
 
+# Copy `bytes` bytes, a multiple of 64, between flat tiles of two element types.
+@inline function copy_bits!(dest::Tile{T}, src::Tile{S}, bytes::Int) where {T, S}
+    to, from = 64 ÷ sizeof(T), 64 ÷ sizeof(S)
+    for i in 0:(bytes ÷ 64 - 1)
+        vstore!(vreinterpret(Vec{to, T}, vload(Vec{from, S}, src, i * from + 1)), dest, i * to + 1)
+    end
+    return nothing
+end
+
 # Copy the next `N` objects of `fifo` to `dest`: a tile of as many elements, or
 # of the first elements of one object.
 @inline function receive!(dest::Tile{T}, fifo::FifoHandle{P, Port, Tile{T, Tuple{X}}}, ::Val{N}) where {T, P, Port, X, N}
@@ -606,6 +617,13 @@ end
     return nothing
 end
 
+# A tile of another element type than that of `fifo` is one object.
+@inline function receive!(dest::Tile{S}, fifo::FifoHandle{P, Port, Tile{T, Tuple{X}}}, ::Val) where {S, T, P, Port, X}
+    copy_bits!(tile_view(dest, 0, (length(dest),)), acquire!(fifo), length(dest) * sizeof(S))
+    release!(fifo)
+    return nothing
+end
+
 # Send `src` as `N` objects of `fifo`, as `receive!` takes a tile.
 @inline function send!(fifo::FifoHandle{P, Port, Tile{T, Tuple{X}}}, src::Tile{T}, ::Val{N}) where {T, P, Port, X, N}
     L = length(src)
@@ -615,6 +633,13 @@ end
         copy_elements!(acquire!(fifo), 0, flat, q * X, per)
         release!(fifo)
     end
+    return nothing
+end
+
+# A tile of another element type than that of `fifo` is one object.
+@inline function send!(fifo::FifoHandle{P, Port, Tile{T, Tuple{X}}}, src::Tile{S}, ::Val) where {T, S, P, Port, X}
+    copy_bits!(acquire!(fifo), tile_view(src, 0, (length(src),)), length(src) * sizeof(S))
+    release!(fifo)
     return nothing
 end
 
@@ -709,6 +734,27 @@ function pool_slots(buffers::Vector{Type}, pool::Vector{Type})
         end
     end
     return slots
+end
+
+"""
+    core_pool(plans) -> Vector{Type}
+
+The buffers, flat tiles, that a core needs for the tiles of every one of
+`plans`, of which it runs one at a time.
+"""
+function core_pool(plans)
+    pool = Type[]
+    for T in unique(Type[eltype(S) for p in plans for S in p.buffers])
+        sizes = Int[]
+        for p in plans
+            wanted = sort!(Int[length(S) for S in p.buffers if eltype(S) === T]; rev = true)
+            for (rank, n) in enumerate(wanted)
+                rank > length(sizes) ? push!(sizes, n) : (sizes[rank] = max(sizes[rank], n))
+            end
+        end
+        append!(pool, Type[Tile{T, Tuple{n}} for n in sizes])
+    end
+    return pool
 end
 
 # Emit `f(arguments...)` into `block`, where an argument is a constant, or a
