@@ -3,13 +3,18 @@
 
 """
     code_byte(x) -> UInt8
-    from_code_byte(F, byte) -> F
 
-The code of microfloat `x` in the low bits of a byte, and the value of type `F`
-with the code in the low bits of `byte`. The defaults reinterpret a byte-sized
-type; an extension overloads them for types that need something else.
+The code of microfloat `x` in the low bits of a byte. The default reinterprets a
+byte-sized type; an extension overloads it for types that need something else.
 """
 code_byte(x) = reinterpret(UInt8, x)
+
+"""
+    from_code_byte(F, byte) -> F
+
+The value of type `F` with the code in the low bits of `byte`, the inverse of
+[`code_byte`](@ref), with a default of the same kind.
+"""
 from_code_byte(::Type{F}, byte::UInt8) where {F} = reinterpret(F, byte)
 
 """

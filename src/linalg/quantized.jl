@@ -26,14 +26,18 @@ group_extent(::Type{MX{F}}) where {F} = mx_superblock_bytes(code_bits(check_mx(F
 
 """
     chunk_columns(T, rows) -> Int
-    chunk_rows(T, rows) -> Int
 
-The columns of a tile of `rows` rows that make up a chunk of operand elements `T`,
-and the extent of the chunk along the first dimension of a tile of `T`: `rows` for
-elements stored one by one, and the bytes of the chunk's groups for packed codes
-and MX blocks.
+The columns of a tile of `rows` rows that make up a chunk of operand elements `T`.
 """
 chunk_columns(::Type{T}, rows::Integer) where {T} = lcm(rows, group_codes(T)) ÷ rows
+
+"""
+    chunk_rows(T, rows) -> Int
+
+The extent of a chunk (see [`chunk_columns`](@ref)) along the first dimension of a
+tile of `T`: `rows` for elements stored one by one, and the bytes of the chunk's
+groups for packed codes and MX blocks.
+"""
 chunk_rows(::Type{T}, rows::Integer) where {T} =
     rows * chunk_columns(T, rows) ÷ group_codes(T) * group_extent(T)
 

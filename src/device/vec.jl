@@ -183,13 +183,16 @@ core with a `vsrs` as in others.
 
 """
     vreduce_add(v) -> T
+
+The sum of the lanes of `v` as a number, by one `vector.reduction`.
+"""
+@intrinsic vreduce_add(v::Vec{N, T})::T where {N, T}
+
+"""
     vreduce_max(v) -> T
 
-The sum and the largest of the lanes of `v` as a number, each one
-`vector.reduction`.
+The largest lane of `v` as a number, by one `vector.reduction`.
 """
-function vreduce_add end
-@intrinsic vreduce_add(v::Vec{N, T})::T where {N, T}
 @intrinsic vreduce_max(v::Vec{N, T})::T where {N, T}
 
 for op in (:vadd, :vsub, :vmul, :vdiv, :vmax, :vmin)
@@ -264,25 +267,24 @@ shifted_right(a::Vec{N, T}, n::Unsigned) where {N, T} =
 
 """
     vlt(a, b) -> Vec{N,Bool}
-    vle(a, b) -> Vec{N,Bool}
-    veq(a, b) -> Vec{N,Bool}
-    vne(a, b) -> Vec{N,Bool}
 
-Lane-wise `a < b`, `a <= b`, `a == b` and `a != b`, as a mask for
-[`vselect`](@ref). Integer lanes compare at 32 or 64 lanes of 16 bits and 16 of 32
-for `vlt` and `vle`, and at 16 to 64 lanes of 16 bits and 16 or 32 lanes of 32 bits
-for `veq` and `vne`; there is no comparison of 8-bit lanes, only their `max` and
-`min`. 64 lanes of 16 bits are ordered as signed numbers only, by `vlt` and `vle` as
-by `max` and `min`.
+Lane-wise `a < b`, as a mask for [`vselect`](@ref). Integers compare in vectors of
+32 or 64 lanes of 16 bits and 16 of 32, 64 lanes of 16 bits only as signed numbers.
+There is no comparison of 8-bit lanes, only their `max` and `min`.
 
 Of floats, 16 or 32 lanes of `BFloat16` compare, as numbers: negative zero is
-equal to zero, and a NaN is neither less than nor equal to anything. There is no
-`vne` of them, which the unit would give as false for a NaN.
+equal to zero, and a NaN is neither less than nor equal to anything.
 """
-function vlt end
-for op in (:vlt, :veq)
-    @eval @intrinsic $op(a::Vec{N, T}, b::Vec{N, T})::Vec{N, Bool} where {N, T}
-end
+@intrinsic vlt(a::Vec{N, T}, b::Vec{N, T})::Vec{N, Bool} where {N, T}
+
+"""
+    veq(a, b) -> Vec{N,Bool}
+
+Lane-wise `a == b`, as a mask for [`vselect`](@ref). Integers compare in vectors of
+16 to 64 lanes of 16 bits and 16 or 32 of 32, and `BFloat16` lanes as in
+[`vlt`](@ref).
+"""
+@intrinsic veq(a::Vec{N, T}, b::Vec{N, T})::Vec{N, Bool} where {N, T}
 
 """
     vselect(mask, a, b) -> Vec
@@ -333,7 +335,6 @@ Integer accumulation wraps on overflow.
 
 """
     vtranspose(a::Mat{R,C,T}) -> Mat{C,R,T}
-    transpose(a::Mat)
 
 The transpose of `a`, as one shuffle instruction of the vector unit. The hardware
 has a shuffle for few shapes; IRON supports `Mat{8,8,Int8}` and rejects the rest.
@@ -363,6 +364,11 @@ Base.zero(::Vec{N, T}) where {N, T} = zero(Vec{N, T})
 Base.one(::Vec{N, T}) where {N, T} = one(Vec{N, T})
 Base.zero(::Type{Mat{R, C, T}}) where {R, C, T} = vbroadcast(Mat{R, C, T}, zero(T))
 Base.muladd(a::Mat, b::Mat, acc::Mat) = vmatmul(a, b, acc)
+"""
+    transpose(a::Mat)
+
+The same as [`vtranspose`](@ref)`(a)`.
+"""
 Base.transpose(a::Mat) = vtranspose(a)
 
 """

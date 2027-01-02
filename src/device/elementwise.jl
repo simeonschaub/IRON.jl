@@ -112,7 +112,19 @@ end
 
 # --- comparisons and selection ----------------------------------------------------------
 
+"""
+    vle(a, b) -> Vec{N,Bool}
+
+Lane-wise `a <= b`, as a mask, for the vectors that [`vlt`](@ref) compares.
+"""
 @intrinsic vle(a::Vec{N, T}, b::Vec{N, T})::Vec{N, Bool} where {N, T}
+
+"""
+    vne(a, b) -> Vec{N,Bool}
+
+Lane-wise `a != b`, as a mask, for the integers that [`veq`](@ref) compares. There is
+none of `BFloat16` lanes, which the unit would give as false for a NaN.
+"""
 @intrinsic vne(a::Vec{N, T}, b::Vec{N, T})::Vec{N, Bool} where {N, T}
 
 """

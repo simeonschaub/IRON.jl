@@ -115,9 +115,8 @@ end
 
 """
     scales(mx::MXArray) -> Array{UInt8}
-    elements(mx::MXArray{F}) -> Array{F}
 
-The scale code of every block of `mx`, and its elements.
+The scale code of every block of `mx`. Its elements are [`elements`](@ref)`(mx)`.
 """
 function scales(mx::MXArray{F, N}) where {F, N}
     bits = code_bits(mx_format(F))
@@ -130,6 +129,11 @@ function scales(mx::MXArray{F, N}) where {F, N}
     return out
 end
 
+"""
+    elements(mx::MXArray{F}) -> Array{F}
+
+The elements of `mx`, without the [`scales`](@ref) of their blocks.
+"""
 function elements(mx::MXArray{F, N}) where {F, N}
     bits = code_bits(mx_format(F))
     dims = size(mx)
