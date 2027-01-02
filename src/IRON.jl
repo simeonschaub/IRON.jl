@@ -121,6 +121,7 @@ include("tile/analysis.jl")
 include("tile/overlaps.jl")
 include("tile/lower.jl")
 include("tile/design.jl")
+include("tile/launch.jl")
 
 include("linalg/quantized.jl")
 include("linalg/kernels.jl")
@@ -144,6 +145,7 @@ export Worker, acquire!, release!
 export Runtime, start!, link!, drain!, await!, free!, Program
 export generate_mlir
 export NPUArray, @allowscalar
+export @npu, @tile
 export @fuse, MatMul, mul!, Fused, matmul_program, matmul_transposed_program
 export shift_round_saturate
 export QuantizedMatrix

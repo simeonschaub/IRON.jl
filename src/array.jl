@@ -75,6 +75,24 @@ undefine!(a::NPUArray, why) = (a.shared.undefined = why; nothing)
 # are of a third, or `unsafe_wrap` was given the same memory for both.
 same_buffer(a::NPUArray, b::NPUArray) = a.shared === b.shared || overlap(memory_range(a.data), memory_range(b.data))
 
+# Whether `a` and `b` are the same elements in the same order, as an array and its `reshape` to the
+# size it has are: a launch takes them as one array.
+same_place(a::NPUArray, b::NPUArray) = a === b || (
+    eltype(a) === eltype(b) && size(a) == size(b) && !isempty(a.data) && memory_range(a.data) == memory_range(b.data)
+)
+
+# Fail if the memory of two arrays of a launch overlaps in part: they are neither one buffer nor two to it.
+function check_apart(a::NPUArray, b::NPUArray)
+    x, y = memory_range(a.data), memory_range(b.data)
+    (x == y || !overlap(x, y)) && return nothing
+    throw(
+        ArgumentError(
+            "two arrays of this launch have memory that overlaps in part, as `unsafe_wrap` makes them of \
+            memory that is wrapped twice: wrap the memory once, and use `reshape` for other shapes"
+        )
+    )
+end
+
 # The memory of `A`, from its first byte up to the one after its last.
 memory_range(A::Array) = (first = UInt(pointer(A)); (first, first + UInt(sizeof(A))))
 

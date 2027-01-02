@@ -472,6 +472,26 @@ module TileKernels
     end
     applied_to!(y, x, f, tiles) = (nt.store(y, (1, nt.bid(1)), f(nt.load(x, (1, nt.bid(1)), tiles))); nothing)
     scaled!(y, x, s, tiles) = (nt.store(y, (1, nt.bid(1)), nt.load(x, (1, nt.bid(1)), tiles) .* s); nothing)
+    # Two axes of a grid.
+    function plus_one!(y, x, tiles)
+        at = (nt.bid(1), nt.bid(2))
+        nt.store(y, at, nt.load(x, at, tiles) .+ Int32(1))
+        return nothing
+    end
+    # Integers of several types, one in an index and the others computed with.
+    function numbers!(y, x, first, options, u, tiles)
+        j = nt.bid(1)
+        shift = options.on ? Int32(options.n) : Int32(u)
+        nt.store(y, (1, j), nt.load(x, (1, j + first - Int32(1)), tiles) .+ shift)
+        return nothing
+    end
+    # Tiles of `w` that are the same for all grid points.
+    function add_shared!(y, x, w, tiles)
+        for i in 1:nt.num_tiles(x, 1, tiles)
+            nt.store(y, (i, nt.bid(1)), nt.load(x, (i, nt.bid(1)), tiles) .+ nt.load(w, (i, 1), tiles))
+        end
+        return nothing
+    end
     # Tiles of two arrays that take turns on a stream, the second of which are smaller.
     function turns!(y, x, w, tiles)
         for i in 1:nt.num_tiles(x, 1, tiles)
@@ -978,19 +998,66 @@ core_code(kernel) = first(split(generate_mlir(core_program(core_plan(kernel))), 
         @test count("aie.core", generate_mlir(IRON.canonical_program(IRON.TileDesign(kernels)))) == 32
 
         # What a launch cannot do yet.
-        problem(f, types, sizes, grid; buffers = eachindex(sizes)) = kernel_error() do
+        problem(f, types, sizes, grid) = kernel_error() do
             kernel = analyzed(f, types..., C((16, 8)))
             design = IRON.TileDesign([kernel])
-            stage = IRON.StageLaunch(1, IRON.plan_launch(kernel; sizes, grid), Dict(zip(eachindex(sizes), buffers)), Dict(a => 0 for a in eachindex(sizes)))
+            stage = IRON.StageLaunch(1, IRON.plan_launch(kernel; sizes, grid), Dict(a => a for a in eachindex(sizes)), Dict(a => 0 for a in eachindex(sizes)))
             lengths = [collect(Int, map(prod, sizes)); zeros(Int, 15 - length(sizes)); IRON.header_layout(design, 1).length]
             IRON.launch_program(design, [stage], lengths, fill!(Vector{Type}(undef, 16), Int32); stack = 2048)
         end
         two, three = (A(2), A(2)), (A(2), A(2), A(2))
         @test problem(TileKernels.copy_columns!, two, ((64, 64), (64, 64)), (8,)) == ""
         @test occursin("tiles past the end of its array, which is 64 x 60", problem(TileKernels.copy_columns!, two, ((64, 60), (64, 60)), (8,)))
-        @test occursin("a multiple of 4 points; got 9", problem(TileKernels.copy_columns!, two, ((64, 72), (64, 72)), (9,); buffers = (1, 1)))
         @test occursin("at most 16 are possible", problem(TileKernels.turns!, three, ((320, 64), (320, 64), (160, 64)), (8,)))
         @test occursin("bytes of its 65536: ", kernel_error(() -> IRON.TileDesign([analyzed(TileKernels.copy_columns!, two..., C((128, 64)))])))
+    end
+
+    @testset "`@npu` and `@tile` without a device" begin
+        host(T, dims...) = NPUArray{T, length(dims)}(nothing, zeros(T, dims))
+        x, y, tiles = host(Float32, 64, 64), host(Float32, 64, 64), nt.Constant((16, 4))
+        scale!, copy! = TileKernels.scale!, TileKernels.copy_columns!
+        problem(f) = kernel_error(f)
+        # A kernel with tile sizes and a grid by default, which the call may leave out.
+        nt.default_tiles(::typeof(copy!), y, x) = (size(x, 1), 16)
+        nt.default_grid(::typeof(copy!), y, x, tiles) = (size(x, 2) ÷ tiles[][2],)
+        call = IRON.tile_call(copy!, (y, x))
+        @test call.args === (y, x, nt.Constant((64, 16))) && call.grid == (4,)
+        @test IRON.tile_call(copy!, (y, x, tiles); grid = (16,)).grid == (16,)
+        @test occursin("has no grid by default", problem(() -> IRON.program_stages(() -> @tile scale!(y, x, 2.0f0, tiles))))
+        @test_throws "launch a tile kernel with `grid" @npu scale!(y, x, 2.0f0, tiles)
+
+        # A program is run on the host, and its stages are launched when it returns.
+        program(then) = function ()
+            @tile grid = (16,) scale!(y, x, 2.0f0, tiles)
+            then()
+            return 7
+        end
+        calls, result = IRON.program_stages(program(Returns(nothing)))
+        @test result == 7 && only(calls).grid == (16,) && only(calls).args === (y, x, 2.0f0, tiles)
+        other = IRON.CompiledProgram(Program(npu2, Runtime(), Type[Tile{Float32, Tuple{64, 64}}]), UInt8[], UInt32[])
+        # Nothing else is launched in it, before its first stage either, and no array of a stage is used on the host.
+        @test occursin("launches nothing by itself", problem(() -> @npu program(() -> @npu grid = (16,) scale!(y, x, 2.0f0, tiles))()))
+        @test occursin("launches nothing by itself", problem(() -> IRON.program_stages(() -> IRON.run!(other, y))))
+        @test occursin("launches nothing by itself", problem(() -> IRON.program_stages(() -> nt.design(program(Returns(nothing))))))
+        @test occursin("an array of a stage it has called", problem(() -> IRON.program_stages(program(() -> Array(reshape(y, 32, 128))))))
+        @test IRON.PROGRAM[] === nothing
+        @test occursin("has no stage", problem(() -> @npu Returns(1)(y)))
+        @test occursin("to launch", problem(() -> @tile grid = (16,) scale!(y, x, 2.0f0, tiles)))
+        line = @__LINE__() + 1
+        unsettled() = @tile scale!(y, x, 2.0f0, tiles)
+        @test endswith(problem(() -> IRON.program_stages(unsettled)), "($(@__FILE__):$line)")
+        @test_throws "takes the options `grid = ...`, `design = ...`" @macroexpand @npu tiles = 3 scale!(y, x)
+        @test_throws "without keyword arguments" @macroexpand @npu scale!(y, x; s = 2)
+
+        # A launch that its design cannot run is an error before the design is built.
+        @test occursin("tiles past the end", problem(() -> @npu grid = (16,) scale!(y, host(Float32, 64, 62), 2.0f0, tiles)))
+
+        # The arrays of a launch: one for an array and its `reshape` to the same size, and not too many.
+        arrays(xs...) = IRON.launch_arrays([IRON.TileCall(copy!, xs, (4,))])
+        @test length(arrays(x, reshape(x, :, 64), y)) == 2 && length(arrays(x, reshape(x, 32, 128))) == 2
+        part = NPUArray{Float32, 2}(nothing, unsafe_wrap(Array, pointer(x.data) + 64, (64, 63)))
+        @test_throws "overlaps in part" arrays(x, part)
+        @test occursin("at most 15 are possible", problem(() -> arrays((host(Int32, 4) for _ in 1:16)...)))
     end
 
     @testset "the language on the host" begin

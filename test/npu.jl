@@ -1051,6 +1051,81 @@ if npu_present()
         end
     end
 
+    @testset "launches of tile kernels" begin
+        ramp(T, dims...) = reshape(T.(mod.(1:prod(dims), 101)), dims)
+        like(x) = NPUArray{eltype(x)}(undef, size(x)...)
+        quiet(f) = redirect_stdio(f; stdout = devnull, stderr = devnull)
+        columns(x, n) = Float32.(cld.(axes(x, 2)', n))      # `nt.bid(1)` of each column
+        (; scale!, add_shared!, plus_one!, turns!, narrow!, numbers!) = TileKernels
+        tiles = nt.Constant((64, 16))
+
+        # One design for arrays and grids of all sizes, also of 13 points, and for all values of a `Float32`.
+        for (M, points) in ((256, 64), (64, 13), (192, 130)), s in (2.0f0, -0.5f0)
+            x = ramp(Float32, M, 16 * points)
+            y, held = like(x), NPUArray(x)
+            quiet(() -> @npu grid = (points,) scale!(y, held, s, tiles))
+            @test Array(y) == s .* x .+ columns(x, 16)
+        end
+        # Two axes, and a kernel that loads what it stores into.
+        x = ramp(Int32, 64, 16 * 11)
+        y = NPUArray(x)
+        quiet(() -> @npu grid = (4, 11) plus_one!(y, y, nt.Constant((16, 16))))
+        @test Array(y) == x .+ 1
+        # Tiles that the cores of a column share.
+        x, w = ramp(Float32, 128, 16 * 64), 3 .* ramp(Float32, 128, 16)
+        y = like(x)
+        quiet(() -> @npu grid = (64,) add_shared!(y, NPUArray(x), NPUArray(w), tiles))
+        @test Array(y) == x .+ repeat(w, 1, 64)
+        # Tiles that are smaller than an object of their stream, and tiles that move as their bits.
+        x, w = ramp(Int32, 16, 64), Int32(7) .* ramp(Int32, 8, 64)
+        y = like(x)
+        quiet(() -> @npu grid = (8,) turns!(y, NPUArray(x), NPUArray(w), nt.Constant((16, 8))))
+        @test Array(y) == [x[i, j] + w[8 * cld(i, 16) - 7, 8 * cld(j, 8) - 7] for i in axes(x, 1), j in axes(x, 2)]
+        x, w = ramp(Int8, 16, 256), ramp(Float32, 16, 256) .- 50
+        y = like(x)
+        quiet(() -> @npu grid = (32,) narrow!(y, NPUArray(x), NPUArray(w), nt.Constant((16, 8))))
+        @test Array(y) == [x[i, j] + (w[1, 8 * cld(j, 8) - 7] > 0) for i in axes(x, 1), j in axes(x, 2)]
+
+        # Integers of other types than `Int`, also in a tuple, of which one is known to the launch and two to the cores.
+        x = ramp(Int32, 16, 64)
+        for (first, n, on, u) in ((Int32(1), Int8(-5), true, 0xffff), (Int32(5), Int8(7), false, 0x0003))
+            y = NPUArray(zero(x))
+            quiet(() -> @npu grid = (4,) numbers!(y, NPUArray(x), first, (; n, on), u, nt.Constant((16, 8))))
+            shift, wanted = 8 * (Int(first) - 1), zero(x)
+            wanted[:, 1:32] .= x[:, shift .+ (1:32)] .+ (on ? Int32(n) : Int32(u))
+            @test Array(y) == wanted
+        end
+
+        # Two programs on one design: a stage loads what the one before it has stored, and a kernel runs twice
+        # with another number each time.
+        x = ramp(Float32, 256, 1024)
+        held, h, y = NPUArray(x), like(x), like(x)
+        on(f, y, x, arguments...) = @tile grid = (size(x, 2) ÷ 16,) f(y, x, arguments..., tiles)
+        twice!() = (on(scale!, h, held, 3.0f0); on(scale!, y, h, -1.0f0))
+        mixed!() = (on(scale!, h, held, 2.0f0); on(add_shared!, y, h, held); :done)
+        design = quiet(() -> nt.design(twice!, mixed!))
+        @npu design = design twice!()
+        once = 3 .* x .+ columns(x, 16)
+        @test Array(h) == once && Array(y) == columns(x, 16) .- once
+        @test (@npu design = design mixed!()) === :done
+        once = 2 .* x .+ columns(x, 16)
+        @test Array(y) == once .+ repeat(x[:, 1:16], 1, 64)
+        other! = TileKernels.copy_columns!
+        @test_throws "was not made for the tile kernel" @npu design = design grid = (64,) other!(y, h, tiles)
+
+        # A kernel that is defined again is compiled again, and one that is not keeps its design.
+        known = length(values(IRON.TILE_DESIGNS))
+        for shift in (1, 2)
+            kernel! = @eval again!(y, x, tiles) = (nt.store(y, (1, nt.bid(1)), nt.load(x, (1, nt.bid(1)), tiles) .+ Int32($shift)); nothing)
+            x = ramp(Int32, 16, 64)
+            y = like(x)
+            quiet(() -> @invokelatest(IRON.npu_call(kernel!, (y, NPUArray(x), nt.Constant((16, 8))); grid = (8,))))
+            @test Array(y) == x .+ shift
+        end
+        quiet(() -> @npu grid = (64,) scale!(h, held, 1.0f0, tiles))
+        @test length(values(IRON.TILE_DESIGNS)) == known + 2
+    end
+
     @testset "one core runs a tile kernel" begin
         arrays(T, dims...) = map(N -> nt.TileArray{T, N}, dims)
         planned(f, types...) = core_plan(IRON.tile_kernel(f, Tuple{types...}))

@@ -19,6 +19,7 @@ makedocs(;
             "guide/npu.md",
             "guide/arrays.md",
             "guide/fuse.md",
+            "guide/tile-kernels.md",
             "guide/low-precision.md",
             "guide/convolutions.md",
             "guide/performance.md",
@@ -31,6 +32,7 @@ makedocs(;
         "API reference" => [
             "api/index.md",
             "api/arrays.md",
+            "api/tile-kernels.md",
             "api/kernels.md",
             "api/designs.md",
         ],

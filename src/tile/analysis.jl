@@ -555,6 +555,28 @@ function missing_store(ir::RegionIR.IR)
     return "none of its `nt.store`s is compiled, since the types of what they are called with are not known. $unknown"
 end
 
+# The analyzed kernels, by function and argument types, each with the world age it was last analyzed in.
+const TILE_KERNELS = SessionCache{Any, Tuple{UInt, TileKernel}}()
+
+"""
+    cached_tile_kernel(f, argtypes) -> TileKernel
+
+[`tile_kernel`](@ref)`(f, argtypes)`, kept while no method is defined. After one is, the kernel is analyzed
+again, and the one that was kept stays if its code is what it was, with the designs made of it. A
+kernel whose code changed has an `id` of its own.
+"""
+function cached_tile_kernel(@nospecialize(f), @nospecialize(argtypes))
+    return @lock TILE_KERNELS begin
+        world = Base.get_world_counter()
+        kept, _ = look_up(TILE_KERNELS, (f, argtypes))
+        kept !== missing && first(kept) == world && return last(kept)
+        kernel = tile_kernel(f, argtypes)
+        kept !== missing && RegionIR.isequivalent(kernel.ir, last(kept).ir) && (kernel = last(kept))
+        TILE_KERNELS[(f, argtypes)] = (world, kernel)
+        return kernel
+    end
+end
+
 # --- the integers of a launch ------------------------------------------------------------
 #
 # Loop bounds are integer code on sizes (`cld(size(W, 1), 64)`), known only when
