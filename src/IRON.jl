@@ -103,6 +103,7 @@ include("device/transcendental_bf16.jl")
 include("device/fastmath.jl")
 include("compiler/compiler.jl")
 include("compiler/intrinsics.jl")
+include("compiler/builder.jl")
 include("compiler/pointers.jl")
 include("compiler/aiecc.jl")
 
@@ -113,11 +114,12 @@ include("packed.jl")
 include("mx.jl")
 
 include("tile/NPUTile.jl")
-using .NPUTile: nt, TileArray, Constant, block_id, block_count, array_size, load_tile, store_tile, new_tile
+using .NPUTile: nt, TileArray, Constant, block_id, block_count, array_size, load_tile, store_tile, new_tile, filled_tile, copy_elements!
 include("tile/dialect.jl")
 include("tile/arguments.jl")
 include("tile/analysis.jl")
 include("tile/overlaps.jl")
+include("tile/lower.jl")
 
 include("linalg/quantized.jl")
 include("linalg/kernels.jl")

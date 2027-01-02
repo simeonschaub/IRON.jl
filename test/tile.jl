@@ -1,5 +1,5 @@
-# Tests of the language of tile kernels and of the analysis of their indices
-# (`src/tile`), without the toolchain or an NPU.
+# Tests of the language of tile kernels, of the analysis of their indices and of the code of a
+# core (`src/tile`), without the toolchain or an NPU.
 
 import IRON.NPUTile as nt
 
@@ -298,10 +298,238 @@ module TileKernels
     # A function that captures a number.
     further_on(n) = j -> j + n
     applied!(y, x, f, tiles) = (nt.store(y, (1, f(nt.bid(1))), nt.load(x, (1, nt.bid(1)), tiles)); nothing)
+
+    # --- kernels whose code is made for a core
+
+    # A number for all points, one for each, and a loop that the size of `x` ends.
+    function scale!(y, x, s::Float32, tiles)
+        j = nt.bid(1)
+        for i in 1:nt.num_tiles(x, 1, tiles)
+            nt.store(y, (i, j), nt.load(x, (i, j), tiles) .* s .+ Float32(j))
+        end
+        return nothing
+    end
+    # A broadcast over two tiles by `f`.
+    function broadcast_of!(y, a, b, f, tiles)
+        j = nt.bid(1)
+        nt.store(y, (1, j), f(nt.load(a, (1, j), tiles), nt.load(b, (1, j), tiles)))
+        return nothing
+    end
+    relu_sum(a, b) = max.(a .+ b, zero(eltype(a)))
+    narrowed_sum(a, b) = Int8.(a .+ b)
+    doubled16(a, b) = twice16.(a) .+ b
+    twice16(v::IRON.Vec{16}) = v + v
+    exp_quotient(a, b) = exp.(a) ./ (b .+ 1)
+    without_dots(a, b) = -(2.0f0 * (a + b) / 3.0f0) - map(max, a, b)
+    # A tile of three dimensions and a number for each of its last one, or for each of the middle one.
+    function by_image!(y, x, b, tiles, per)
+        j = nt.bid(1)
+        nt.store(y, (1, 1, j), nt.load(x, (1, 1, j), tiles) .+ nt.load(b, (1, 1, j), per))
+        return nothing
+    end
+    # A tile filled with an element of another one.
+    function filled_with!(y, x, tiles)
+        j = nt.bid(1)
+        t = nt.load(x, (1, j), tiles)
+        nt.store(y, (1, j), fill(t[1, 1], tiles))
+        return nothing
+    end
+    # A loop of one iteration, whose counter is a constant once the loop is gone.
+    function one_block!(y, x, sizes)
+        m, n, blocks = sizes
+        j = nt.bid(1)
+        t, u = nt.load(x, (1, j), (m, n)), zeros(Float32, m, n)
+        for block in 1:blocks, k in 1:n
+            vstore!(vload(Vec{16, Float32}, t, 1, k + (block - 1) * n), u, 1, k)
+        end
+        nt.store(y, (1, j), u)
+        return nothing
+    end
+    # A division `f` of the number of a grid point.
+    function divided_number!(y, x, f)
+        n = nt.bid(1)
+        nt.store(y, (1, n), nt.load(x, (1, n), (32, 16)) .+ f(n) % Int32)
+        return nothing
+    end
+    # Infinities and a `NaN`, in tiles of their own and in broadcasts.
+    const INFINITE = (
+        (t, T) -> fill(T(-Inf), size(t)),
+        (t, T) -> fill(T(NaN), size(t)),
+        (t, T) -> max.(fill(T(-Inf), size(t)), t),
+        (t, T) -> t .+ ifelse.(t .> T(0), T(0), T(-Inf)),
+        (t, T) -> fill(T(Inf), size(t)) .- t,
+    )
+    # What each of the functions `fs` gives for a tile, one after the other in `y`.
+    function infinite!(y, x, fs)
+        j = nt.bid(1)
+        store_each!(y, nt.load(x, (1, j), (64, 16)), length(fs) * (j - 1), fs...)
+        return nothing
+    end
+    @inline store_each!(y, t, before) = nothing
+    @inline function store_each!(y, t, before, f, rest...)
+        nt.store(y, (1, before + 1), f(t, eltype(y)))
+        return store_each!(y, t, before + 1, rest...)
+    end
+    # The last tile that a loop loads.
+    function last_one!(y, x, n::Int, tiles)
+        j = nt.bid(1)
+        t = nt.load(x, (1, j), tiles)
+        for i in 1:n
+            t = nt.load(x, (i + 1, j), tiles)
+        end
+        nt.store(y, (1, j), t)
+        return nothing
+    end
+    # A tile that a loop computes anew for its next iteration.
+    const CARRIED_LINE = @__LINE__() + 5
+    function carried!(y, x, n::Int, tiles)
+        j = nt.bid(1)
+        t = nt.load(x, (1, j), tiles)
+        for i in 1:n
+            t = t .* 2.0f0      # `CARRIED_LINE`
+        end
+        nt.store(y, (1, j), t)
+        return nothing
+    end
+    # A tile that a loop loads and keeps for its next iteration, with `keep`.
+    const KEPT_LINE = @__LINE__() + 5
+    function previous!(y, x, n::Int, keep, tiles)
+        j = nt.bid(1)
+        previous = nt.load(x, (1, j), tiles)
+        for i in 1:n
+            t = nt.load(x, (i + 1, j), tiles)      # `KEPT_LINE`
+            nt.store(y, (i, j), previous .+ t)
+            previous = keep(previous, t)
+        end
+        return nothing
+    end
+    # One of two loaded tiles, times 32. It is read many times, so that another tile would arrive in
+    # its place if it were given back.
+    function picked!(y, x, w, n::Int, tiles)
+        j = nt.bid(1)
+        a, b = nt.load(x, (1, j), tiles), nt.load(w, (1, 1), tiles)
+        t, sums = ifelse(n > 2, a, b), zeros(eltype(y), tiles)
+        for _ in 1:32
+            sums .+= t
+        end
+        nt.store(y, (1, j), sums)
+        return nothing
+    end
+    # Tiles that a loop uses in every iteration and others that it makes, with a store in each
+    # branch. The tests name the operations by their lines from `MIXED_LINE` on.
+    const MIXED_LINE = @__LINE__() + 1
+    function mixed!(y, x, w, n::Int, tiles)
+        j = nt.bid(1)
+        a = nt.load(x, (1, j), tiles)
+        for i in 1:n
+            c = nt.load(w, (i, 1), tiles)
+            b = nt.load(x, (i + 1, j), tiles)
+            r = a .+ b .* c
+            if n > 2
+                nt.store(y, (2i, j), r)
+            else
+                nt.store(y, (2i, j), r .+ 1.0f0)
+            end
+            u = b .- c
+            nt.store(y, (2i + 1, j), u .* 2.0f0)
+        end
+        return nothing
+    end
+    # A tile that is stored after another one, and one that is used after its store.
+    function crossed!(y, x, tiles)
+        j = nt.bid(1)
+        t = nt.load(x, (1, j), tiles)
+        a = t .+ 1.0f0
+        b = t .* 2.0f0
+        nt.store(y, (1, j), b)
+        nt.store(y, (2, j), a)
+        nt.store(y, (3, j), b .+ 3.0f0)
+        return nothing
+    end
+    # A column of each grid point and a row that all share, with tiles that arrive in two
+    # objects, and a tile that is stored after another one.
+    function bounded!(y, x, columns, row, n::Int, tiles)
+        rows, cols = tiles
+        j = nt.bid(1)
+        column = nt.load(columns, (j,), (rows,))
+        row = nt.load(row, (1, 1), (1, cols))
+        for i in 1:n
+            upper = max.(nt.load(x, (i, j), tiles), row)
+            sum = upper .+ column
+            difference = sum .- row
+            nt.store(y, (2i - 1, j), fill(column[2], tiles))
+            nt.store(y, (2i, j), difference)
+        end
+        return nothing
+    end
+    bounded(x, column, row) = vcat(fill(column[2], size(x)), max.(x, row) .+ column .- row)
+    # A comparison that is kept in a tile.
+    function masked!(y, x, tiles)
+        t = nt.load(x, (1, nt.bid(1)), tiles)
+        positive = t .> 0.0f0
+        nt.store(y, (1, nt.bid(1)), ifelse.(positive, t, -1.0f0))
+        return nothing
+    end
+    applied_to!(y, x, f, tiles) = (nt.store(y, (1, nt.bid(1)), f(nt.load(x, (1, nt.bid(1)), tiles))); nothing)
+    scaled!(y, x, s, tiles) = (nt.store(y, (1, nt.bid(1)), nt.load(x, (1, nt.bid(1)), tiles) .* s); nothing)
+    # A point of a grid with three axes.
+    function three_axes!(y, x)
+        nt.store(y, (nt.bid(1), nt.bid(2), nt.bid(3)), nt.load(x, (nt.bid(1), nt.bid(2), nt.bid(3)), (16, 1, 1)))
+        return nothing
+    end
 end
+
+# The words of the header of a stage of the kernel of `plan` on a grid of `points` points that
+# one core computes: the first kernel of the core, its rounds, the index of the first point along
+# the first axis and its step, the same for the second axis, and what a launch knows. `sizes`
+# are those of the arrays, and `numbers` the other arguments, by their positions in the call.
+function header_words(plan, points::Int, sizes, numbers)
+    kernel = plan.kernel
+    integers = Dict{Int, Integer}(i => n for (i, n) in numbers if n isa Integer)
+    env = IRON.LaunchValues(kernel, Dict(sizes), (points,), integers, Dict{IRON.RegionIR.Value, Any}())
+    words = Int32[1, points, 1, 1, 1, 0]
+    for v in plan.fields
+        T = IRON.RegionIR.type(kernel.ir, v)
+        x = T === Float32 ? only(n for (_, n) in numbers if n isa Float32) : IRON.launch_value(env, v)
+        push!(words, IRON.field_word(T, x, kernel.f))
+    end
+    return words
+end
+
+# The streams of a core that runs `kernel`: an object holds the largest tile of its stream.
+function core_streams(kernel)
+    on(slot) = filter(a -> IRON.access_slot(a) == slot, kernel.accesses)
+    eltypes = ntuple(slot -> isempty(on(slot)) ? Float32 : first(on(slot)).eltype, 3)
+    return IRON.CoreStreams(eltypes, ntuple(slot -> maximum(IRON.tile_bytes, on(slot); init = 64) ÷ sizeof(eltypes[slot]), 3))
+end
+core_plan(kernel) = IRON.core_plan(kernel, core_streams(kernel))
+
+# A design of one core that runs the kernel of `plan`, with arrays of `objects` objects on its streams.
+function core_program(plan, objects = (2, 1, 1); stack_size = 2048)
+    fifo(slot, name) = ObjectFifo{IRON.stream_tile(plan.streams, slot)}(name)
+    own, shared, out = fifo(1, "own"), fifo(2, "shared"), fifo(3, "out")
+    has_shared = any(a -> IRON.access_slot(a) == 2, plan.kernel.accesses)
+    inputs = has_shared ? [own, shared] : [own]
+    words = Tile{Int32, Tuple{IRON.HEADER_FIXED + length(plan.fields)}}
+    rt = Runtime()
+    start!(
+        rt, Worker(
+            IRON.tile_core, [map(consumer, inputs); producer(out)], Val((plan.key,));
+            manual = true, scratch = (words, plan.buffers...), stack_size,
+        )
+    )
+    foreach(((i, f),) -> fill!(rt, producer(f), i), enumerate(inputs))
+    drain!(rt, consumer(out), length(inputs) + 1)
+    slots = has_shared ? (1, 2, 3) : (1, 3)
+    arrays = [Tile{plan.streams.eltypes[slot], Tuple{objects[slot] * plan.streams.chunks[slot]}} for slot in slots]
+    return Program(npu2, rt, arrays)
+end
+# The MLIR of the core that runs `kernel`.
+core_code(kernel) = first(split(generate_mlir(core_program(core_plan(kernel))), "aie.end"))
 
 @testset "tile kernels" begin
     A(n, T = Int32) = nt.TileArray{T, n}
+    F(n) = A(n, Float32)
     C(x) = typeof(nt.Constant(x))
     analyzed(f, types...) = IRON.tile_kernel(f, Tuple{types...})
     accesses(kernel) = [(a.kind, a.arg, a.shape) for a in kernel.accesses]
@@ -366,7 +594,7 @@ end
                 y, x = (NPUArray{Int32, N}(nothing, zeros(Int32, dims)) for dims in sizes)
                 g, leaves = IRON.flat_arguments(f, (y, x, integers..., nt.Constant(tiles)))
                 kernel = IRON.tile_kernel(g, Tuple{map(IRON.kernel_argtype, leaves)...})
-                plan = IRON.plan_launch(kernel; sizes, grid, integers = filter(a -> a isa Int, leaves))
+                plan = IRON.plan_launch(kernel; sizes, grid, integers = filter(a -> a isa Integer, leaves))
                 @test !isempty(plan.mappings) && all(CartesianIndices(grid)) do point
                     sort(planned(plan, Tuple(point))) == sort(run(f, sizes, grid, Tuple(point), integers, tiles))
                 end
@@ -376,7 +604,7 @@ end
 
     @testset "what a launch computes" begin
         kernel = analyzed(TileKernels.launch_values!, A(2), A(2), Int32, C((32, 16)))
-        launch(n, columns = 64) = IRON.plan_launch(kernel; sizes = [(320, columns), (320, columns)], grid = (4,), integers = (n,))
+        launch(n, columns = 64) = IRON.plan_launch(kernel; sizes = [(320, columns), (320, columns)], grid = (4,), integers = (Int32(n),))
         rows(plan) = map(filter(m -> !isempty(m.counters), plan.mappings)) do m
             loop, trips = counter(only(m.counters)), only(m.trips)
             [first(IRON.tile_corner(m, merge(m.values, Dict(axis(1) => 1, loop => t)))) ÷ 32 + 1 for t in 0:(trips - 1)]
@@ -404,7 +632,7 @@ end
         # A number that the launch computes has the line of its last step, a constant range that of its `end`.
         printed = sprint(
             show, MIME("text/plain"),
-            IRON.plan_launch(analyzed(TileKernels.launch_values!, A(2), A(2), Int32, C((32, 16))); sizes = [(64, 64), (64, 64)], grid = (4,), integers = (1,)),
+            IRON.plan_launch(analyzed(TileKernels.launch_values!, A(2), A(2), Int32, C((32, 16))); sizes = [(64, 64), (64, 64)], grid = (4,), integers = (Int32(1),)),
         )
         @test occursin(r"at \(4\*t\d \+ n(\d+), .*; 1 tile along loop \d at tile.jl:\d+; n\1 = 1 \(tile.jl:\d+\)", printed)
         again = IRON.plan_launch(analyzed(TileKernels.interleaved!, A(2), A(2), C((64, 16))); sizes = [(64, 1600000), (64, 48)], grid = (1000,))
@@ -508,6 +736,162 @@ end
         @test occursin("(1, 16001) of an array both for grid point (1001,) in iterations (1, 1) of its loops and for grid point (1,) in iterations", problem(TileKernels.interleaved!, (1001,), 1_600_016))
     end
 
+    @testset "the code of a core" begin
+        dense = analyzed(TileKernels.dense_columns!, A(2, BFloat16), A(2, BFloat16), A(2, BFloat16), A(1, BFloat16), C((32, 16, 128)))
+        streams = IRON.CoreStreams((BFloat16, BFloat16, BFloat16), (128 * 16, 32 * 128 ÷ 16, 32 * 16))
+        plan = IRON.core_plan(dense, streams)
+        # The tile of the input and that of the bias are used where they arrive, the tile of the weights is
+        # copied from its 16 objects, and the result is computed in the object that is sent.
+        @test sort([(l.objects, l.hold) for l in values(plan.loads)]) == [(1, 0), (1, 0), (16, 1)]
+        @test only(values(plan.stores)).bound && plan.scratch == [Tile{BFloat16, Tuple{32, 128}}]
+
+        # A tile that a loop keeps has to be copied, which the error says. It has a buffer then, as
+        # the loop loads from its stream too.
+        previous(keep) = core_plan(analyzed(TileKernels.previous!, F(2), F(2), Int, C(keep), C((16, 4))))
+        message = kernel_error(() -> previous((kept, t) -> t))
+        @test occursin("the tile loaded at $(@__FILE__):$(TileKernels.KEPT_LINE) is kept for the next iteration of the loop", message)
+        @test occursin("with `kept .= t`", message)
+        @test sort!([l.hold > 0 for l in values(previous((kept, t) -> (kept .= t)).loads)]) == [false, true]
+        made = kernel_error(() -> core_plan(analyzed(TileKernels.carried!, F(2), F(2), Int, C((16, 4)))))
+        @test occursin("the tile made at $(@__FILE__):$(TileKernels.CARRIED_LINE) is kept for the next iteration of the loop", made)
+
+        # What would give wrong numbers on a core, or leave it waiting, is an error.
+        for (problem, f, types...) in (
+                ("is kept for the next iteration of the loop", TileKernels.last_one!, F(2), F(2), Int, C((16, 4))),
+                ("uses axis 3", TileKernels.three_axes!, F(3), F(3)),
+                ("a core has no tiles of `Bool`", TileKernels.masked!, F(2), F(2), C((16, 4))),
+                ("moves no `Bool`s", TileKernels.copy_columns!, A(2, Bool), A(2, Bool), C((64, 16))),
+                ("argument 3 of the tile kernel `scaled!` is a BFloat16", TileKernels.scaled!, A(2), A(2), BFloat16, C((32, 4))),
+            )
+            @test occursin(problem, kernel_error(() -> core_plan(analyzed(f, types...))))
+        end
+        bytes = analyzed(TileKernels.copy_columns!, A(2, Int8), A(2, Int8), C((64, 1)))
+        for (problem, kernel, types, objects) in (
+                ("moves tiles of BFloat16 on the stream shared by the cores of a column", dense, (BFloat16, Float32, BFloat16), streams.chunks),
+                ("a tile is a whole number of objects", dense, streams.eltypes, (1500, 256, 512)),
+                ("the header of a stage is 32-bit words", bytes, (Int8, Int8, Int8), (6, 64, 64)),
+            )
+            @test occursin(problem, kernel_error(() -> IRON.core_plan(kernel, IRON.CoreStreams(types, objects))))
+        end
+        # A core finds its kernels by the keys of their plans: one for each kernel, its sizes and its streams.
+        copies(tiles, n) = IRON.core_plan(analyzed(TileKernels.copy_columns!, F(2), F(2), C(tiles)), IRON.CoreStreams((Float32, Float32, Float32), (n, 16, 64)))
+        @test allunique([plan.key; [copies(tiles, n).key for (tiles, n) in (((16, 4), 32), ((16, 4), 64), ((32, 2), 64))]])
+    end
+
+    @testset "where the tiles of a core are" begin
+        in_order(plan, list) = (layout = IRON.CodeLayout(plan.kernel.ir); sort!(collect(list); by = p -> IRON.position_of(layout, first(p))))
+        line(plan, op) = parse(Int, last(split(IRON.kernel_line(plan.kernel.ir, op), ":"))) - TileKernels.MIXED_LINE
+        plan = core_plan(analyzed(TileKernels.mixed!, F(2), F(2), F(2), Int, C((16, 4))))
+        # `a` is copied, as `b` arrives on the same stream before the last use of `a`. The object of
+        # `c` and that of `b` are given back after `u`, which is the last to be computed from them.
+        @test [(l.slot, l.hold > 0) for (_, l) in in_order(plan, plan.loads)] == [(1, true), (2, false), (1, false)]
+        @test [(line(plan, op), sort(slots)) for (op, slots) in in_order(plan, plan.releases)] == [(12, [1, 2])]
+        # `r` is stored in one branch only, so it has a buffer, and so has `u`, which is not stored.
+        # The two share it, and `a`, which the next iteration reads, has one of its own.
+        @test [(line(plan, op), n > 0) for (op, n) in in_order(plan, plan.tiles)] == [(6, true), (10, false), (12, true), (13, false)]
+        @test [s.bound for (_, s) in in_order(plan, plan.stores)] == [false, true, true]
+        @test length(plan.scratch) == 3 && plan.buffer == [1, 2, 2]
+        # A tile is not made in the object of its store if another store comes in between, or if it
+        # is used after the store.
+        plan = core_plan(analyzed(TileKernels.crossed!, F(2), F(2), C((16, 4))))
+        @test [s.bound for (_, s) in in_order(plan, plan.stores)] == [false, false, true] && plan.buffer == [1, 2]
+        # `ifelse` gives either tile, so neither object is given back before the last use of what it gives.
+        plan = core_plan(analyzed(TileKernels.picked!, F(2), F(2), F(2), Int, C((16, 4))))
+        @test all(l -> l.hold > 0, values(plan.loads)) && allunique(plan.buffer) && isempty(plan.releases)
+    end
+
+    @testset "what a header holds" begin
+        words = [IRON.field_word(typeof(x), x, sin) for x in (1.5f0, 0xffffffff, -3, true)]
+        @test words == Int32[reinterpret(Int32, 1.5f0), -1, -3, 1]
+        @test occursin("a core is sent 32-bit integers", kernel_error(() -> IRON.field_word(Int, 2^40, sin)))
+    end
+
+    @testset "broadcasts" begin
+        broadcast_of(f, T, shape = (64, 16); O = T) = analyzed(TileKernels.broadcast_of!, A(2, O), A(2, T), A(2, T), C(f), C(shape))
+        # The lanes of the vectors of a broadcast, all the same but where a function computes 32 in halves.
+        function lanes(kernel; pick = only)
+            found = Set{Int}()
+            IRON.RegionIR.walk(kernel.ir) do op
+                for result in IRON.RegionIR.results(kernel.ir, op)
+                    V = IRON.RegionIR.type(kernel.ir, result)
+                    V isa DataType && V <: IRON.Vec && push!(found, IRON.lanes(V))
+                end
+            end
+            return pick(found)
+        end
+        # As many as fill a register with the widest element type, which may be that of the result.
+        @test [lanes(broadcast_of(TileKernels.relu_sum, T)) for T in (Int8, Int16, BFloat16, Float32, Int32)] == [64, 32, 32, 16, 16]
+        @test lanes(broadcast_of(TileKernels.narrowed_sum, Int32; O = Int8)) == 16
+        @test lanes(broadcast_of(TileKernels.exp_quotient, BFloat16); pick = maximum) == 32
+        # Not more than the rows of the tile are a multiple of.
+        @test [lanes(broadcast_of(TileKernels.relu_sum, T, (rows, 16))) for (T, rows) in ((Int8, 32), (Int8, 48), (BFloat16, 16))] == [32, 16, 16]
+        # A function with a method for 16 lanes only is applied to 16.
+        @test lanes(broadcast_of(TileKernels.doubled16, Int8)) == 16
+        # `Float32` bounds of `BFloat16` elements: 32 lanes at a time, and not the 16 of a `Float32`.
+        bounded(a, b) = clamp.(a, -1.005f0, 1.01171875f0) .+ b
+        code = core_code(broadcast_of(bounded, BFloat16, (64, 1)))
+        @test occursin("vector<32xbf16>", code) && !occursin("vector<16xbf16>", code)
+        # A number takes the element type of the tile it is with, so no tile of a wider type is made,
+        # also where operators have no dot.
+        made(p) = unique(IRON.RegionIR.type(p.kernel.ir, IRON.RegionIR.result(p.kernel.ir, op)) for op in keys(p.tiles))
+        for (f, T) in (((a, b) -> (a .* 2.0f0 .+ 1.0) .* (0.5 .* 4) .- b, BFloat16), ((a, b) -> a .* 2 .+ b, Int32), ((a, b) -> a .^ 2 .+ b, Int32), (TileKernels.without_dots, Float32))
+            @test made(core_plan(broadcast_of(f, T))) == [Tile{T, Tuple{64, 16}}]
+        end
+        roots(a, b) = nt.rsqrt.(convert(nt.Tile{Float32}, a)) .+ fill!(ones(Float32, 64, 16), 2)
+        @test occursin("math.rsqrt", core_code(broadcast_of(roots, Int32; O = Float32)))
+        message = kernel_error(() -> broadcast_of((a, b) -> a .+ reshape(b, 32, 32), Float32))
+        @test occursin(r"tiles of \(64, 16\), \(32, 32\) do not broadcast to one shape.*tile\.jl:\d+"s, message)
+        @test occursin("has 24 rows, which is no multiple of that", kernel_error(() -> broadcast_of((a, b) -> a .+ b, Float32, (24, 1))))
+    end
+
+    @testset "shapes of tiles" begin
+        applied(f) = core_plan(analyzed(TileKernels.applied_to!, F(2), F(2), C(f), C((16, 4))))
+        # Tiles of other sizes would be read or written past their end.
+        for (problem, f) in (
+                ("a broadcast that gives a tile of (32, 2) is stored in one of (16, 4)", t -> (zeros(Float32, 16, 4) .= reshape(t, 32, 2) .+ 1)),
+                ("`copyto!` of a tile of 64 elements to one of 32", t -> copyto!(zeros(Float32, 16, 2), t)),
+                ("a tile of (16, 4) has 64 elements, and one of (5, 5) has 25", t -> reshape(t, 5, 5)),
+            )
+            @test occursin(problem, kernel_error(() -> applied(f)))
+        end
+        # These fit. Sizes may be integers of any type.
+        for f in (t -> t .+ zeros(Float32, Int32(16), 4), t -> copyto!(fill(1.0f0, 16, 4), t), t -> reshape(reshape(t, 32, :), 16, 4))
+            @test only(values(applied(f).stores)).objects == 1
+        end
+        # Three dimensions, with a number for each image, which is a column of the loop.
+        by_image(per) = analyzed(TileKernels.by_image!, F(3), F(3), F(3), C((32, 4, 2)), C(per))
+        plan = core_plan(by_image((1, 1, 2)))
+        @test only(values(plan.stores)).bound && plan.scratch == [Tile{Float32, Tuple{32, 4, 2}}]
+        @test occursin("`reshape` them", kernel_error(() -> by_image((1, 4, 1))))
+    end
+
+    @testset "a tile filled with a value that is computed" begin
+        # Vectors, also for one and a half registers.
+        code(T, tiles) = core_code(analyzed(TileKernels.filled_with!, A(2, T), A(2, T), C(tiles)))
+        for (T, tiles) in ((BFloat16, (48, 1)), (Float32, (16, 4)))
+            text = code(T, tiles)
+            # The one store of an element is that of the header of the stage.
+            @test occursin("broadcast", text) && count("memref.store", text) == 1
+        end
+        @test count("memref.store", code(Float32, (4, 1))) > 1
+    end
+
+    @testset "constants and the numbers of a grid point" begin
+        # A core is not sent what is a constant.
+        @test isempty(core_plan(analyzed(TileKernels.one_block!, F(2), F(2), C((16, 4, 1)))).fields)
+        # A literal makes an `Int` of a grid number, whose division a core computes in 32 bits where the sum
+        # always fits them: up to both ends of `UInt32` and `Int32`, and not one further.
+        for (f, division) in (
+                (n -> (n - 1) ÷ 7) => "divui i32", (n -> (n + 2147483648) % 7) => "remui i32", (n -> (n - 2147483649) ÷ 7) => "divsi i32",
+                (n -> (n + 2147483649) % 7) => "remsi index", (n -> (n - 2147483650) ÷ 7) => "divsi index",
+            )
+            code = core_code(analyzed(TileKernels.divided_number!, A(2, Int32), A(2, Int32), C(f)))
+            @test unique(join(m.captures, " ") for m in eachmatch(r"arith\.((?:div|rem)[us]i) .* : (i32|index)", code)) == [division]
+        end
+        code = core_code(analyzed(TileKernels.infinite!, F(2), F(2), C(TileKernels.INFINITE)))
+        @test occursin("0xFF800000", code) && occursin("0x7F800000", code)
+    end
+
     @testset "the language on the host" begin
         x = NPUArray{Int32, 2}(nothing, zeros(Int32, 64, 64))
         for (name, call) in ("nt.bid" => () -> nt.bid(1), "nt.load" => () -> nt.load(x; index = (1, 1), shape = (32, 16)), "nt.eachtile" => () -> nt.eachtile(x, (32, 16)))
@@ -526,25 +910,22 @@ end
             return leaves, IRON.tile_kernel(g, Tuple{map(IRON.kernel_argtype, leaves)...})
         end
         apart = TileKernels.layer!
-        @test IRON.flat_arguments(apart, (y, W, tiles)) === (apart, (y, W, tiles))
+        @test IRON.flat_arguments(apart, (y, W, Int32(2), true, tiles)) === (apart, (y, W, Int32(2), true, tiles))
         layer = TileKernels.Layer(W, b, 2.0f0, f, Int32(2), true)
         leaves, kernel = flat(TileKernels.struct_layer!, y, layer, x, tiles)
         # The leaves are the arguments, and the arrays are the kernel's.
-        @test leaves === (y, W, b, 2.0f0, 2, 1, x, tiles) && kernel.arrays == [1, 2, 3, 7] && kernel.integers == [5, 6]
+        @test leaves === (y, W, b, 2.0f0, Int32(2), true, x, tiles) && kernel.arrays == [1, 2, 3, 7] && kernel.integers == [5, 6]
         @test accesses(kernel) == [(:load, 3, [32]), (:load, 2, [32, 16]), (:load, 7, [32, 16]), (:store, 1, [32, 16])]
         @test string(kernel.f) == string(TileKernels.struct_layer!) == repr("text/plain", kernel.f)
         # Integers in a struct are known when a launch starts.
-        plan(parts, on) = IRON.plan_launch(kernel; sizes = [(64, 64), (64, 64), (64,), (64, 64)], grid = (4,), integers = (parts, on))
-        @test plan(2, 1).mappings[1].trips == [2] && length(plan(2, 0).mappings) == 3 && isempty(plan(0, 1).mappings)
+        plan(parts, on) = IRON.plan_launch(kernel; sizes = [(64, 64), (64, 64), (64,), (64, 64)], grid = (4,), integers = (Int32(parts), on))
+        @test plan(2, true).mappings[1].trips == [2] && length(plan(2, false).mappings) == 3 && isempty(plan(0, true).mappings)
         @test IRON.argument_names(kernel.f, kernel.argtypes) == ["y", "l.W", "l.b", "l.scale", "l.parts", "l.on", "x", "tiles"]
         leaves, kernel = flat(TileKernels.tuple_layer!, y, (; W, rest = (b, (2.0f0, Int32(2)))), x, tiles)
-        @test leaves === (y, W, b, 2.0f0, 2, x, tiles) && IRON.argument_names(kernel.f, kernel.argtypes)[3:5] == ["l.rest[1]", "l.rest[2][1]", "l.rest[2][2]"]
+        @test leaves === (y, W, b, 2.0f0, Int32(2), x, tiles) && IRON.argument_names(kernel.f, kernel.argtypes)[3:5] == ["l.rest[1]", "l.rest[2][1]", "l.rest[2][2]"]
         # A function that captures values is one kernel for every value.
         further = [flat(TileKernels.applied!, y, x, TileKernels.further_on(n), tiles) for n in (1, 2)]
         @test further[1][2].f === further[2][2].f && [leaves[3] for (leaves, _) in further] == [1, 2]
-        # An integer has its own type in the kernel, also as an argument by itself.
-        leaves, kernel = flat(apart, y, W, b, 2.0f0, f, Int32(2), true, x, tiles)
-        @test leaves === (y, W, b, 2.0f0, f, 2, 1, x, tiles) && kernel.integers == [6, 7]
         # A kernel is a function of its arguments alone.
         captures = let n = 2
             (y, x, tiles) -> (nt.store(y, (n, nt.bid(1)), nt.load(x, (1, nt.bid(1)), tiles)); nothing)
@@ -555,7 +936,7 @@ end
         @test occursin("the field `W` is an `NPUArray` that `Adapt.adapt` leaves as it is", problem(TileKernels.Unadapted(W)))
         @test occursin("the field `scale` is a `Float64`", problem(TileKernels.Layer(W, b, 2.0, f, Int32(1), true)))
         @test occursin("the field `a[2].f` is a `Symbol`", problem((; a = (1, TileKernels.Layer(W, b, 2.0f0, :relu, Int32(1), true)))))
-        @test occursin("does not hold it", problem((typemax(UInt64), W)))
+        @test occursin("the field `[1]` is the integer 18446744073709551615, and an `Int` does not hold it", problem((typemax(UInt64), W)))
         @test occursin("the field `n` can hold any `Integer`", problem(TileKernels.AnyInteger(1)))
     end
 end

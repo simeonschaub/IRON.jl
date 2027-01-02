@@ -18,7 +18,8 @@ arrays of given sizes by [`IRON.plan_launch`](@ref).
 """
 module NPUTile
 
-using ..IRON: IRON, IRONMethodTable, @intrinsic, kernel_problem
+using ..IRON: IRON, IRONMethodTable, @intrinsic, KernelError, kernel_problem, BFloat16
+using ..IRON: Vec, vload, vstore!, vbroadcast, tile_view, convert_elements, inverse_sqrt
 import ..IRON: Tile
 
 # The name that docstrings and messages have for this module, here and in IRON:
@@ -27,6 +28,6 @@ const nt = NPUTile
 
 include("language.jl")
 
-public Tile, TileArray, Constant, bid, num_blocks, num_tiles, load, store, eachtile
+public Tile, TileArray, Constant, bid, num_blocks, num_tiles, load, store, eachtile, rsqrt
 
 end # module NPUTile

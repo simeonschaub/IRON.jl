@@ -518,3 +518,7 @@ function Base.sqrt(x::Vec{16, BFloat16})
 end
 Base.sqrt(x::Vec{32, BFloat16}) = by_halves(sqrt, x)
 Base.sqrt(x::Vec{N, BFloat16}) where {N} = as_float32(sqrt, x)
+
+# Convert the lanes of a vector, or a number, to element type `T`.
+convert_elements(::Type{T}, v::Vec{N}) where {T, N} = Vec{N, T}(v)
+convert_elements(::Type{T}, x::Number) where {T} = T(x)

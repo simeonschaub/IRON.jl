@@ -48,6 +48,8 @@ end
 
 Base.lock(c::SessionCache) = lock(c.lock)
 Base.unlock(c::SessionCache) = unlock(c.lock)
+Base.getindex(c::SessionCache, key) = @lock c current_entries(c)[key]
+Base.setindex!(c::SessionCache, value, key) = (@lock c current_entries(c)[key] = value; c)
 function Base.get!(make::Base.Callable, c::SessionCache, key)
     return @lock c begin
         found, world = look_up(c, key)

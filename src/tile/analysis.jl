@@ -90,19 +90,24 @@ end
     TileAccess
 
 One `nt.load` or `nt.store` of a kernel: `arg` is the position of the array
-among the kernel's arguments, `index` the tile index along every dimension, and
-`loops` the numbers of the loops around it, the outermost first.
+among the kernel's arguments, `index` the tile index along every dimension,
+`loops` the numbers of the loops around it, the outermost first, and `op` its
+operation in the code.
 """
 struct TileAccess
     kind::Symbol                # :load or :store
     arg::Int
+    eltype::Type
     shape::Vector{Int}
     step::Vector{Int}
     overlap::Bool               # whether grid points may store the same elements
     index::Vector{Affine}
     loops::Vector{Int}
+    op::RegionIR.Op
     line::String
 end
+
+tile_bytes(a::TileAccess) = prod(a.shape) * sizeof(a.eltype)
 
 # The loads and stores of a kernel in the order it makes them, as a tree of
 # `TileAccess`es: those of a loop are in a `LoopNode`, and those under a condition
@@ -123,9 +128,11 @@ end
 A tile kernel analyzed for the types of its arguments: its structured code with
 the operations of the `nputile` dialect, its loads and stores, and its loops.
 `arrays` and `integers` are the positions of the arguments that are arrays, and
-integers known at run time. See [`tile_kernel`](@ref).
+integers known at run time. `id` tells the kernels of a session apart. See
+[`tile_kernel`](@ref).
 """
 struct TileKernel
+    id::UInt
     f::Any
     argtypes::Any
     ir::RegionIR.IR
@@ -137,14 +144,10 @@ struct TileKernel
     axes::Int                   # the grid axes the kernel names
 end
 
+# The last `id` that was given to an analyzed kernel.
+const LAST_KERNEL_ID = Threads.Atomic{UInt}(0)
+
 # --- reading the code ------------------------------------------------------------------
-
-# The code of the tile language itself, which is not the kernel's.
-const LANGUAGE_FILES = map(file -> joinpath(@__DIR__, file), ("language.jl", "analysis.jl", "arguments.jl"))
-
-# Which of the frames of an operation, the outermost first, is the kernel's: the
-# outermost one that is not the code of the tile language itself.
-kernel_frame(frames) = findfirst(frame -> frame.line > 0 && !(string(frame.file) in LANGUAGE_FILES), frames)
 
 const UNKNOWN_LINE = "an unknown line"
 
@@ -183,8 +186,9 @@ const HOST_FUNCTIONS = (Core.ifelse, Core.:(===), Base.not_int, Core.getfield, C
     launch_known(reader, operand) -> Bool
 
 Whether `operand` is known when a launch starts: a constant, an argument of
-the kernel that is an integer, a size, an extent of the grid, or integer
-arithmetic on those.
+the kernel that is a number, a size, an extent of the grid, or integer
+arithmetic on those. A `Float32` argument is sent to the cores as it is, and
+what is computed from one is computed by them.
 """
 launch_known(r::KernelReader, o) = !(o isa RegionIR.Value) || get!(() -> launch_known_value(r, o), r.known, o)
 
@@ -192,8 +196,7 @@ function launch_known_value(r::KernelReader, v::RegionIR.Value)
     ir = r.ir
     constant_operand(ir, v) === nothing || return true
     T = RegionIR.type(ir, v)
-    (T isa Type && T <: AbstractFloat) && return false
-    root_argument(ir, v) === nothing || return T isa Type && T <: Integer
+    root_argument(ir, v) === nothing || return T isa Type && (T <: Integer || T === Float32)
     d = RegionIR.def(ir, v)
     d isa RegionIR.ArgumentOf && return false
     op = d.op
@@ -206,8 +209,13 @@ function launch_known_value(r::KernelReader, v::RegionIR.Value)
     end
     f = called(ir, op)
     (f isa Core.IntrinsicFunction || f in HOST_FUNCTIONS) || return false
-    return all(o -> launch_known(r, o), RegionIR.operands(ir, op, :args))
+    args = RegionIR.operands(ir, op, :args)
+    return !any(o -> is_float(ir, o), args) && all(o -> launch_known(r, o), args)
 end
+
+# Whether the operand `o` is a floating-point value that is not a constant.
+is_float(ir::RegionIR.IR, o) =
+    o isa RegionIR.Value && constant_operand(ir, o) === nothing && (T = RegionIR.type(ir, o); T isa Type && T <: AbstractFloat)
 
 yielded(ir::RegionIR.IR, region::RegionIR.Region) = collect(Any, RegionIR.operands(ir, RegionIR.terminator(ir, region)))
 
@@ -276,7 +284,7 @@ function read_access!(r::KernelReader, op::RegionIR.Op, kind::Symbol, nest::Vect
     end
     attributes = RegionIR.attributes(ir, op)
     step, overlap = collect(Int, attributes.step), kind === :store && attributes.overlap
-    access = TileAccess(kind, root_argument(ir, array), collect(Int, size(T)), step, overlap, index, nest, line)
+    access = TileAccess(kind, root_argument(ir, array), eltype(T), collect(Int, size(T)), step, overlap, index, nest, op, line)
     push!(r.accesses, access)
     return access
 end
@@ -453,6 +461,31 @@ function check_problems(@nospecialize(f), problems::Vector{String})
     throw(KernelError("the tile kernel `$(latest_string(f))` cannot be compiled:\n" * join(("  - " * p for p in unique(problems)), "\n")))
 end
 
+# Compute the integer arithmetic of `ir` on constants. Inference leaves some, as where the
+# counter of a loop of one iteration is a constant only once the loop is gone. What is left
+# in a kernel is a value that is known when a launch starts: a core would be sent it, and its
+# compiler could not see which subscripts are multiples of a vector.
+function fold_integers!(ir::RegionIR.IR)
+    ops = RegionIR.Op[]
+    RegionIR.walk(op -> is_call(ir, op) && push!(ops, op), ir)
+    for op in ops
+        f = called(ir, op)
+        (f isa Core.IntrinsicFunction || f in HOST_FUNCTIONS) || continue
+        results = RegionIR.results(ir, op)
+        (length(results) == 1 && (T = RegionIR.type(ir, only(results)); T isa DataType && T <: Integer)) || continue
+        args = map(o -> constant_operand(ir, o), RegionIR.operands(ir, op, :args))
+        all(a -> a isa Union{Integer, DataType}, args) || continue
+        value = try
+            f(args...)
+        catch
+            continue    # a division by zero, which stays where it is
+        end
+        value isa T && RegionIR.replace_uses!(ir, only(results) => RegionIR.Literal(value))
+    end
+    RegionIR.dce!(ir)
+    return ir
+end
+
 """
     tile_kernel_ir(f, argtypes) -> RegionIR.IR
 
@@ -465,11 +498,15 @@ function tile_kernel_ir(@nospecialize(f), @nospecialize(argtypes))
     name = "the tile kernel `$(latest_string(f))`"
     Base.issingletontype(Core.Typeof(f)) ||
         throw(KernelError("$name captures values. Give them to it as arguments: a function that captures values can be one"))
+    for (i, T) in enumerate(argtypes.parameters)
+        (T <: Number && !is_leaf(T)) &&
+            throw(KernelError("argument $i of $name is a $T: a core is sent integers and `Float32` numbers"))
+    end
     at(ir, op) = (line = kernel_line(ir, op); line == UNKNOWN_LINE ? "" : " ($line)")
     code, rettype = infer_kernel(f, argtypes)
     ir = RegionIR.structurize(code; profile = :single_exit)
     structure_kernel!(ir, rettype; name, at, check = ir -> (check_types(f, ir); check_try(f, ir)))
-    RegionIR.batch!(() -> convert_calls!(ir), ir)
+    RegionIR.batch!(() -> fold_integers!(convert_calls!(ir)), ir)
     problems = String[]
     RegionIR.walk(ir) do op
         problem = tile_problem(ir, op)
@@ -503,7 +540,8 @@ function tile_kernel(@nospecialize(f), @nospecialize(argtypes))
         axes = max(axes, constant_operand(ir, RegionIR.operand(ir, op, :axis)))
     end
     of_type(S) = Int[i for (i, T) in enumerate(argtypes.parameters) if T <: S]
-    return TileKernel(f, argtypes, ir, reader.accesses, reader.loops, order, of_type(TileArray), of_type(Integer), axes)
+    id = Threads.atomic_add!(LAST_KERNEL_ID, UInt(1)) + 1
+    return TileKernel(id, f, argtypes, ir, reader.accesses, reader.loops, order, of_type(TileArray), of_type(Integer), axes)
 end
 
 # Why the kernel `ir` has no store. Nothing after a call that throws is left of a
@@ -527,7 +565,9 @@ struct LaunchValues
     kernel::TileKernel
     sizes::Dict{Int, Dims}      # kernel argument -> the size of its array
     grid::Dims
-    integers::Dict{Int, Int}    # kernel argument -> its value
+    # Kernel argument -> its value, of its own type. Only integers: loops and transfers depend on
+    # them, and never on a `Float32` argument.
+    integers::Dict{Int, Integer}
     memo::Dict{RegionIR.Value, Any}
 end
 
@@ -540,8 +580,7 @@ end
 function launch_value_of(env::LaunchValues, v::RegionIR.Value)
     ir = env.kernel.ir
     arg = root_argument(ir, v)
-    # An integer argument, given as an `Int`, in its own type.
-    arg === nothing || return env.integers[arg] % RegionIR.type(ir, v)
+    arg === nothing || return env.integers[arg]
     d = RegionIR.def(ir, v)
     op = d.op
     k = RegionIR.kind(ir, op)
@@ -650,7 +689,7 @@ function plan_launch(kernel::TileKernel; sizes, grid, integers = ())
         N = ndims(kernel.argtypes.parameters[arg])
         length(dims) == N || throw(KernelError("argument $arg of `$name` is an array of $N dimensions, and its size is given as $dims"))
     end
-    env = LaunchValues(kernel, by_arg, grid, Dict{Int, Int}(zip(kernel.integers, integers)), Dict{RegionIR.Value, Any}())
+    env = LaunchValues(kernel, by_arg, grid, Dict{Int, Integer}(zip(kernel.integers, integers)), Dict{RegionIR.Value, Any}())
     trips = Dict{Int, Int}()
     accesses = taken!(trips, TileAccess[], env, kernel.order)
     mappings = TileMapping[tile_mapping(env, a, trips) for a in accesses]

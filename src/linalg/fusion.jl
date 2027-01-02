@@ -121,10 +121,6 @@ argument_eltype(::Type{Int8}) = Int32
 nargs(::Fused{Tree, Q}) where {Tree, Q} = Q
 nargs(::Type{Fused{Tree, Q}}) where {Tree, Q} = Q
 
-# Convert the lanes of a vector, or a number, to element type `T`.
-convert_elements(::Type{T}, v::Vec{N}) where {T, N} = Vec{N, T}(v)
-convert_elements(::Type{T}, x::Number) where {T} = T(x)
-
 # Append to `code` the statements computing the node `Tree`, and return the
 # variable or literal that holds its value. `product` is the variable holding an
 # element of the product and `argument(I)` the expression for one of argument `I`.

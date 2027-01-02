@@ -84,6 +84,12 @@ const ARITH_OPS = Dict{Any, Tuple{Any, Union{Nothing, Int}}}(
     Base.:(===) => (arith.cmpi, 0),
 )
 
+# The unsigned division for each signed one.
+const UNSIGNED_DIVISIONS = Dict{Any, Any}(
+    Base.sdiv_int => Base.udiv_int, Base.checked_sdiv_int => Base.udiv_int,
+    Base.srem_int => Base.urem_int, Base.checked_srem_int => Base.urem_int,
+)
+
 # Julia conversion intrinsic => MLIR builder. These take the target type as their
 # first argument and the value as their second, so they are emitted separately from
 # ARITH_OPS, reading the result type off the instruction rather than the operands.
@@ -111,6 +117,8 @@ values. `constants` caches literals by type and value. `indices` caches zero-bas
 subscripts. `fifos` names the FIFOs of the worker's endpoints, which a
 [`FifoHandle`](@ref) gives the position of. `core` is the core that the kernel is
 compiled for, or `nothing` for a kernel compiled on its own (see [`in_core`](@ref)).
+`tiles` is what the operations of a tile kernel are made from (see
+[`emit_tile_op!`](@ref)), or `nothing` for other code.
 """
 struct KernelContext
     ctx::IR.Context
@@ -122,17 +130,20 @@ struct KernelContext
     indices::Dict{Any, IR.Value}
     fifos::Vector{String}
     core::Union{Nothing, CoreContext}
+    # A `TileEmission`, which is defined after this, or `nothing`.
+    tiles::Any
 end
 
-KernelContext(ctx::IR.Context, ir::RegionIR.IR, fifos::Vector{String}, core::Union{Nothing, CoreContext}) = KernelContext(
+KernelContext(ctx::IR.Context, ir::RegionIR.IR, fifos::Vector{String}, core::Union{Nothing, CoreContext}; tiles = nothing) = KernelContext(
     ctx, ir, Dict{RegionIR.Value, IR.Value}(), IdDict{Tuple{DataType, Any}, IR.Value}(), Dict{Any, IR.Value}(),
-    fifos, core,
+    fifos, core, tiles,
 )
+KernelContext(kc::KernelContext, ir::RegionIR.IR; tiles = nothing) = KernelContext(kc.ctx, ir, kc.fifos, kc.core; tiles)
 
 # Nested regions inherit the enclosing block's definitions. Keep local
 # definitions out of sibling regions.
 Base.copy(kc::KernelContext) = KernelContext(
-    kc.ctx, kc.ir, copy(kc.values), copy(kc.constants), copy(kc.indices), kc.fifos, kc.core
+    kc.ctx, kc.ir, copy(kc.values), copy(kc.constants), copy(kc.indices), kc.fifos, kc.core, kc.tiles
 )
 
 """
@@ -162,13 +173,20 @@ Base.showerror(io::IO, e::KernelError) = print(io, "IRON: ", e.msg, e.at)
 # it is added where the error passes (see `emit_block!`).
 kernel_error(msg::AbstractString) = throw(KernelError(msg))
 
-# The first frame identifies the call in the kernel even for inlined code. Code
-# that was not read from a Julia function has no location.
+# The code of the tile language itself, which is not the kernel's.
+const LANGUAGE_FILES = map(file -> normpath(@__DIR__, "..", "tile", file), ("language.jl", "analysis.jl", "arguments.jl"))
+
+# Which of the frames of an operation, the outermost first, is the kernel's: the
+# outermost one that is not the code of the tile language itself.
+kernel_frame(frames) = findfirst(frame -> frame.line > 0 && !(string(frame.file) in LANGUAGE_FILES), frames)
+
+# The line of the kernel, also for inlined code. Code that was not read from a
+# Julia function has no location.
 function source_at(ir::RegionIR.IR, op::RegionIR.Op)
     ir.ext isa RegionIR.JuliaInfo || return ""
     frames = RegionIR.source_location(ir, op)
-    (isempty(frames) || first(frames).line <= 0) && return ""
-    return " at $(first(frames).file):$(first(frames).line)"
+    at = kernel_frame(frames)
+    return at === nothing ? "" : " at $(frames[at].file):$(frames[at].line)"
 end
 
 # Keep SSA values as handles and resolve literals and constant globals to Julia values.
@@ -577,7 +595,8 @@ function emit_call!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
         return nothing
     end
 
-    extra = emit_scalar!(kc, block, T, fn, ops)
+    short = T === Int && haskey(UNSIGNED_DIVISIONS, fn)
+    extra = short ? emit_short_division!(kc, block, fn, ops) : emit_scalar!(kc, block, T, fn, ops)
     if extra !== nothing
         kc.values[ssa] = extra
         return nothing
@@ -626,6 +645,37 @@ const SHIFTS = Dict{Any, Tuple{Any, Bool}}(
     Base.lshr_int => (arith.shrui, false),
     Base.ashr_int => (arith.shrsi, true),
 )
+
+# The least and the greatest value of the integer `x`, as far as the code tells, such as 0 to 2147483646 for
+# `nt.bid(2) - 1`, where the literal makes an `Int` of an `Int32`.
+function value_range(ir::RegionIR.IR, x)
+    x isa RegionIR.Value || return (Int128(x), Int128(x))
+    T, op = RegionIR.type(ir, x), RegionIR.defining_op(ir, x)
+    whole = (Int128(typemin(T)), Int128(typemax(T)))
+    op === nothing && return whole
+    RegionIR.kind(ir, op) == k"nputile.bid" && return (Int128(1), last(whole))
+    f = called(ir, op)
+    f in (Base.sext_int, Base.add_int, Base.sub_int) || return whole
+    a, b = (julia_operand(ir, o) for o in RegionIR.operands(ir, op, :args))
+    f === Base.sext_int && return value_range(ir, b)
+    a, b = value_range(ir, a), value_range(ir, b)
+    low, high = f === Base.add_int ? a .+ b : a .- reverse(b)
+    return first(whole) <= low && high <= last(whole) ? (low, high) : whole
+end
+
+# The division `f` of two `Int`s in 32 bits, where they always fit an `Int32` or a `UInt32`, or `nothing`. One of
+# 64 bits is a call of a routine, and the core compiler narrows none: it runs at `O1`, which leaves that step out.
+function emit_short_division!(kc::KernelContext, block::IR.Block, @nospecialize(f), ops)
+    (low, high), (least, greatest) = (value_range(kc.ir, o) for o in ops)
+    S = low >= 0 ? UInt32 : Int32
+    fits = least > 0 && typemin(S) <= low && max(high, greatest) <= typemax(S)
+    fits || return nothing
+    x, d = (convert_number!(kc, block, Base.trunc_int, lookup!(kc, block, o), S) for o in ops)
+    divide, widen = S === Int32 ? (f, Base.sext_int) : (UNSIGNED_DIVISIONS[f], Base.zext_int)
+    builder = first(ARITH_OPS[divide])
+    result = push_result!(block, builder(x, d; result = mlir_type(kc.ctx, S), location = loc(kc.ctx)))
+    return convert_number!(kc, block, widen, result, Int)
+end
 
 # The MLIR value of a scalar operation that is none of `ARITH_OPS` but made of
 # them: a negation, a magnitude, a change of sign, or a shift. `nothing` for any
@@ -758,6 +808,8 @@ end
 
 function emit_op!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
     k = RegionIR.kind(kc.ir, op)
+    # The code of a tile kernel leaves out what the host computes for it.
+    tile_skipped(kc, op) && return nothing
     if k == k"scf.for"
         emit_for!(kc, block, op)
     elseif k == k"scf.while"
@@ -773,6 +825,8 @@ function emit_op!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
         # The caller owns tile memory for the duration of the kernel.
     elseif k == k"julia.code_coverage_effect"
         # Inserted when Julia runs with code coverage; a core does not count lines.
+    elseif is_tile_kind(k)
+        emit_tile_op!(kc, block, op)
     elseif k == k"julia.new"
         throw(
             KernelError(
@@ -786,6 +840,7 @@ function emit_op!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
         # Even an operation with no results can have effects, such as an undefined-variable check.
         throw(KernelError("no lowering for $k"))
     end
+    emit_tile_releases!(kc, block, op)
     return nothing
 end
 
