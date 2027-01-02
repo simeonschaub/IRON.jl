@@ -80,7 +80,10 @@ A tile of the core's own of type `R` with every element `x`: what `zeros`,
 
 # A function of the tile language that is called on the host: with an array of
 # the host, or, for a function that takes none, outside the code of a kernel.
-@noinline host_call(name) = error("IRON: `$name` is called in a tile kernel, which runs on the cores of the NPU; it was called on the host")
+@noinline host_call(name) = error(
+    "IRON: `$name` is called in a tile kernel, which runs on the cores of the NPU; it was called on the host. `@npu` and `@tile` \
+    launch a tile kernel with `grid = (...)`, the number of grid points along each axis"
+)
 
 """
     nt.bid(axis) -> Int32

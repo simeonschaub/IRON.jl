@@ -1029,6 +1029,7 @@ function launch_instructions!(
         owner::Union{CompiledProgram, Sequence}, uses::AbstractVector;
         sync::Bool = false, async::Bool = true, reason::AbstractString = LAUNCH_FAILED,
     )
+    check_program_launch()
     check_buffers(uses)
     prepare() = kernel_and_instructions!(owner)
     # The run keeps the sequence, whose instruction buffer goes with it.

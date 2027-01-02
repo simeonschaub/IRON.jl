@@ -638,6 +638,7 @@ end
 # host leaves as it is stays what the device has. `read = false` leaves that out, for
 # a host that writes all of `a` or needs nothing of it.
 function host_sync!(a; read::Bool = true, write::Bool = false)
+    check_program_access(a)
     st = a.shared
     buffer(a)
     wait_host!(() -> read && sync_to_host!(st), st, write)

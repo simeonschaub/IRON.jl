@@ -126,13 +126,14 @@ function index_only_ops(ir::RegionIR.IR)
 end
 
 # Whether the host computes `op`: it is arithmetic whose results are `known` when a launch
-# starts, and so is everything inside it.
+# starts, and so is everything inside it. A launch for which it throws is an error.
 function host_op(ir::RegionIR.IR, op::RegionIR.Op, known)
     k = RegionIR.kind(ir, op)
     results = RegionIR.results(ir, op)
     (!isempty(results) && all(known, results)) || return false
     (is_call(ir, op) || k in (k"julia.pi", k"julia.value", k"core.if", k"nputile.size", k"nputile.num_blocks")) || return false
     return all(RegionIR.regions(ir, op)) do region
+        RegionIR.kind(ir, RegionIR.terminator(ir, region)) == k"core.unreachable" && return true
         all(inner -> RegionIR.isterminator(RegionIR.kind(ir, inner)) || host_op(ir, inner, known), RegionIR.ops(ir, region))
     end
 end

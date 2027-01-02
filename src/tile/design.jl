@@ -421,18 +421,12 @@ end
 
 # Errors for what a launch cannot do on a tile design.
 function check_stage(stage::StageLaunch)
-    plan, name = stage.plan, stage.plan.kernel.f
-    for m in plan.mappings
+    for m in stage.plan.mappings
         m.padded == m.dims || kernel_error(
             "the $(m.access.kind) at $(m.access.line) has tiles past the end of its array, which is $(join(m.dims, " x ")) \
             and would have to be $(join(m.padded, " x ")). Use arrays that the tiles divide"
         )
     end
-    used(kind) = Set(stage.buffers[m.access.arg] for m in plan.mappings if m.access.kind === kind)
-    # A point that two columns compute could load what the other one has stored.
-    length(plan.grid) == 1 && plan.grid[1] % CORE_ROWS != 0 && !isdisjoint(used(:load), used(:store)) && kernel_error(
-        "the tile kernel `$name` loads from a host buffer that it stores into, so its grid has a multiple of $CORE_ROWS points; got $(plan.grid[1])"
-    )
     return nothing
 end
 

@@ -475,7 +475,7 @@ matmul_plan(ops::AbstractVector{MatMulOp}) = once!(() -> make_plan(ops), MATMUL_
     IRON.empty_plans!()
 
 Forget the plans of the matrix products of this session (see
-[`matmul_plan`](@ref)): close their designs on the device and let the arrays they
+[`matmul_plan`](@ref)) and the designs of tile kernels: close their designs on the device and let the arrays they
 pad operands and results in be freed. A plan is kept for every kind of launch,
 and a program that computes products of many kinds, of many sizes for example,
 can call this to release what they hold. The next launch of each kind makes its
@@ -491,6 +491,7 @@ function empty_plans!()
     empty!(FUSED_WORLDS)
     # Other tasks can launch while this waits for the runs of the plans.
     foreach(plan -> @lock(plan.lock, close_design!(plan.compiled)), plans)
+    close_tile_designs!()
     return nothing
 end
 
@@ -867,6 +868,7 @@ function fused_matmul!(c::NPUArray, fused, p::MatMul{S, T}, arguments) where {S,
         )
     end
     op = MatMulOp(fused, c, p.a, p.b, collect(Any, arguments))
+    check_program_launch()
     queue = pending()
     if queue === nothing
         run_ops!([op])

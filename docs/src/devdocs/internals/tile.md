@@ -9,7 +9,7 @@ it loads tiles of arrays in host memory, computes with them, and stores tiles.
 `src/tile` has the language that it is written with, the module
 [`IRON.NPUTile`](@ref) (`nt` for short), the analysis that says what a launch of
 it moves between the host and the cores, and the compiler that makes the code of
-a core from it. Nothing launches a kernel yet.
+a core from it. [`@npu`](@ref) launches a kernel.
 
 | step | file | from | to |
 |:--|:--|:--|:--|
@@ -90,10 +90,16 @@ has enough of them. Otherwise each tile is a piece of its own, and a column has 
 stage, its headers included. A tile that is smaller than the objects of its stream is filled up:
 with the elements after it in the same piece, or with a piece of the header buffer for each core.
 
+A launch comes from [`@npu`](@ref) as a [`IRON.TileCall`](@ref) for each stage
+(`launch.jl`). [`IRON.launch_tiles`](@ref) finds the kernels of the calls, the design that runs them
+and the instructions of the launch, each of which is made once. The `Float32` arguments of
+a kernel are written into the headers before each run, so a launch is the same for all of their values.
+
 ## The language and the dialect
 
 ```@autodocs
 Modules = [IRON, IRON.NPUTile]
+Public = false
 Filter = x -> !(x isa Union{Function, Type}) || parentmodule(x) in (IRON, IRON.NPUTile)
 Pages = ["src/tile/NPUTile.jl", "src/tile/language.jl", "src/tile/dialect.jl"]
 ```
@@ -116,11 +122,11 @@ Filter = x -> !(x isa Union{Function, Type}) || parentmodule(x) === IRON
 Pages = ["src/tile/lower.jl"]
 ```
 
-## The design and the sequence, by function
+## The design and the launch, by function
 
 ```@autodocs
 Modules = [IRON]
 Public = false
 Filter = x -> !(x isa Union{Function, Type}) || parentmodule(x) === IRON
-Pages = ["src/tile/design.jl"]
+Pages = ["src/tile/design.jl", "src/tile/launch.jl"]
 ```
