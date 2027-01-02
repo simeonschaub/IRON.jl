@@ -1991,6 +1991,7 @@ end
     include("cache.jl")
     include("elementwise.jl")
     include("loops.jl")
+    include("tile.jl")
 
     @testset "undefined variables" begin
         @test_throws ["may be read before it is assigned", "at $(@__FILE__):$MAYBE_UNDEFINED_LINE"] lower(
