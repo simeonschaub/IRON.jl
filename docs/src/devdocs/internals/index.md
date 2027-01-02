@@ -11,6 +11,8 @@ subsystem.
   element types and intrinsics it knows.
 - [Dataflow layer](@ref): from a `Program` to the `aie` dialect, and the access
   patterns of DMAs.
+- [Tile kernels](@ref internals-tile-kernels): kernels over tiles of arrays, and
+  what a launch of one moves.
 - [Fusion](@ref): lazy products, fused functions, and the plans and launches of
   products.
 - [The product on the whole array](@ref): the designs of matrix products and

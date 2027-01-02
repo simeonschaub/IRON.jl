@@ -68,7 +68,7 @@ import RegionIR
 using RegionIR: @k_str
 using Adapt: Adapt, adapt
 using BFloat16s: BFloat16
-using CompilerCaching: ObjCache
+using CompilerCaching: ObjCache, get_source, typeinf!
 using GPUArraysCore: GPUArraysCore, AbstractGPUArray, @allowscalar
 using LinearAlgebra: LinearAlgebra, mul!
 
@@ -112,6 +112,13 @@ include("runtime.jl")
 include("packed.jl")
 include("mx.jl")
 
+include("tile/NPUTile.jl")
+using .NPUTile: nt, TileArray, Constant, block_id, block_count, array_size, load_tile, store_tile, new_tile
+include("tile/dialect.jl")
+include("tile/arguments.jl")
+include("tile/analysis.jl")
+include("tile/overlaps.jl")
+
 include("linalg/quantized.jl")
 include("linalg/kernels.jl")
 include("linalg/fusion.jl")
@@ -142,7 +149,11 @@ public compile, run!, instructions, close_design!, CompiledProgram, Sequence
 public on_host, aligned_array, synchronize, @sync, run_counts, reset_run_counts!, part_in_large_pages
 public inverse_sqrt, logistic, erf, erfc
 
-# XRT aborts a process that ends while a run is under way.
-__init__() = (atexit(finish_at_exit); nothing)
+function __init__()
+    # XRT aborts a process that ends while a run is under way.
+    atexit(finish_at_exit)
+    register_nputile_dialect!()
+    return nothing
+end
 
 end # module

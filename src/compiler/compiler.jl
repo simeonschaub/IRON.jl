@@ -900,8 +900,9 @@ function emit_if!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
 end
 
 # Check loop forms before lowering any initializers. An undefined initial
-# value can otherwise hide the unsupported loop that needs it.
-function check_region_owners(ir::RegionIR.IR)
+# value can otherwise hide the unsupported loop that needs it. `at` tells the place
+# of an operation.
+function check_region_owners(ir::RegionIR.IR, at = source_at)
     RegionIR.walk(ir) do op
         k = RegionIR.kind(ir, op)
         RegionIR.ownsregions(k) || return
@@ -911,13 +912,13 @@ function check_region_owners(ir::RegionIR.IR)
             up by a step that is a constant: `10:-1:1`, and a step known only at run time, cannot \
             be compiled. A loop cannot end at two places either, through a `break`, a `return`, \
             `&&` in the condition of a `while`, for which `&` may do, or an error, which a \
-            conversion that checks its value has: write `i % Int32` for `Int32(i)`)" * throwing_call(ir)
+            conversion that checks its value has: write `i % Int32` for `Int32(i)`)" * throwing_call(ir, at)
         elseif k == k"core.try"
             " (cannot compile `try` in a kernel)"
         else
             ""
         end
-        throw(KernelError("no lowering for $k$what", source_at(ir, op)))
+        throw(KernelError("no lowering for $k$what", at(ir, op)))
     end
     return nothing
 end
@@ -935,9 +936,9 @@ structured_kernel(core::CoreContext, @nospecialize(f), @nospecialize(argtypes)) 
 # call that is not one is named before them. Of the others, a call of
 # `kernel_problem`, which says what is wrong, or of a function that has no
 # method, most often one without a method for a `Vec`, is named before any
-# other, and otherwise the first one is.
-function throwing_call(ir::RegionIR.IR)
-    best, found = 4, ""
+# other, and otherwise the first one is. `at` tells the place of an operation.
+function throwing_call(ir::RegionIR.IR, at = source_at)
+    found = Ref((4, ""))
     RegionIR.walk(ir) do op
         k = RegionIR.kind(ir, op)
         (k == k"julia.call" || k == k"julia.invoke") || return
@@ -946,10 +947,11 @@ function throwing_call(ir::RegionIR.IR)
         callee === nothing && return
         rank, message = thrown_by(ir, op, something(callee))
         rank += 2 * is_check(ir, op)
-        rank < best || return
-        best, found = rank, message * source_at(ir, op)
+        if rank < first(found[])
+            found[] = (rank, message * at(ir, op))
+        end
     end
-    return found
+    return last(found[])
 end
 
 # The error of the call `op` of `f`, which never returns: 0 if it says what is wrong with the
@@ -1022,28 +1024,29 @@ end
 # `i` from that in the body. `exclusive_loops!` would make two nested loops of it, as the
 # last increment of `i` could overflow. The compiler of the cores cannot tell from those
 # that a subscript is a multiple of the step, and takes a vector access apart that it cannot
-# tell to be aligned. The iterations of a step above 2 are an `Int`, whatever the bounds
-# are, and a shift counts them for a power of two. The compiler of the cores has no code
-# for the division of an `Int` by another constant.
+# tell to be aligned. Their number fits the type of `i`, and a shift gives it. The compiler
+# of the cores has no code for the division of an `Int` by a constant that is no power of two.
 function count_iterations!(ir::RegionIR.IR)
     loops = RegionIR.Op[]
     RegionIR.walk(ir) do op
         (RegionIR.kind(ir, op) == k"scf.for" && RegionIR.attributes(ir, op).inclusive) || return
         counter = first(RegionIR.arguments(ir, RegionIR.region(ir, op, :body)))
-        RegionIR.type(ir, counter) === Int || return
+        RegionIR.type(ir, counter) <: Base.BitInteger || return
         lower, upper, step = (RegionIR.known_constant(ir, RegionIR.operand(ir, op, role)) for role in (:lower, :upper, :step))
         (step !== nothing && something(step) > 2 && ispow2(something(step)) && (lower === nothing || upper === nothing)) && push!(loops, op)
     end
     for op in loops
         lower, upper, step = (RegionIR.operand(ir, op, role) for role in (:lower, :upper, :step))
-        literal(x) = x isa Int ? RegionIR.Literal(x) : x
-        call(b, f, args...; type = Int) = RegionIR.value!(b, k"julia.call", RegionIR.Literal(f), map(literal, args)...; type)
+        T = RegionIR.type(ir, first(RegionIR.arguments(ir, RegionIR.region(ir, op, :body))))
+        literal(x) = x isa Int ? RegionIR.Literal(T(x)) : x
+        call(b, f, args...; type = T) = RegionIR.value!(b, k"julia.call", RegionIR.Literal(f), map(literal, args)...; type)
         b = RegionIR.Builder(ir, RegionIR.before(op))
-        # The bounds are compared once, before the loop. Their distance fits `UInt`.
+        # The bounds are compared once, before the loop. Their distance fits the type without its sign.
         distance = call(b, Base.sub_int, upper, lower)
         shift = trailing_zeros(something(RegionIR.known_constant(ir, step)))
         trips = call(b, Base.add_int, call(b, Base.lshr_int, distance, shift), 1)
-        trips = call(b, Core.ifelse, call(b, Base.sle_int, lower, upper; type = Bool), trips, 0)
+        in_order = T <: Signed ? Base.sle_int : Base.ule_int
+        trips = call(b, Core.ifelse, call(b, in_order, lower, upper; type = Bool), trips, 0)
 
         body = RegionIR.region(ir, op, :body)
         counter = first(RegionIR.arguments(ir, body))
@@ -1063,14 +1066,21 @@ function count_iterations!(ir::RegionIR.IR)
     return ir
 end
 
+# The structured code of `f` for `argtypes`, in the form that the code of a core is made from.
 function structure_kernel(@nospecialize(f), @nospecialize(argtypes))
     results = RegionIR.code_structured(f, argtypes; profile = :single_exit, interp = IRONInterpreter())
     length(results) == 1 ||
         throw(KernelError("expected exactly one method of $f for $argtypes, found $(length(results))"))
-    ir, rettype = only(results)
-    rettype === Union{} && throw(KernelError("kernel $f always throws$(throwing_call(ir))"))
+    return structure_kernel!(only(results)...; name = "kernel $f", at = source_at)
+end
+
+# Bring the structured code `ir` of a kernel that returns a `rettype` into that form. In errors,
+# `name` is what the kernel is called and `at` tells the place of an operation. `check` is called
+# with the code before the loops and branches that a core cannot run are refused.
+function structure_kernel!(ir::RegionIR.IR, @nospecialize(rettype); name, at, check = Returns(nothing))
+    rettype === Union{} && throw(KernelError("$name always throws$(throwing_call(ir, at))"))
     rettype === Nothing ||
-        throw(KernelError("kernel $f must return nothing, got $rettype"))
+        throw(KernelError("$name must return nothing, got $rettype"))
 
     count_iterations!(ir)
     # MLIR's `scf.for` is exclusive and signed. Its last increment must fit.
@@ -1079,7 +1089,8 @@ function structure_kernel(@nospecialize(f), @nospecialize(argtypes))
     # before lowering, since `scf.yield` needs a value for every result.
     RegionIR.dce!(ir)
 
-    check_region_owners(ir)
+    check(ir)
+    check_region_owners(ir, at)
     return ir
 end
 
