@@ -1086,9 +1086,9 @@ if npu_present()
         quiet(() -> @npu grid = (32,) narrow!(y, NPUArray(x), NPUArray(w), nt.Constant((16, 8))))
         @test Array(y) == [x[i, j] + (w[1, 8 * cld(j, 8) - 7] > 0) for i in axes(x, 1), j in axes(x, 2)]
 
-        # Integers of other types than `Int`, also in a tuple, of which one is known to the launch and two to the cores.
+        # Integers of several types, also in a tuple, of which one is known to the launch and two to the cores.
         x = ramp(Int32, 16, 64)
-        for (first, n, on, u) in ((Int32(1), Int8(-5), true, 0xffff), (Int32(5), Int8(7), false, 0x0003))
+        for (first, n, on, u) in ((Int32(1), Int8(-5), true, 0xffff), (Int32(5), Int8(7), false, 0x0003), (Int32(1), 5, true, 0x0001))
             y = NPUArray(zero(x))
             quiet(() -> @npu grid = (4,) numbers!(y, NPUArray(x), first, (; n, on), u, nt.Constant((16, 8))))
             shift, wanted = 8 * (Int(first) - 1), zero(x)

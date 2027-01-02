@@ -130,7 +130,7 @@ module TileKernels
         t = nt.load(x; index, shape = tiles)
         nt.store(y; index, tile = t)
         views = nt.eachtile(y, tiles)
-        nt.store(views; index, tile = nt.load(views; index))
+        nt.store(views; index, tile = nt.load(nt.eachtile(x, tiles); index))
         return nothing
     end
 
@@ -485,6 +485,32 @@ module TileKernels
         nt.store(y, (1, j), nt.load(x, (1, j + first - Int32(1)), tiles) .+ shift)
         return nothing
     end
+    # A number that the cores choose, as it is a `Float32`.
+    function chosen!(y, x, on, a, b, tiles)
+        nt.store(y, (1, nt.bid(1)), nt.load(x, (1, nt.bid(1)), tiles) .* (on ? a : b))
+        return nothing
+    end
+    # Two grid points store the same tile, one through each array.
+    function both_store!(y, x, tiles)
+        nt.store(y, (1, nt.bid(1)), zeros(Int32, tiles))
+        nt.store(x, (1, nt.bid(1) + 1), zeros(Int32, tiles))
+        return nothing
+    end
+    from_next!(y, x, tiles) = (nt.store(y, (1, nt.bid(1)), nt.load(x, (1, nt.bid(1) + 1), tiles)); nothing)
+    # A tile is loaded in every iteration, and the one `ahead` of it stored.
+    function moved!(y, x, ahead, tiles)
+        for i in 1:(nt.num_tiles(x, 1, tiles) - 1)
+            t = nt.load(x, (i + max(-ahead, 0), nt.bid(1)), tiles)
+            nt.store(y, (i + max(ahead, 0), nt.bid(1)), t)
+        end
+        return nothing
+    end
+    # A tile is loaded that was stored before.
+    function stored_first!(y, x, tiles)
+        nt.store(y, (1, nt.bid(1)), nt.load(x, (1, nt.bid(1)), tiles) .+ Int32(1))
+        nt.store(y, (1, nt.bid(1)), nt.load(y, (1, nt.bid(1)), tiles) .+ Int32(1))
+        return nothing
+    end
     # Tiles of `w` that are the same for all grid points.
     function add_shared!(y, x, w, tiles)
         for i in 1:nt.num_tiles(x, 1, tiles)
@@ -591,7 +617,7 @@ core_code(kernel) = first(split(generate_mlir(core_program(core_plan(kernel))), 
 
         kernel = analyzed(TileKernels.blocks!, A(2), A(2), C((8, 4)))
         plan = IRON.plan_launch(kernel; sizes = [(32, 32), (32, 32)], grid = (4, 8))
-        @test accesses(kernel) == [(:load, 2, [8, 4]), (:store, 1, [8, 4]), (:load, 1, [8, 4]), (:store, 1, [8, 4])]
+        @test accesses(kernel) == [(:load, 2, [8, 4]), (:store, 1, [8, 4]), (:load, 2, [8, 4]), (:store, 1, [8, 4])]
         @test all(m -> m.axes == [1, 2] && m.access.step == [8, 4], plan.mappings)
 
         # An array has one padded size, that of the tile furthest past its end.
@@ -765,6 +791,19 @@ core_code(kernel) = first(split(generate_mlir(core_program(core_plan(kernel))), 
         # Two stores, of which the one of a grid point is into a tile that the loop of another stores.
         @test occursin(r"two stores at .* and .* write element \(1, \d+\) of an array both", problem(TileKernels.two_stores!, (4,); integers = (4,)))
         @test problem(TileKernels.two_stores!, (2,); integers = (4,)) == ""
+        # Two arguments that share their memory: both stored into, or one loaded from.
+        shared(f, grid, integers...; sizes = [(64, 64), (64, 64)]) = kernel_error() do
+            IRON.plan_launch(analyzed(f, A(2), A(2), map(typeof, integers)..., C((16, 4))); sizes, grid, integers, memory = (1, 1))
+        end
+        @test occursin("two stores at", shared(TileKernels.both_store!, (4,)))
+        @test shared(TileKernels.plus_one!, (4, 4)) == shared(TileKernels.copy_columns!, (16,)) == ""
+        @test occursin("a multiple of 4 points; got 13", shared(TileKernels.copy_columns!, (13,)))
+        @test occursin("have other sizes, 64 x 64 and 32 x 128", shared(TileKernels.copy_columns!, (16,); sizes = [(64, 64), (32, 128)]))
+        @test occursin("reads element (1, 5) of an array for grid point (1,), and the store", shared(TileKernels.from_next!, (4,)))
+        # One grid point may store what it has loaded, and not load what it has stored.
+        @test shared(TileKernels.moved!, (16,), -1) == ""
+        @test occursin("for grid point (1,) in iteration 2 of its loop, and the store", shared(TileKernels.moved!, (16,), 1))
+        @test occursin("use the tile that was stored", problem(TileKernels.stored_first!, (4,)))
         # As many grid points as tiles from one iteration to the next, and one more.
         @test problem(TileKernels.interleaved!, (1000,), 1_600_000) == ""
         @test occursin("(1, 16001) of an array both for grid point (1001,) in iterations (1, 1) of its loops and for grid point (1,) in iterations", problem(TileKernels.interleaved!, (1001,), 1_600_016))
@@ -1022,7 +1061,6 @@ core_code(kernel) = first(split(generate_mlir(core_program(core_plan(kernel))), 
         nt.default_grid(::typeof(copy!), y, x, tiles) = (size(x, 2) ÷ tiles[][2],)
         call = IRON.tile_call(copy!, (y, x))
         @test call.args === (y, x, nt.Constant((64, 16))) && call.grid == (4,)
-        @test IRON.tile_call(copy!, (y, x, tiles); grid = (16,)).grid == (16,)
         @test occursin("has no grid by default", problem(() -> IRON.program_stages(() -> @tile scale!(y, x, 2.0f0, tiles))))
         @test_throws "launch a tile kernel with `grid" @npu scale!(y, x, 2.0f0, tiles)
 
@@ -1043,14 +1081,36 @@ core_code(kernel) = first(split(generate_mlir(core_program(core_plan(kernel))), 
         @test IRON.PROGRAM[] === nothing
         @test occursin("has no stage", problem(() -> @npu Returns(1)(y)))
         @test occursin("to launch", problem(() -> @tile grid = (16,) scale!(y, x, 2.0f0, tiles)))
-        line = @__LINE__() + 1
-        unsettled() = @tile scale!(y, x, 2.0f0, tiles)
-        @test endswith(problem(() -> IRON.program_stages(unsettled)), "($(@__FILE__):$line)")
+        # Nor by a task of it that is still there after it has returned, which is like any other then.
+        ready = Channel{Nothing}(1)
+        later(f) = (task = last(IRON.program_stages(() -> (@tile(grid = (16,), scale!(y, x, 2.0f0, tiles)); Threads.@spawn (take!(ready); f())))); put!(ready, nothing); fetch(task))
+        @test occursin("in a task of a program that has returned", later(() -> problem(() -> @tile grid = (16,) scale!(y, x, 2.0f0, tiles))))
+        @test later(() -> Array(y)) == y.data
+        @test occursin("got a Float64", problem(() -> IRON.program_stages(() -> @tile grid = (16,) scale!(y, x, 2.0, tiles))))
+        @test occursin("leave out `grid`", problem(() -> @npu grid = (16,) program(Returns(nothing))()))
         @test_throws "takes the options `grid = ...`, `design = ...`" @macroexpand @npu tiles = 3 scale!(y, x)
         @test_throws "without keyword arguments" @macroexpand @npu scale!(y, x; s = 2)
 
         # A launch that its design cannot run is an error before the design is built.
-        @test occursin("tiles past the end", problem(() -> @npu grid = (16,) scale!(y, host(Float32, 64, 62), 2.0f0, tiles)))
+        short() = @npu grid = (16,) scale!(y, host(Float32, 64, 62), 2.0f0, tiles)
+        @test occursin("tiles past the end", problem(short))
+        integers, numbers! = (host(Int32, 64, 64), host(Int32, 64, 64)), TileKernels.numbers!
+        number(n) = @npu grid = (4,) numbers!(integers..., Int32(1), (; n, on = true), 0x0001, tiles)
+        @test occursin("as `Int32(n)` does", problem(() -> number(2^40)))
+        # What `@fuse` has collected is launched first: here a product that cannot be.
+        product() = IRON.mul!(host(Int32, 512, 1024), host(BFloat16, 512, 128), host(BFloat16, 128, 1024))
+        @test_throws "stored as Float32" IRON.fusing(() -> (product(); short()))
+        @test occursin("launches nothing by itself", problem(() -> IRON.fusing(() -> IRON.program_stages(product))))
+
+        # The header of a launch: an integer that the host computes, and two `Float32`s of which the cores choose one.
+        function parts(f, args...)
+            call = IRON.tile_call(f, args; grid = (4,))
+            kernel = IRON.called_kernel(call)
+            stage = IRON.TileStage(kernel, (4,), Integer[a for a in call.args if a isa Integer], [1, 2])
+            return IRON.launch_parts(IRON.TileDesign([kernel]), [stage], IRON.array_arguments(call), [1, 2])
+        end
+        @test 7777 in parts(numbers!, integers..., Int32(1), (; n = 7777, on = true), 0x0001, tiles).header
+        @test map(length, only(parts(TileKernels.chosen!, y, x, true, 2.0f0, 3.0f0, tiles).floats)) == [4, 4]
 
         # The arrays of a launch: one for an array and its `reshape` to the same size, and not too many.
         arrays(xs...) = IRON.launch_arrays([IRON.TileCall(copy!, xs, (4,))])

@@ -868,6 +868,7 @@ function fused_matmul!(c::NPUArray, fused, p::MatMul{S, T}, arguments) where {S,
         )
     end
     op = MatMulOp(fused, c, p.a, p.b, collect(Any, arguments))
+    check_program_launch()
     queue = pending()
     if queue === nothing
         run_ops!([op])

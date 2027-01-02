@@ -55,9 +55,11 @@ What the pieces mean:
   They are dealt to the 32 cores, so each core computes two of them.
 - The tile sizes are an [`nt.Constant`](@ref), as they must be known when the
   kernel is compiled. The same compiled kernel runs on any grid, on arrays of any size
-  and for any `s`.
+  and for any `s`. What moves the tiles is made once for every grid, size of an array and value of an
+  integer, in a fraction of a second.
 
-The first launch builds the design, which takes a minute or more. It is kept on disk, so
+The NPU is configured as a whole: the code of its cores and the connections between them are
+one *design*. The first launch builds the design of the kernel, which takes a minute or more. It is kept on disk, so
 later sessions do not build it again. A launch returns before it has run: reading `y`
 waits for it.
 
@@ -93,7 +95,8 @@ it shares with the other cores of its column, and one for its results.
 **Arguments.** A kernel takes
 
 - [`NPUArray`](@ref)s, which it sees as [`nt.TileArray`](@ref)s;
-- integers and `Float32` numbers, which are sent to the cores with each launch;
+- integers and `Float32` numbers, which are sent to the cores with each launch. Convert an integer `n` with
+  `n % Int32`, as `Int32(n)` can throw, which a core cannot;
 - functions, and `nt.Constant(x)`, whose value is part of the kernel's type;
 - structs, tuples and `NamedTuple`s of these. A struct needs
   `Adapt.@adapt_structure Layer` (from Adapt.jl), which turns its `NPUArray`s
@@ -135,8 +138,9 @@ The stages are one launch on one design, which runs when the function returns. A
 loads what the stages before it have stored. In a program nothing else is launched, and the
 arrays of its stages are not read or written on the host: both are errors.
 
-Each program has a design of its own, and the NPU is configured anew when a launch is of
-another design than the one before. [`nt.design`](@ref) makes one design for several programs.
+Programs with other kernels, or with the same ones in another order, have designs of their own, and the NPU is
+configured anew when a launch is on another design than the one before. [`nt.design`](@ref) makes one
+design for several programs.
 
 ## Limits of a launch
 
@@ -146,13 +150,11 @@ Each of these is an error that says what to change:
 - The first axis of a grid has at least four points, and exactly four if there is a second.
   A kernel that loads from the memory it stores into needs a multiple of four.
 - A launch has at most 15 arrays.
-- The host moves at most 16 pieces of memory for a column of cores in a stage, one of which has what the
-  cores are told about the launch. Tiles that are whole columns of their array are one piece for all
-  grid points. Otherwise each stream takes a piece or more for every round of four grid points. So a kernel
-  with one load and one store of 32 x 4 tiles, in a loop over arrays of 64 rows, runs on a grid of 224
-  points but not on one of 228: use larger tiles there, or several launches. Loads that
-  take turns in a loop, such as `W` and `b` in `W * x .+ b`, take a piece for each tile: put them into one array,
-  and load one tile with both.
+- Tiles that are not whole columns of their array limit the grid, to about 200 points if a kernel loads and
+  stores one such tile in a loop: the host moves at most 16 pieces of memory for each column of cores. Use tiles
+  that are whole columns, or several launches.
+- A grid point loads no element that it has stored before, or that another point stores. A
+  kernel can store into the array that it loads from if each point stores the tiles it has loaded.
 
 ## Differences from cuTile.jl
 

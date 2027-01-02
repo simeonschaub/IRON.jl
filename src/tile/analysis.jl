@@ -188,7 +188,7 @@ const HOST_FUNCTIONS = (Core.ifelse, Core.:(===), Base.not_int, Core.getfield, C
 Whether `operand` is known when a launch starts: a constant, an argument of
 the kernel that is a number, a size, an extent of the grid, or integer
 arithmetic on those. A `Float32` argument is sent to the cores as it is, and
-what is computed from one is computed by them.
+what is computed or chosen from one is computed by them.
 """
 launch_known(r::KernelReader, o) = !(o isa RegionIR.Value) || get!(() -> launch_known_value(r, o), r.known, o)
 
@@ -204,8 +204,9 @@ function launch_known_value(r::KernelReader, v::RegionIR.Value)
     (k == k"nputile.num_blocks" || k == k"nputile.size") && return true
     (k == k"julia.pi" || k == k"julia.value") && return launch_known(r, RegionIR.operand(ir, op, :value))
     if k == k"core.if"
-        launch_known(r, RegionIR.operand(ir, op, :cond)) || return false
-        return all(region -> launch_known(r, yielded(ir, region)[d.k]), RegionIR.regions(ir, op))
+        !is_float(ir, v) && launch_known(r, RegionIR.operand(ir, op, :cond)) || return false
+        # A branch that throws yields nothing.
+        return all(region -> (y = yielded(ir, region); isempty(y) || launch_known(r, y[d.k])), RegionIR.regions(ir, op))
     end
     f = called(ir, op)
     (f isa Core.IntrinsicFunction || f in HOST_FUNCTIONS) || return false
@@ -566,11 +567,14 @@ again, and the one that was kept stays if its code is what it was, with the desi
 kernel whose code changed has an `id` of its own.
 """
 function cached_tile_kernel(@nospecialize(f), @nospecialize(argtypes))
+    world = Base.get_world_counter()
+    kept, _ = look_up(TILE_KERNELS, (f, argtypes))
+    kept !== missing && first(kept) == world && return last(kept)
+    # Without the lock, which every launch takes. Another task may have analyzed the kernel in the meantime.
+    kernel = tile_kernel(f, argtypes)
     return @lock TILE_KERNELS begin
-        world = Base.get_world_counter()
         kept, _ = look_up(TILE_KERNELS, (f, argtypes))
-        kept !== missing && first(kept) == world && return last(kept)
-        kernel = tile_kernel(f, argtypes)
+        kept !== missing && first(kept) >= world && return last(kept)
         kept !== missing && RegionIR.isequivalent(kernel.ir, last(kept).ir) && (kernel = last(kept))
         TILE_KERNELS[(f, argtypes)] = (world, kernel)
         return kernel
@@ -612,7 +616,14 @@ function launch_value_of(env::LaunchValues, v::RegionIR.Value)
     (k == k"julia.pi" || k == k"julia.value") && return launch_value(env, RegionIR.operand(ir, op, :value))
     if k == k"core.if"
         yes, no = RegionIR.regions(ir, op)
-        return launch_value(env, yielded(ir, launch_value(env, RegionIR.operand(ir, op, :cond)) ? yes : no)[d.k])
+        values = yielded(ir, launch_value(env, RegionIR.operand(ir, op, :cond)) ? yes : no)
+        isempty(values) && throw(
+            KernelError(
+                "a number that a launch of the tile kernel `$(env.kernel.f)` needs cannot be computed: the kernel throws at \
+                $(kernel_line(ir, op)), as `Int32(n)` does for an `n` that an `Int32` does not hold"
+            )
+        )
+        return launch_value(env, values[d.k])
     end
     f, args = called(ir, op), Any[launch_value(env, a) for a in RegionIR.operands(ir, op, :args)]
     return try
@@ -687,7 +698,7 @@ function taken!(trips::Dict{Int, Int}, accesses::Vector{TileAccess}, env::Launch
 end
 
 """
-    plan_launch(kernel; sizes, grid, integers = ()) -> LaunchPlan
+    plan_launch(kernel; sizes, grid, integers = (), memory = eachindex(sizes)) -> LaunchPlan
 
 What a launch of the analyzed `kernel` moves, on arrays of `sizes` (one for
 every array argument, in order), with the grid `grid` and the values `integers`
@@ -695,9 +706,10 @@ of its integer arguments: for each load and store the grid axes it depends on,
 those it is shared along, and the iterations of the loops around it. A tile
 that ends past its array makes the array's `padded` size larger than it is. One
 that starts before the array is an error, and so is an element that
-two points of the grid store (see [`check_overlaps`](@ref)).
+two points of the grid store (see [`check_overlaps`](@ref)). `memory` has the same number for
+arrays that share their memory.
 """
-function plan_launch(kernel::TileKernel; sizes, grid, integers = ())
+function plan_launch(kernel::TileKernel; sizes, grid, integers = (), memory = eachindex(sizes))
     grid, name = Dims(grid), kernel.f
     length(sizes) == length(kernel.arrays) ||
         throw(KernelError("the tile kernel `$name` has $(length(kernel.arrays)) arrays, and $(length(sizes)) sizes are given"))
@@ -717,7 +729,7 @@ function plan_launch(kernel::TileKernel; sizes, grid, integers = ())
     trips = Dict{Int, Int}()
     accesses = taken!(trips, TileAccess[], env, kernel.order)
     mappings = TileMapping[tile_mapping(env, a, trips) for a in accesses]
-    check_overlaps(mappings, grid, trips)
+    check_overlaps(mappings, grid, trips, Dict{Int, Int}(zip(kernel.arrays, memory)))
     whole(m) = max.((o.padded for o in mappings if o.access.arg == m.access.arg)...)
     return LaunchPlan(kernel, grid, TileMapping[with_padded(m, whole(m)) for m in mappings], trips, env)
 end

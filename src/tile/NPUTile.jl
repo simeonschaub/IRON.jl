@@ -35,7 +35,7 @@ include("language.jl")
 
 The tile sizes that [`@npu`](@ref IRON.@npu) and [`@tile`](@ref IRON.@tile) pass to `kernel` when it is called with
 `args`, its arguments without the tile sizes. A kernel has none until a method
-is defined for it:
+is defined for it, which takes exactly these arguments, as it does not apply to a call with tile sizes then:
 
     function scale!(y, x, tiles)
         j = nt.bid(1)

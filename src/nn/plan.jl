@@ -48,6 +48,7 @@ function fused_conv!(y::NPUArray, fused, c::Conv, arguments)
     )
     fused === nothing && eltype(y) !== Float32 && (fused = Fused{Product, 0}())
     op = ConvOp(fused, y, c.x, c.w, c.flipped, collect(Any, arguments))
+    check_program_launch()
     queue = pending()
     if queue === nothing
         run_ops!([op])
