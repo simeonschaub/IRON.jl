@@ -365,7 +365,7 @@ end
 # that end with the weights: the most columns, an even number of them, that
 # is at least half of `Kp`; `nothing` if there is no such number.
 function part_step(K::Int, Kp::Int)
-    steps = [s for s in (Kp ÷ 2):Kp if iseven(s) && (K - Kp) % s == 0]
+    steps = [s for s in cld(Kp, 2):Kp if iseven(s) && (K - Kp) % s == 0]
     return isempty(steps) ? nothing : maximum(steps)
 end
 

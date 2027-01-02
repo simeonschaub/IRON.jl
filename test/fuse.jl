@@ -250,6 +250,8 @@ end
     @test IRON.dense_parts(IRON.DenseForm(64, 16, 112), 784) == 7
     @test IRON.part_step(512, 112) == 100 && IRON.dense_parts(IRON.DenseForm(64, 8, 112, :columns, 100), 512) == 5
     @test IRON.part_step(784, 128) == 82 && IRON.part_step(513, 112) === nothing
+    # A launch with low-precision weights of few columns tries parts of one column.
+    @test IRON.part_step(300, 1) === nothing
     # The terms of a sum have parts of the same columns, those of the widest
     # where the others have a step for them, or else the most that all have one for.
     @test IRON.sum_parts(64, (784, 512)) == (112, [112, 100])
