@@ -155,19 +155,23 @@ function kernel_line(ir::RegionIR.IR, op::RegionIR.Op)
     return at === nothing ? UNKNOWN_LINE : string(frames[at].file, ":", frames[at].line)
 end
 
+"Why an index has no [`Affine`](@ref) form: `what` says what it is instead, as \"a value carried around a loop\"."
+struct NotAffine
+    what::String
+end
+
 struct KernelReader
     ir::RegionIR.IR
     loops::Vector{KernelLoop}
-    # The counter of a loop, as an affine expression or a `String` (see `affine`).
-    counters::Dict{RegionIR.Value, Union{Affine, String}}
+    counters::Dict{RegionIR.Value, Union{Affine, NotAffine}}
     known::Dict{RegionIR.Value, Bool}
-    affine::Dict{RegionIR.Value, Union{Affine, String}}
+    affine::Dict{RegionIR.Value, Union{Affine, NotAffine}}
     accesses::Vector{TileAccess}
     problems::Vector{String}
 end
 KernelReader(ir::RegionIR.IR) = KernelReader(
-    ir, KernelLoop[], Dict{RegionIR.Value, Union{Affine, String}}(), Dict{RegionIR.Value, Bool}(),
-    Dict{RegionIR.Value, Union{Affine, String}}(), TileAccess[], String[],
+    ir, KernelLoop[], Dict{RegionIR.Value, Union{Affine, NotAffine}}(), Dict{RegionIR.Value, Bool}(),
+    Dict{RegionIR.Value, Union{Affine, NotAffine}}(), TileAccess[], String[],
 )
 
 const ADDITIONS = (Base.add_int, Base.checked_sadd_int, Base.checked_uadd_int)
@@ -175,9 +179,12 @@ const SUBTRACTIONS = (Base.sub_int, Base.checked_ssub_int, Base.checked_usub_int
 const MULTIPLICATIONS = (Base.mul_int, Base.checked_smul_int, Base.checked_umul_int)
 const CONVERSIONS = (Core.sext_int, Core.zext_int, Core.trunc_int, Core.bitcast)
 
-# The functions of numbers that a launch evaluates on the host, besides
-# Julia's intrinsics: the value of a call of one with known arguments is known.
-const HOST_FUNCTIONS = (Core.ifelse, Core.:(===), Base.not_int, Core.getfield, Core.tuple)
+# Whether a launch runs `f` on the host, where its arguments are known: only what computes a number
+# from numbers. Every other call is left to the cores, also an intrinsic that reads or writes memory.
+function runs_on_host(@nospecialize(f))
+    f isa Core.IntrinsicFunction && return CC.is_pure_intrinsic_infer(f)
+    return f in (Core.ifelse, Core.:(===), Core.getfield, Core.tuple)
+end
 
 """
     launch_known(reader, operand) -> Bool
@@ -205,19 +212,19 @@ function launch_known_value(r::KernelReader, v::RegionIR.Value)
         return all(region -> launch_known(r, yielded(ir, region)[d.k]), RegionIR.regions(ir, op))
     end
     f = called(ir, op)
-    (f isa Core.IntrinsicFunction || f in HOST_FUNCTIONS) || return false
+    runs_on_host(f) || return false
     return all(o -> launch_known(r, o), RegionIR.operands(ir, op, :args))
 end
 
 yielded(ir::RegionIR.IR, region::RegionIR.Region) = collect(Any, RegionIR.operands(ir, RegionIR.terminator(ir, region)))
 
-const UNCOUNTED = "the counter of a loop whose iterations a launch cannot tell"
+const UNCOUNTED = NotAffine("the counter of a loop whose iterations a launch cannot tell")
 
-# The affine form of an integer operand, or a `String` that says why it has none.
+# The affine form of an integer operand, or why it has none.
 function affine(r::KernelReader, o)
     c = constant_operand(r.ir, o)
     c isa Integer && return Affine(c)
-    o isa RegionIR.Value || return "a $(latest_string(typeof(c)))"
+    o isa RegionIR.Value || return NotAffine("a $(latest_string(typeof(c)))")
     haskey(r.counters, o) && return r.counters[o]
     return get!(() -> affine_value(r, o), r.affine, o)
 end
@@ -225,36 +232,38 @@ end
 function affine_value(r::KernelReader, o::RegionIR.Value)
     ir = r.ir
     T = RegionIR.type(ir, o)
-    (T isa Type && T <: Integer) || return "a $(latest_string(T))"
+    (T isa Type && T <: Integer) || return NotAffine("a $(latest_string(T))")
     launch_known(r, o) && return Affine(LaunchValue(o))
     d = RegionIR.def(ir, o)
-    d isa RegionIR.ArgumentOf && return "a value carried around a loop"
+    d isa RegionIR.ArgumentOf && return NotAffine("a value carried around a loop")
     op = d.op
     k = RegionIR.kind(ir, op)
     k == k"nputile.bid" && return Affine(GridAxis(constant_operand(ir, RegionIR.operand(ir, op, :axis))))
     (k == k"julia.pi" || k == k"julia.value") && return affine(r, RegionIR.operand(ir, op, :value))
     f = called(ir, op)
-    f === nothing && return "the result of a `$k` (a value that depends on a branch or on data)"
+    f === nothing && return NotAffine("the result of a `$k` (a value that depends on a branch or on data)")
     args = collect(Any, RegionIR.operands(ir, op, :args))
     f === Base.neg_int && (args = Any[RegionIR.Literal(0), only(args)]; f = Base.sub_int)
-    f in ADDITIONS || f in SUBTRACTIONS || f in MULTIPLICATIONS || f in CONVERSIONS || return "the result of `$(latest_string(f))`"
+    f in ADDITIONS || f in SUBTRACTIONS || f in MULTIPLICATIONS || f in CONVERSIONS ||
+        return NotAffine("the result of `$(latest_string(f))`")
     return computed_as(T, combined(r, f, args))
 end
 
 # `a`, an affine form or why there is none, as it is where the kernel computes it as a `T`: the value
 # wraps around where `T` does not hold it, which a launch checks (see `tile_mapping`).
-computed_as(@nospecialize(T), a) = a isa String || T === Int ? a : Affine(a.constant, a.terms, [a.computed; T => a])
+computed_as(@nospecialize(T), a::Affine) = T === Int ? a : Affine(a.constant, a.terms, [a.computed; T => a])
+computed_as(@nospecialize(T), a::NotAffine) = a
 
 function combined(r::KernelReader, @nospecialize(f), args::Vector{Any})
     f in CONVERSIONS && return affine(r, args[end])
     a, b = affine(r, args[1]), affine(r, args[2])
-    a isa String && return a
-    b isa String && return b
+    a isa NotAffine && return a
+    b isa NotAffine && return b
     f in ADDITIONS && return a + b
     f in SUBTRACTIONS && return a - b
     is_constant(a) && return b * a.constant
     is_constant(b) && return a * b.constant
-    return "a product of two values that both vary, ($a) * ($b)"
+    return NotAffine("a product of two values that both vary, ($a) * ($b)")
 end
 
 function read_access!(r::KernelReader, op::RegionIR.Op, kind::Symbol, nest::Vector{Int})
@@ -269,7 +278,7 @@ function read_access!(r::KernelReader, op::RegionIR.Op, kind::Symbol, nest::Vect
         a === UNCOUNTED || push!(
             r.problems,
             "the $kind at $line has an index along dimension $d that is not a sum of constant \
-            multiples of `nt.bid`s, loop counters and values known when the launch starts: it is $a. \
+            multiples of `nt.bid`s, loop counters and values known when the launch starts: it is $(a.what). \
             A core cannot ask for data, so the transfers of a launch are fixed before it starts",
         )
         return Affine(1)
@@ -392,17 +401,17 @@ end
 # A sentence that names the first call in `ir` whose result has no concrete type, or "" if there is
 # none: what is computed from it is not compiled.
 function untyped_call(ir::RegionIR.IR)
-    found = ""
+    found = Ref("")
     RegionIR.walk(ir) do op
-        (isempty(found) && is_call(ir, op)) || return
+        (isempty(found[]) && is_call(ir, op)) || return
         T = RegionIR.type(ir, RegionIR.result(ir, op))
         (T === Union{} || T isa Core.Const || (T isa Type && (isconcretetype(T) || T <: Type))) && return
         f = called(ir, op)
-        found = "The first value without a type that is known from the types of the arguments is \
+        found[] = "The first value without a type that is known from the types of the arguments is \
             $(f === nothing ? "that of a call" : "the result of `$(latest_string(f))`") at $(kernel_line(ir, op)): most often an \
             index or a size that has to be a constant and is computed there"
     end
-    return found
+    return found[]
 end
 
 # A number that is an `Int32` or an `Int`, also one that a loop carries: no core has a place for it.
@@ -497,13 +506,13 @@ function tile_kernel(@nospecialize(f), @nospecialize(argtypes))
     order = read_region!(reader, RegionIR.ROOT, Int[])
     any(a -> a.kind === :store, reader.accesses) || push!(reader.problems, missing_store(ir))
     check_problems(f, reader.problems)
-    axes = 0
+    axes = Ref(0)
     RegionIR.walk(ir) do op
         RegionIR.kind(ir, op) in (k"nputile.bid", k"nputile.num_blocks") || return
-        axes = max(axes, constant_operand(ir, RegionIR.operand(ir, op, :axis)))
+        axes[] = max(axes[], constant_operand(ir, RegionIR.operand(ir, op, :axis)))
     end
     of_type(S) = Int[i for (i, T) in enumerate(argtypes.parameters) if T <: S]
-    return TileKernel(f, argtypes, ir, reader.accesses, reader.loops, order, of_type(TileArray), of_type(Integer), axes)
+    return TileKernel(f, argtypes, ir, reader.accesses, reader.loops, order, of_type(TileArray), of_type(Integer), axes[])
 end
 
 # Why the kernel `ir` has no store. Nothing after a call that throws is left of a
@@ -553,6 +562,7 @@ function launch_value_of(env::LaunchValues, v::RegionIR.Value)
         yes, no = RegionIR.regions(ir, op)
         return launch_value(env, yielded(ir, launch_value(env, RegionIR.operand(ir, op, :cond)) ? yes : no)[d.k])
     end
+    # `launch_known` has made sure that `runs_on_host(f)`.
     f, args = called(ir, op), Any[launch_value(env, a) for a in RegionIR.operands(ir, op, :args)]
     return try
         f(args...)
@@ -673,10 +683,13 @@ function tile_mapping(env::LaunchValues, a::TileAccess, trips::Dict{Int, Int})
         )
     )
     values = Dict{IndexVariable, Int}(v => launch_value(env, v.value) for v in variables if v isa LaunchValue)
-    range(v::GridAxis) = (1, grid[v.axis])
-    range(v::LoopCounter) = (0, trips[v.loop] - 1)
-    # Also of one that is only in a part of the index.
-    range(v::LaunchValue) = (n = Int(launch_value(env, v.value)); (n, n))
+    function range(v)
+        v isa GridAxis && return (1, grid[v.axis])
+        v isa LoopCounter && return (0, trips[v.loop] - 1)
+        # Not from `values`: it may be only in a part of the index.
+        n = Int(launch_value(env, v.value))
+        return (n, n)
+    end
     padded = map(eachindex(dims)) do d
         for (T, part) in a.index[d].computed
             low, high = extremes(part, range)

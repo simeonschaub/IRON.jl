@@ -182,6 +182,15 @@ function int32_stepped!(a::Buf, b::Buf)
     return nothing
 end
 
+# A step that is a power of two above 2, with a counter of type `T`.
+struct Stepped{T} end
+function (::Stepped{T})(a::Buf, b::Buf) where {T}
+    for i in T(1):T(4):(a[1] % T)
+        b[Int(i)] = a[Int(i)] + Int32(1)
+    end
+    return nothing
+end
+
 function to_top!(a::Buf, b::Buf)
     n = typemax(Int) - Int(a[1])
     for i in (typemax(Int) - 3):n
@@ -385,6 +394,14 @@ end
         b = zeros(Int32, 1024)
         run_kernel(int32_stepped!, Tuple{Buf, Buf}, a, b)
         @test b == expected(a, 1:3:n)
+    end
+    for T in (Int8, UInt8, Int16, UInt32, Int)
+        @test count("scf.for", lower(Stepped{T}(), Tuple{Buf, Buf})) == 1
+        for n in (0, 1, 4, 5, 124, 125, Int(min(typemax(T), 1024)))
+            a, b = input(n), zeros(Int32, 1024)
+            run_kernel(Stepped{T}(), Tuple{Buf, Buf}, a, b)
+            @test b == expected(a, 1:4:n)
+        end
     end
 
     # The last element is `typemax - d`, so `d = 0` runs up to `typemax` itself.

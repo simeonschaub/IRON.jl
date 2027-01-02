@@ -975,7 +975,7 @@ structured_kernel(core::CoreContext, @nospecialize(f), @nospecialize(argtypes)) 
 # method, most often one without a method for a `Vec`, is named before any
 # other, and otherwise the first one is. `at` tells the place of an operation.
 function throwing_call(ir::RegionIR.IR, at = source_at)
-    best, found = 4, ""
+    found = Ref((4, ""))
     RegionIR.walk(ir) do op
         k = RegionIR.kind(ir, op)
         (k == k"julia.call" || k == k"julia.invoke") || return
@@ -984,10 +984,11 @@ function throwing_call(ir::RegionIR.IR, at = source_at)
         callee === nothing && return
         rank, message = thrown_by(ir, op, something(callee))
         rank += 2 * is_check(ir, op)
-        rank < best || return
-        best, found = rank, message * at(ir, op)
+        if rank < first(found[])
+            found[] = (rank, message * at(ir, op))
+        end
     end
-    return found
+    return last(found[])
 end
 
 # The error of the call `op` of `f`, which never returns: 0 if it says what is wrong with the
@@ -1067,7 +1068,7 @@ function count_iterations!(ir::RegionIR.IR)
     RegionIR.walk(ir) do op
         (RegionIR.kind(ir, op) == k"scf.for" && RegionIR.attributes(ir, op).inclusive) || return
         counter = first(RegionIR.arguments(ir, RegionIR.region(ir, op, :body)))
-        RegionIR.type(ir, counter) in (Int, Int32) || return
+        RegionIR.type(ir, counter) <: Base.BitInteger || return
         lower, upper, step = (RegionIR.known_constant(ir, RegionIR.operand(ir, op, role)) for role in (:lower, :upper, :step))
         (step !== nothing && something(step) > 2 && ispow2(something(step)) && (lower === nothing || upper === nothing)) && push!(loops, op)
     end
@@ -1081,7 +1082,8 @@ function count_iterations!(ir::RegionIR.IR)
         distance = call(b, Base.sub_int, upper, lower)
         shift = trailing_zeros(something(RegionIR.known_constant(ir, step)))
         trips = call(b, Base.add_int, call(b, Base.lshr_int, distance, shift), 1)
-        trips = call(b, Core.ifelse, call(b, Base.sle_int, lower, upper; type = Bool), trips, 0)
+        in_order = T <: Signed ? Base.sle_int : Base.ule_int
+        trips = call(b, Core.ifelse, call(b, in_order, lower, upper; type = Bool), trips, 0)
 
         body = RegionIR.region(ir, op, :body)
         counter = first(RegionIR.arguments(ir, body))

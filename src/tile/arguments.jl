@@ -66,8 +66,8 @@ Base.show(io::IO, k::RebuiltArguments) = print(io, latest_string(k.f))
 Base.show(io::IO, ::MIME"text/plain", k::RebuiltArguments) = show(io, k)
 
 @generated function (k::RebuiltArguments{F, D})(leaves::Vararg{Any, L}) where {F, D, L}
-    next = 0
-    leaf() = :(leaves[$(next += 1)])
+    places = Iterators.Stateful(1:L)
+    leaf() = :(leaves[$(popfirst!(places))])
     function rebuild(@nospecialize(T))
         Base.issingletontype(T) && return T.instance
         T === Bool && return :($(leaf()) != 0)

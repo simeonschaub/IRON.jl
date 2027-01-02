@@ -148,6 +148,13 @@ module TileKernels
         end
         return nothing
     end
+    # A launch would read memory of the host.
+    function address_range!(y, x, tiles)
+        for i in 1:unsafe_load(Ptr{Int}(size(x, 1)))
+            nt.store(y, (i, nt.bid(1)), nt.load(x, (i, nt.bid(1)), tiles))
+        end
+        return nothing
+    end
     const OTHER_LINE = @__LINE__() + 2
     function every_other!(y, x, tiles)
         for i in 1:2:nt.num_tiles(x, 1, tiles)
@@ -418,6 +425,7 @@ end
                 TileKernels.squared_index! => "along dimension 2 that is not a sum of constant multiples of `nt.bid`s, loop counters and values known when the launch starts: it is a product of two values that both vary, (nt.bid(1)) * (nt.bid(1))",
                 TileKernels.data_index! => "the store at",
                 TileKernels.data_range! => "a launch cannot tell its iterations",
+                TileKernels.address_range! => "a launch cannot tell its iterations",
                 TileKernels.every_other! => "the loop at $(@__FILE__):$(TileKernels.OTHER_LINE) has loads or stores, and a launch cannot tell its iterations",
                 TileKernels.data_branch! => "the condition at",
                 TileKernels.checked_index! => "write `i % Int32` and not `Int32(i)`",
