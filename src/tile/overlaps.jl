@@ -132,6 +132,15 @@ kernel, `trips` are the iterations of its loops, and `memory` has a number for e
 the same one for arrays that share their memory.
 """
 function check_overlaps(mappings::Vector{TileMapping}, grid::Dims, trips::Dict{Int, Int}, memory::Dict{Int, Int})
+    if length(grid) == 1 && grid[1] % CORE_ROWS != 0
+        # Two columns compute a point of such a grid (see `column_rounds`), and one could load what the other has stored.
+        stored = Set(memory[m.access.arg] for m in mappings if m.access.kind === :store)
+        i = findfirst(m -> m.access.kind === :load && memory[m.access.arg] in stored, mappings)
+        i === nothing || kernel_error(
+            "the load at $(mappings[i].access.line) is from the memory that the kernel stores into, so its grid has a multiple of \
+            $CORE_ROWS points; got $(grid[1])"
+        )
+    end
     for (i, p) in enumerate(mappings), (j, q) in enumerate(mappings)
         load = q.access.kind === :load
         p.access.kind === :store && (load || i <= j) && memory[p.access.arg] == memory[q.access.arg] || continue
@@ -139,11 +148,6 @@ function check_overlaps(mappings::Vector{TileMapping}, grid::Dims, trips::Dict{I
         p.dims == q.dims || kernel_error(
             "the store at $(p.access.line) and the $(q.access.kind) at $(q.access.line) are of arrays that share their memory \
             and have other sizes, $(join(p.dims, " x ")) and $(join(q.dims, " x ")): give the kernel the same array for both"
-        )
-        # Two columns compute a point of such a grid (see `column_rounds`), and one could load what the other has stored.
-        load && length(grid) == 1 && grid[1] % CORE_ROWS != 0 && kernel_error(
-            "the load at $(q.access.line) is from the memory that the kernel stores into, so its grid has a multiple of \
-            $CORE_ROWS points; got $(grid[1])"
         )
         t, loops = PairOfTiles(p, q, grid, trips), intersect(p.access.loops, q.access.loops)
         found = shared_element(t, copy(t.low), copy(t.high)) do low, high

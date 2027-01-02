@@ -706,7 +706,7 @@ of its integer arguments: for each load and store the grid axes it depends on,
 those it is shared along, and the iterations of the loops around it. A tile
 that ends past its array makes the array's `padded` size larger than it is. One
 that starts before the array is an error, and so is an element that
-two points of the grid store (see [`check_overlaps`](@ref)). `memory` has the same number for
+two points of the grid store (see [`check_overlaps`](@ref)). `memory` has any numbers, the same one for
 arrays that share their memory.
 """
 function plan_launch(kernel::TileKernel; sizes, grid, integers = (), memory = eachindex(sizes))

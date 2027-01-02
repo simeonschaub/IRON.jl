@@ -19,14 +19,14 @@
 const LaunchNumber = Union{Float32, Bool, Base.BitInteger}
 fits_launch(x::LaunchNumber) = x isa Float32 || typemin(Int) <= x <= typemax(Int)
 
-"The type that a tile kernel is compiled for with the argument `a`, which is not taken apart."
-kernel_argtype(::NPUArray{T, N}) where {T, N} = TileArray{T, N}
-kernel_argtype(a::LaunchNumber) = fits_launch(a) ? typeof(a) :
-    throw(KernelError("an integer argument of a tile kernel is $a, and an `Int` does not hold it"))
-kernel_argtype(a) = is_constant_type(Core.Typeof(a)) ? Core.Typeof(a) : throw(
+# The type that the tile kernel `f` is compiled for with `a` as argument `i`, which is not taken apart.
+kernel_argtype(::NPUArray{T, N}, f, i::Int) where {T, N} = TileArray{T, N}
+kernel_argtype(a::LaunchNumber, f, i::Int) = fits_launch(a) ? typeof(a) :
+    throw(KernelError("argument $i of the tile kernel `$f` is $a, and an `Int` does not hold it"))
+kernel_argtype(a, f, i::Int) = is_constant_type(Core.Typeof(a)) ? Core.Typeof(a) : throw(
         KernelError(
-            "an argument of a tile kernel is an `NPUArray`, an integer, a `Float32`, a function, an \
-        `nt.Constant`, or a struct, a tuple or a `NamedTuple` of those; got a $(typeof(a))"
+            "argument $i of the tile kernel `$f` is a $(typeof(a)). A kernel takes `NPUArray`s, integers, `Float32`s, functions, \
+        `nt.Constant`s, and structs, tuples and `NamedTuple`s of those"
         )
     )
 
@@ -97,7 +97,7 @@ function flat_arguments(f, args::Tuple)
     for (i, a) in enumerate(args)
         if !is_struct_argument(a)
             push!(leaves, a)
-            push!(types, kernel_argtype(a))
+            push!(types, kernel_argtype(a, f, i))
             continue
         end
         arrays = NPUArray[]

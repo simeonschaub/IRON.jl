@@ -653,7 +653,7 @@ core_code(kernel) = first(split(generate_mlir(core_program(core_plan(kernel))), 
             for integers in launches, grid in grids
                 y, x = (NPUArray{Int32, N}(nothing, zeros(Int32, dims)) for dims in sizes)
                 g, leaves = IRON.flat_arguments(f, (y, x, integers..., nt.Constant(tiles)))
-                kernel = IRON.tile_kernel(g, Tuple{map(IRON.kernel_argtype, leaves)...})
+                kernel = IRON.called_kernel(IRON.TileCall(g, leaves, grid))
                 plan = IRON.plan_launch(kernel; sizes, grid, integers = filter(a -> a isa Integer, leaves))
                 @test !isempty(plan.mappings) && all(CartesianIndices(grid)) do point
                     sort(planned(plan, Tuple(point))) == sort(run(f, sizes, grid, Tuple(point), integers, tiles))
@@ -1086,8 +1086,10 @@ core_code(kernel) = first(split(generate_mlir(core_program(core_plan(kernel))), 
         later(f) = (task = last(IRON.program_stages(() -> (@tile(grid = (16,), scale!(y, x, 2.0f0, tiles)); Threads.@spawn (take!(ready); f())))); put!(ready, nothing); fetch(task))
         @test occursin("in a task of a program that has returned", later(() -> problem(() -> @tile grid = (16,) scale!(y, x, 2.0f0, tiles))))
         @test later(() -> Array(y)) == y.data
-        @test occursin("got a Float64", problem(() -> IRON.program_stages(() -> @tile grid = (16,) scale!(y, x, 2.0, tiles))))
+        @test occursin("argument 3 of the tile kernel `scale!` is a Float64", problem(() -> IRON.program_stages(() -> @tile grid = (16,) scale!(y, x, 2.0, tiles))))
         @test occursin("leave out `grid`", problem(() -> @npu grid = (16,) program(Returns(nothing))()))
+        arrays!(y, x) = (@tile grid = (16,) scale!(y, x, 2.0f0, tiles); nothing)
+        @test occursin("is launched without `grid`", problem(() -> @npu grid = (16,) arrays!(y, x)))
         @test_throws "takes the options `grid = ...`, `design = ...`" @macroexpand @npu tiles = 3 scale!(y, x)
         @test_throws "without keyword arguments" @macroexpand @npu scale!(y, x; s = 2)
 
@@ -1135,7 +1137,7 @@ core_code(kernel) = first(split(generate_mlir(core_program(core_plan(kernel))), 
         tiles, f = nt.Constant((32, 16)), TileKernels.first_of
         function flat(kernel, args...)
             g, leaves = IRON.flat_arguments(kernel, args)
-            return leaves, IRON.tile_kernel(g, Tuple{map(IRON.kernel_argtype, leaves)...})
+            return leaves, IRON.called_kernel(IRON.TileCall(g, leaves, (1,)))
         end
         apart = TileKernels.layer!
         @test IRON.flat_arguments(apart, (y, W, Int32(2), true, tiles)) === (apart, (y, W, Int32(2), true, tiles))

@@ -12,7 +12,7 @@ struct TileCall
     argtypes::Type
     grid::Dims
 end
-TileCall(f, args::Tuple, grid::Dims) = TileCall(f, args, Tuple{map(kernel_argtype, args)...}, grid)
+TileCall(f, args::Tuple, grid::Dims) = TileCall(f, args, Tuple{ntuple(i -> kernel_argtype(args[i], f, i), length(args))...}, grid)
 
 array_arguments(call::TileCall) = NPUArray[a for a in call.args if a isa NPUArray]
 called_kernel(call::TileCall) = cached_tile_kernel(call.f, call.argtypes)
@@ -131,6 +131,8 @@ their kernels, or on a design made for them. What a launch needs is made once fo
 integers, and the sizes and element types of its arrays.
 """
 function launch_tiles(calls::Vector{TileCall}; design::Union{Nothing, CompiledTileDesign} = nothing)
+    # The products that `@fuse` has collected were called before this.
+    flush!()
     arrays = launch_arrays(calls)
     stages = map(calls) do call
         places = Int[findfirst(b -> same_place(b, a), arrays) for a in array_arguments(call)]
@@ -249,18 +251,23 @@ mutable struct RunningProgram
 end
 const PROGRAM = Base.ScopedValues.ScopedValue{Union{Nothing, RunningProgram}}(nothing)
 
-in_program() = (program = PROGRAM[]; program !== nothing && program.open)
+# The program that is being run, or `nothing`.
+function open_program()
+    program = PROGRAM[]
+    return program === nothing || !program.open ? nothing : program
+end
 
 # Fail if a program is being run: a launch in it would be ahead of the stages that were called before it.
-check_program_launch() = in_program() ? kernel_error(
+check_program_launch() = open_program() === nothing ? nothing : kernel_error(
         "a program launches nothing by itself: its stages, called with `@tile`, are one launch when it returns. \
     Launch before or after the program"
-    ) : nothing
+    )
 
 # Fail if the host is about to read or write `a` in a program that has called a stage with it.
 function check_program_access(a::NPUArray)
-    in_program() || return nothing
-    any(call -> any(b -> same_buffer(b, a), array_arguments(call)), PROGRAM[].calls) && kernel_error(
+    program = open_program()
+    program === nothing && return nothing
+    any(call -> any(b -> same_buffer(b, a), array_arguments(call)), program.calls) && kernel_error(
         "a program reads or writes an array of a stage it has called with `@tile`, which runs only when the program \
         returns: use the array on the host after the launch, or before the program"
     )
@@ -270,6 +277,8 @@ end
 # The stages of the program `f(args...)`, and what it returns.
 function program_stages(f, args...)
     check_program_launch()
+    # In the program, a read of an array would launch the products that `@fuse` has collected.
+    flush!()
     program = RunningProgram(TileCall[], true)
     result = try
         Base.ScopedValues.with(() -> f(args...), PROGRAM => program)
@@ -308,8 +317,6 @@ is_kernel_call(f, args::Tuple) =
 # What `@npu` does: launch the kernel `f`, or run the program `f` and launch its stages.
 function npu_call(f, args::Tuple; grid = nothing, design = nothing)
     check_program_launch()
-    # The products that `@fuse` has collected were called before this.
-    flush!()
     if grid === nothing && !is_kernel_call(f, args)
         calls, result = program_stages(f, args...)
         launch_tiles(calls; design)
@@ -326,11 +333,15 @@ end
 
 # What `@tile` does: call the kernel `f` as the next stage of the program that is being run.
 function stage_call(f, args::Tuple; grid = nothing)
-    PROGRAM[] === nothing && kernel_error("`@tile` calls a stage of a program that `@npu` launches; to launch `$f` alone, call it with `@npu`")
-    in_program() || kernel_error("`@tile` calls `$f` in a task of a program that has returned, and its stages were launched then: wait for the task in the program")
-    push!(PROGRAM[].calls, tile_call(f, args; grid))
+    program = PROGRAM[]
+    program === nothing && kernel_error("`@tile` calls a stage of a program that `@npu` launches; to launch `$f` alone, call it with `@npu`")
+    program.open || kernel_error("`@tile` calls `$f` in a task of a program that has returned, and its stages were launched then: wait for the task in the program")
+    push!(program.calls, tile_call(f, args; grid))
     return nothing
 end
+# In a kernel: a program that was given a grid.
+Base.Experimental.@overlay IRONMethodTable @inline stage_call(f, args::Tuple; grid = nothing) =
+    kernel_problem("`@tile` calls a stage of a program, which is launched without `grid`, as each stage has its own")
 
 # The call of `runner` that the macro `name` makes of `[options...] f(args...)`, with the options `allowed`.
 function launch_expression(name::String, runner, allowed::Tuple, arguments)
@@ -373,7 +384,8 @@ end
     @tile [grid = (...)] kernel(args...)
 
 In a program that [`@npu`](@ref) launches: call the tile kernel `kernel` as the next stage of the
-launch. A stage loads what the stages before it have stored.
+launch. A stage loads what the stages before it have stored. The stages are in the order of their calls, all
+of which are made by the task that runs the program.
 """
 macro tile(arguments...)
     return launch_expression("@tile", stage_call, (:grid,), arguments)
