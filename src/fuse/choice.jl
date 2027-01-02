@@ -81,6 +81,18 @@ has room for (see [`fused_launch`](@ref)). `common` and `alone` are those of
 [`dense_forms`](@ref).
 """
 function fused_stages(planning, read::StageRead, limit::Int = typemax(Int), common = nothing; alone::Bool = true)
+    try
+        return stage_calls(planning, read, limit, common; alone)
+    catch e
+        # Nothing but a template of a product or a convolution is compiled here.
+        e isa KernelError || rethrow()
+        cause = read.info.fused === nothing ? "This is a bug in IRON and not in your code. Please report it" :
+            "Unless the function of the stage does what no core can, as `string` and other functions that allocate or catch errors do, this is a bug in IRON and not in your code. Please report it then"
+        throw(ErrorException("IRON: the kernel for $(stage_text([read.info])), stored as `$(read.info.out)`, does not compile. $cause with this message: $(e.msg)$(e.at)"))
+    end
+end
+
+function stage_calls(planning, read::StageRead, limit::Int, common; alone::Bool)
     info = read.info
     wide_result(info.out) && error(
         "IRON: a stage stores elements of `$(latest_string(info.out))`, and the cores compute with at most 32 bits. \
@@ -256,9 +268,8 @@ function product_forms(planning, product::ProductStage, limit::Int, common = not
         filter!(form -> form.tm * form.tn * sizeof(product.out) <= 64 * draft_columns(N) * sizeof(BFloat16), forms)
     end
     forced = findfirst(form -> !whole_groups(form, TB), forms)
-    forced === nothing || throw(
-        KernelError("the groups of `$(forms[forced])` have $(forms[forced].tn) columns, which are not whole tiles of the columns that a core loads at a time")
-    )
+    forced === nothing ||
+        error("IRON: the groups of `$(forms[forced])` have $(forms[forced].tn) columns, which are not whole tiles of the columns that a core loads at a time")
     return forms
 end
 
@@ -627,7 +638,7 @@ function column_passes(planning, f::Epilogue, M::Int, N::Int, limit::Int)
     tn = planning.shared === nothing ? most_columns(planning, N) : NPUTile.TILE_LANES
     while tn >= 1
         kernel = fused_kernel(planning, fused_column_pass!, Tuple{TileArray{Float32, 2}, typeof(Constant((Mp, tn)))}, f)
-        if Mp * tn * sizeof(Float32) <= limit && kernel !== nothing && launch_takes(planning, kernel)
+        if Mp * tn * sizeof(Float32) <= limit && launch_takes(planning, kernel)
             push!(passes, FusedStage(kernel, (cld(N, tn),), Any[:dest], Dict{Any, Dims}(:dest => (M, N))))
         end
         tn ÷= 2
@@ -657,7 +668,7 @@ end
 # What a core lacks for the pass of `f` over single columns of `M` rows alone.
 function pass_problem(planning, f::Epilogue, M::Int)
     kernel = fused_kernel(planning, fused_column_pass!, Tuple{TileArray{Float32, 2}, typeof(Constant((cld(M, 16) * 16, 1)))}, f)
-    return kernel === nothing || planning.shared !== nothing ? nothing : fit_problem(planning, kernel)
+    return planning.shared !== nothing ? nothing : fit_problem(planning, kernel)
 end
 
 function spread_passes(planning, f::Epilogue, M::Int, N::Int, limit::Int)
@@ -666,7 +677,7 @@ function spread_passes(planning, f::Epilogue, M::Int, N::Int, limit::Int)
     for tn in (8, 4, 2, 1)
         Mp * tn * sizeof(Float32) <= limit || continue
         kernel = fused_kernel(planning, fused_spread_pass!, Tuple{TileArray{Float32, 2}, Int, typeof(Constant((Mp, tn, spread_tail(tile_columns(planning))...)))}, f)
-        (kernel !== nothing && launch_takes(planning, kernel)) || continue
+        launch_takes(planning, kernel) || continue
         push!(passes, FusedStage(kernel, (CORE_ROWS, tile_columns(planning)), Any[:dest, RegionIR.Literal(cld(N, CORE_ROWS * tile_columns(planning) * tn))], Dict{Any, Dims}(:dest => (M, N))))
     end
     return passes

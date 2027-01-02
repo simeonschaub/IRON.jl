@@ -361,9 +361,11 @@ function stage_text(infos::Vector{StageInfo})
     length(infos) == 1 || return "these $(length(infos)) stages in one launch"
     info = only(infos)
     function_text = info.fused === nothing ? "" : " with its function"
-    info.producer === :conv && return "this convolution of images of $(join(info.size[1], " x "))$function_text"
+    info.producer === :conv && return "this convolution of images of $(join(info.size[1], " x ")) with kernels of \
+        $(join(info.size[2], " x ")), of `$(info.operands[1])` and `$(info.operands[2])`$function_text"
     what = isempty(info.terms) ? "matrix product" : "sum of $(length(info.terms) + 1) matrix products"
-    return "this $(join(info.size[1:3], " x ")) $what of `$(info.operands[1])` and `$(info.operands[2])`$function_text"
+    M, K, N = info.size
+    return "this $M x $(isempty(info.terms) ? K : "($(join((K, info.terms...), " + ")))") x $N $what of `$(info.operands[1])` and `$(info.operands[2])`$function_text"
 end
 
 # Why tile kernels do not run the stages `members`, whose localized `infos`

@@ -356,13 +356,14 @@ end
     # The step from one strip to the next is whole words.
     found, = fitting((21, 262, 8), (1, 4), 4, 1; N = 5)
     @test !isempty(found) && all(form -> !form.tiles.strips || iseven(form.images[1] * last(form.tiles.positions)), found)
-    # Why there is no call: no tiles fit a core, or no kernel compiles.
+    # Why there is no call: no tiles fit a core.
     found, _, planning, read = forms((384, 384, 3), (3, 3), 8, 2, relu)
     @test isempty(found) && isempty(IRON.conv_forms(read.info, typemax(Int); strips = true))
     @test occursin("no such parts fit the 65536 bytes", IRON.conv_problem(planning, read.info, found, read.types))
-    found, call, planning, read = forms((8, 8, 1), (3, 3), 4, 1, relu)
+    # A template that does not compile is a bug of it and not a reason to take another form.
+    found, call = forms((8, 8, 1), (3, 3), 4, 1, relu)
     wrong = IRON.ConvForm(merge(first(found).tiles, (; flipped = nothing)), (getfield(first(found), n) for n in 2:fieldcount(IRON.ConvForm))...)
-    @test call(wrong) === nothing && occursin("with its function compiles: IRON: ", IRON.conv_problem(planning, read.info, [wrong], read.types))
+    @test_throws "`fused_conv_tiles!` always throws" call(wrong)
 end
 
 @testset "the sequence of a large batch" begin

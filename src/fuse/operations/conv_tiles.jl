@@ -378,12 +378,12 @@ conv_argtypes(info::StageInfo, form::ConvForm, types) = Tuple{
     Type{info.out}, Type{pooled_eltype(info.fused, info.out)}, map(tile_type, types.arguments)...,
 }
 
-# The call of the kernel of the convolution `info` as `form`: `nothing` where it does not
-# compile or the launch has no room for it.
+# The call of the kernel of the convolution `info` as `form`: `nothing` where the
+# launch has no room for it.
 function conv_call(planning, info::StageInfo, form::ConvForm, types; alone::Bool = true)
     f, w = info.fused, info.size[2]
     kernel = fused_kernel(planning, conv_template(form), conv_argtypes(info, form, types), f)
-    (kernel !== nothing && launch_takes(planning, kernel)) || return nothing
+    launch_takes(planning, kernel) || return nothing
     window = pool_window(f)
     size = pooled_size(conv_size(info.size[1], w), window)
     sizes = Dict{Any, Dims}(:dest => size, :b => w, :a => info.size[1])
@@ -403,12 +403,7 @@ function conv_problem(planning, info::StageInfo, forms::Vector{ConvForm}, types)
         For $layer no such parts fit the $CORE_MEMORY bytes of a core"
     smallest = argmin(form -> form.bytes, forms)
     tried = length(forms) == 1 ? "" : ", in $(length(forms)) sizes of its tiles"
-    kernel = try
-        tile_kernel(conv_template(smallest), conv_argtypes(info, smallest, types); splice = ir -> splice_stage!(ir, info.fused), distinct = false)
-    catch e
-        e isa KernelError || rethrow()
-        return "no tile kernel for $layer with its function compiles$tried: $(sprint(showerror, e))"
-    end
+    kernel = fused_kernel(planning, conv_template(smallest), conv_argtypes(info, smallest, types), info.fused)
     problem = planning.shared === nothing ? fit_problem(planning, kernel) : nothing
     return "a core has no room for the tile kernel of $layer with its function$tried$(problem === nothing ? "" : ". The smallest: $(problem.why)")"
 end

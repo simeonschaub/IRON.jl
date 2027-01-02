@@ -2,19 +2,20 @@
 # with its function, and of the stages of a shared design.
 
 # The kernels made from templates, by template, argument types and function.
-const FUSED_KERNELS = session_cache(Any, Union{Nothing, TileKernel}; lock = TILE_KERNELS_LOCK, by_world = true)
+const FUSED_KERNELS = session_cache(Any, TileKernel; lock = TILE_KERNELS_LOCK, by_world = true)
 
 """
     fused_kernel(planning, template, argtypes, f) -> TileKernel
 
 The tile kernel that is the code of `template` for `argtypes` with the code of
-the function `f` of a stage in it, or `nothing` if that is no tile kernel.
-Kernels with the same code are one (see [`interned_kernel`](@ref)).
+the function `f` of a stage in it. Kernels with the same code are one (see
+[`interned_kernel`](@ref)). Whether a core computes `f` is checked before, so
+a template that does not compile is a bug, and its error is not caught.
 """
 function fused_kernel(planning, @nospecialize(template), @nospecialize(argtypes), f)
     kernel = made_kernel(template, argtypes, f)
     sources = planning.sources
-    if sources !== nothing && kernel !== nothing
+    if sources !== nothing
         made = get!(() -> KernelSource[], sources, kernel_identity(kernel))
         any(source -> source_key(source) == source_key((template, argtypes, f)), made) || push!(made, (template, argtypes, f))
     end
@@ -24,14 +25,8 @@ end
 function made_kernel(@nospecialize(template), @nospecialize(argtypes), f)
     key = (template, argtypes, fused_key(f), fused_world(f))
     return get!(FUSED_KERNELS, key) do
-        try
-            # The arrays of a stage may be one, and its templates load outside of their loops.
-            interned_kernel(tile_kernel(template, argtypes; splice = ir -> splice_stage!(ir, f), distinct = false))
-        catch e
-            e isa KernelError || rethrow()
-            @debug "no tile kernel for a stage" template argtypes exception = e
-            nothing
-        end
+        # The arrays of a stage may be one, and its templates load outside of their loops.
+        interned_kernel(tile_kernel(template, argtypes; splice = ir -> splice_stage!(ir, f), distinct = false))
     end
 end
 
@@ -227,7 +222,6 @@ function shared_functions_kernel(sources::Vector{Pair{TileKernel, KernelSource}}
     f = alone ? last(last(only(sources))) : SharedFunctions(Any[f for (_, (_, _, f)) in sources], taken)
     source = (flat_template(template, types)..., f)
     kernel = made_kernel(source...)
-    kernel === nothing && return nothing
     own(mine) = Any[something(findfirst(==(s), mine), slots[s]) for s in eachindex(slots)]
     return kernel, [SharedCall(source, alone ? nothing : k, own(mine)) for (k, mine) in enumerate(taken)]
 end
@@ -242,7 +236,6 @@ function placed_kernel((template, argtypes, f)::Tuple{Any, Any, Any}, place::Tup
     types[4] = typeof(Constant((Base.front(tiles)..., place)))
     other = (flat_template(fused_shared!, types)..., f)
     placed = made_kernel(other...)
-    placed === nothing && return nothing
     same = get!(SAME_PROGRAM, kernel_identity(placed)) do
         codes = map(((t, argtypes, f),) -> tile_kernel(t, argtypes; splice = ir -> splice_stage!(ir, f), distinct = false), ((template, argtypes, f), other))
         same_core_code(codes...) ? kernel_identity(kernel) : kernel_identity(placed)
@@ -308,9 +301,13 @@ function kernels_now!(shared::SharedTiles)
         if worlds != shared.worlds
             made = Pair{TileKernel, KernelSource}[]
             for (_, sources) in shared.sources, source in sources
-                kernel = made_kernel(source...)
-                # One that is no tile kernel any more is not on the design.
-                kernel === nothing || push!(made, kernel => source)
+                # A function that was defined again may be one that no core computes. Its kernel
+                # is not on the design then, and the others stay: a stage with it says what is wrong.
+                try
+                    push!(made, made_kernel(source...) => source)
+                catch e
+                    e isa KernelError || rethrow()
+                end
             end
             unique!(kernel_identity ∘ first, made)
             shared.kernels = map(first, made)
@@ -347,26 +344,14 @@ function launch_takes(planning, kernels::TileKernel...)
     return all(kernel -> kernel_identity(kernel) in shared.ids, kernels)
 end
 
-# The kernel of `template` for `argtypes` and `f` if it compiles and a launch can have it, or `nothing`.
+# The kernel of `template` for `argtypes` and `f` if a launch can have it, or `nothing`.
 function launch_kernel(planning, @nospecialize(template), @nospecialize(argtypes), f)
     kernel = fused_kernel(planning, template, argtypes, f)
-    kernel === nothing && return @refused planning compile_problem(template, argtypes, f)
     launch_takes(planning, kernel) && return kernel
     return @refused planning begin
         problem = planning.shared === nothing ? fit_problem(planning, kernel) : nothing
         problem !== nothing ? problem.why : planning.shared === nothing ? "a build found that a core has no room for its code or stack" : "the shared design has no such kernel"
     end
-end
-
-# Why `template` is no tile kernel for `argtypes` and `f`: for a message, as it is compiled again.
-function compile_problem(@nospecialize(template), @nospecialize(argtypes), f)
-    try
-        tile_kernel(template, argtypes; splice = ir -> splice_stage!(ir, f), distinct = false)
-    catch e
-        e isa KernelError || rethrow()
-        return e.msg
-    end
-    return "its kernel does not compile"
 end
 
 # Whether a template applies the function `f`: one of the elements, and of
